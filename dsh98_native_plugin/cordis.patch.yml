@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh98-bridge
+      name: dsh98-bridge
+      config: {}

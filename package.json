@@ -1,0 +1,59 @@
+{
+  "name": "dsh98-bridge",
+  "version": "1.0.0",
+  "description": "Native DeepSeek Harness bridge for Windows 98 SE / XP retro devices: audited tools, daemon management, chat with tool calling, and inbox-only file delivery.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paradise0721/dsh98-bridge.git"
+  },
+  "homepage": "https://github.com/Paradise0721/dsh98-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/Paradise0721/dsh98-bridge/issues"
+  },
+  "type": "module",
+  "main": "./dsh98_native_plugin/index.js",
+  "exports": {
+    ".": "./dsh98_native_plugin/index.js",
+    "./client": "./dsh98_native_plugin/client.js",
+    "./locale/*.json": "./dsh98_native_plugin/locale/*.json",
+    "./icon": "./dsh98_native_plugin/icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "dsh98_native_plugin/index.js",
+    "dsh98_native_plugin/client.js",
+    "dsh98_native_plugin/icon.svg",
+    "dsh98_native_plugin/locale/*.json",
+    "dsh98_native_plugin/docs/DETAIL.md",
+    "dsh98_plugin/plugin_gui.py",
+    "dsh98_plugin/core/*.py"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "windows-98",
+    "windows-xp",
+    "retro",
+    "bridge",
+    "cordis"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

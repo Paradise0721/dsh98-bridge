@@ -1,0 +1,663 @@
+# DSH-98 Bridge 跨会话开发交接文档（HANDOFF）
+
+> 仓库根目录：`<repo>`  
+> 新会话请先读本文件与 [AGENTS.md](AGENTS.MD)，然后直接执行第 5 节 Next Action；无需重新通读全部源码。
+
+## 0. 当前结论
+
+- Phase 0 已通过。
+- Phase 1 已通过（112 项自动化检查）。
+- Phase 2 已通过（51 项自动化检查）。
+- Phase 3 **Step 3.1** 已通过，并在真实 **Windows 98 SE 4.10.2222** 虚拟机中实机验证 **0 失败**。
+- Phase 3 **Step 3.2** 已通过：`client/main.c`（GBK/C89）+ `client/dsh98.rc` + `client/dsh98.exe` 完成，**167 项自动化检查 0 失败**（含真实 GUI 窗口创建/关闭冒烟、UDP 发现回填界面、协议端到端与数据精度断言）。
+- Phase 4（Tkinter 纯视图）已通过：`dsh98_plugin/plugin_gui.py`，**75 项自动化检查 0 失败**（含真实 Tk 窗口、daemon/MCP 存活验证）。
+- **原生插件化交付已完成并通过结项验收**：`dsh98_native_plugin/` 安装到本机 Desktop profile（`application: applied`），三个原生工具在本会话直接可用；真实 Win98 设备（`4.10.2222` / Build 2222 / 535,719,936 字节内存 / inbox SHA-256+CRC32）实测通过；`POST /chat` 走 DSH 桌面账号模型（`deepseek-account` / `deepseek-flash`），**不再需要 `DEEPSEEK_API_KEY`**。Phase 5 的 headless 方案已被原生桥取代。
+- 完整验收细节：[ACCEPTANCE_PLUGIN_FINAL.md](ACCEPTANCE_PLUGIN_FINAL.md)、[ACCEPTANCE_PHASE3_4.md](ACCEPTANCE_PHASE3_4.md)。
+- **2026-12-09 实机体验修复（已构建/已验证）**：
+  - `client/main.c` 的“运行日志”从 LISTBOX 改为只读多行 EDIT，样式严格为
+    `WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL`
+    （无 `ES_AUTOHSCROLL`/`WS_HSCROLL`），长段落按窗口宽度折行；
+    `EM_SETLIMITTEXT(0xFFFF)` 解除 32 KB 默认上限。`build.bat client` 仍为
+    **0 warnings / 0 errors**，`client/dsh98.exe` 已重新生成。
+  - `/chat` 原生桥升级为**工具调用**：daemon 把当前 `device_id` 传给桥；桥注入
+    “已配对 Win98/XP 设备”系统提示，并通过 `ctx.llm.stream({ tools })` 挂载
+    `retro_status` / `retro_exec` / `retro_push_file`，另加桥内私有
+    `retro_download_to_device`（公开 http(s) → 台式机临时目录 ≤2 MiB →
+    `retro_push_file` → 设备 `inbox\`），最多 4 轮工具循环。
+  - **聊天死锁修复（2026-12-09）**：Win98 客户端 `/chat` 是同步阻塞的，模型调用
+    `retro_exec(sys.info)` 时设备正等回复、无法 `/poll`，任务最终超时取消（daemon
+    日志可见 `CANCELLED`），所以“查看系统信息”一直没结果。现在：
+    - 客户端 `/chat` 负载附带 `device_snapshot`（`sys.info` 即时快照）；
+    - daemon 转发快照，桥直接用快照回答系统信息；
+    - 设备等待回复期间，同设备 `retro_exec` 直接拒绝（用快照/`retro_status` 回答）；
+    - 同设备 `retro_push_file` / `retro_download_to_device` 改为 **queue-only**，
+      返回 `queued=true`，任务在回复后由设备执行。
+    - 实测：带快照回答 3.6 s；旧客户端无快照 3.7 s 降级回复；同设备排队推送
+      3.9 s 返回 `queued`，随后任务 `COMPLETED`。
+  - 回归：Phase 1/2/3/4 = **112/51/167/75，0 失败**；另用离线桥测试验证
+    工具循环与 SSRF 拦截，用真实 Win32 窗口验证日志控件折行与 daemon→桥
+    `device_id` 透传。
+  - **侧边栏入口修复（2026-12-09）**：冷启动时 Host 插件可能早于 `webServer`
+    服务激活，旧代码 `ctx.get('webServer')` 返回空后永久跳过路由注册，导致
+    点击左侧栏 DSH-98 时 `/dsh98/open-gui` 落到 SPA fallback（GET 404 /
+    POST 405）。现改为 `ctx.inject(['webServer'], ...)` 等待服务再注册
+    `/dsh98/open-gui` 与 `/dsh98/status`；已通过 `plugin_manager` 重载插件验证
+    两个路由均返回 200，管理窗口可打开，真实模型经桥调用 `retro_status` 成功。
+  - **管理窗口可见性修复（2026-12-09）**：`plugin_gui.py` 新增按 data-dir 的
+    单实例互斥；重复点击只聚焦/还原已打开窗口，不再堆叠多个进程。新窗口
+    `deiconify + lift + focus_force`，并短暂置顶 350 ms，避免开在 Electron
+    主窗口后面。已验证：首次打开窗口为前台；再次点击进程数不增加，最小化窗口
+    会被恢复并聚焦。
+  - **v1.0.0 发行整理（2026-12-09）**：根 `package.json` + `cordis.patch.yml` +
+    MIT `LICENSE` + `.gitignore` + 中英双语 `README.md` + `RELEASE_READINESS.md`；
+    `release/dsh98-client-win98-xp-v1.0.0.zip` 与
+    `release/dsh98-bridge-plugin-v1.0.0.zip` 已生成并校验；隐私扫描无本机用户
+    路径、私网 IP、设备 ID 或密钥。Phase 1/2/3/4 全绿（112/51/167/75）。
+    本机当前会话为兼容 Junction（DSH 缓存旧 packageDir），重启 DSH 后按
+    README 安装仓库根目录即可切换到根 manifest。
+
+---
+
+## 1. 已完成阶段与验证状态
+
+### Phase 0：环境与资产
+
+- Open Watcom v2 便携环境已解压到 `tools/watcom`；`build.bat` 仅使用局部环境变量，不修改全局环境。
+- `build.bat` 已支持：
+  - 默认/selftest：控制台 + GUI 探针编译；
+  - `verify`：编译 `tools/verify_win98.exe`；
+  - 未来 `client`：编译 `client/main.c`。
+- 本机 DSH 非交互方式已探明并封装到 `dsh98_plugin/core/dsh_adapter.py`。
+- `assets/dsh98.ico` 已生成：32×32 + 16×16 双帧，Win98 未压缩 DIB（BITMAPINFOHEADER + XOR + AND mask，32bpp BI_RGB）。
+- Phase 0 结论：通过。
+
+### Phase 1：daemon / security / manager
+
+- `daemon_manager.py`：单例、自动拉起、`GET /health`、本地 127.0.0.1 `IPC_SECRET`、优雅关闭。
+- `security.py`：
+  - 6 位一次性配对码，600 秒有效；
+  - 每 IP 每分钟最多 5 次失败尝试；
+  - 32 字节（256-bit）device_token；
+  - 服务端只持久化 SHA-256(token)，不存明文；
+  - 撤销、重配、审计日志无明文 token；
+  - Win98/WinXP 分代际结构化能力表；
+  - 路径穿越 / 敏感目录 / 保留名 / ADS 拦截。
+- `daemon.py`：
+  - 多设备注册表、完整任务状态机、断网补传与幂等去重；
+  - HTTP/1.0 网关，`Content-Length` + `Connection: close`，禁用 chunked；
+  - Win98 客户端文本统一 GBK（`.encode("gbk", errors="replace")`）；
+  - UDP 0.0.0.0:8081 自动发现；
+  - `/dl` 文件下发，SHA-256/CRC32 校验。
+- 测试：`python tools/test_phase1.py` → **112 项检查，0 失败**。
+- Phase 1 结论：通过。
+
+### Phase 2：MCP stdio 适配器
+
+- `dsh98_plugin/mcp_server.py`：无状态 JSON-RPC 2.0 MCP stdio 适配器；日志仅 stderr，stdout 仅 JSON-RPC。
+- 三个工具：
+  - `retro_status`
+  - `retro_exec`
+  - `retro_push_file`
+- 工具与设备/任务操作全部通过 `DaemonManager` 的 loopback IPC（`IPC_SECRET`），不直接读取状态文件、不维护设备状态。
+- 已生成：
+  - `dsh_mcp_config.json`（标准 `mcpServers` 示例）；
+  - `dsh98_mcp_bundle/package.json` 与 `cordis.patch.yml`（DSH 原生配置型 bundle，`@deepseek-ai/dsh-mcp-client`，stdio）。
+- 测试：`python tools/test_phase2.py` → **51 项检查，0 失败**。
+- Phase 2 结论：通过。
+- 本机 DSH profile **未修改**，bundle **未安装**。
+
+### Phase 3 Step 3.1：Win98 实机兼容性前置验证
+
+- `tools/verify_win98.c` 已按 **ANSI C89 + GBK** 编写，编译 **0 warnings / 0 errors**。
+- `tools/verify_win98.exe` 已生成：32 位 PE，`machine=0x014c`，`subsystem=3`（Console），链接 `wsock32.lib`、`user32.lib`、`kernel32.lib`。
+- 目标宏：`_WIN32_WINDOWS=0x0410`。
+- 验证内容：
+  1. `GetACP()` / `GetOEMCP()` 936 与中文显示；
+  2. `GetVersion()`/`GetVersionExA`、`GlobalMemoryStatus`、`GetDiskFreeSpaceA`、`FindFirstFileA`；
+  3. `COMSPEC`、`CreateProcessA` 临时文件重定向执行 `ver`、15000 ms 回收、Winoldap 检查；
+  4. Winsock 1.1、UDP 广播 8081、HTTP/1.0 GET /ping。
+- `tools/verify_win98.c` 已按实机发现修正：
+  - 不调用 `SetConsoleOutputCP` / `SetConsoleCP`；
+  - `CreateThread` 使用有效 `&dwThreadId`；
+  - COMSPEC 改用临时文件重定向；
+  - 无匿名管道读取路径；
+  - C89 / GBK，`0 warnings / 0 errors`。
+- **真实 Windows 98 SE 4.10.2222 实机验证：0 失败。**
+- Step 3.1 结论：通过。
+- Step 3.2 已开始并完成，见下节。
+
+### Phase 3 Step 3.2：Win98/XP 通用 C89 + GBK 客户端
+
+- `client/main.c`：4750 行 / 151,186 字节，**GBK(CP936)、无 BOM、严格 ANSI C89**；`wcc386 -w4 -ox -bt=nt -D_WIN32_WINDOWS=0x0410` 编译 **0 warnings / 0 errors**。
+- `client/dsh98.rc`：引用 `..\assets\dsh98.ico`，并含 `VS_VERSION_INFO`（id=1）。
+- `client/dsh98.exe`：77,312 字节，32 位 PE32（machine 0x014c），**GUI 子系统（subsystem=2）**，导入 `WSOCK32 / USER32 / GDI32 / ADVAPI32 / KERNEL32`，无 `WS2_32`；RT_ICON / RT_GROUP_ICON / RT_VERSION id=1 齐全。
+- `build.bat` 新增/修正：
+  - `client` → **`client\dsh98.exe`**（原输出 `build\dsh98.exe` 已改）；
+  - `clienttest` → `build\dsh98_clienttest.exe`，由**同一份 `main.c`** 加 `-DDSH98_HEADLESS_TEST` 编译的控制台 harness，供自动化验证协议层。
+- 功能：
+  - UDP `DISCOVER_DSH98_HOST` 自动发现（广播 + `127.0.0.1` 回退，解析 `DSH98_HOST|ip:port`）；
+  - `POST /pair` 首次配对并持久化 64 hex `device_token` 到 `dsh98_client.ini`；
+  - `POST /register`、`/heartbeat`、`/poll`、`/ack`、`/result` 完整状态机（ACK→RUNNING→终态；`CANCEL_REQUESTED`→`CANCELLED`）；
+  - `POST /chat` 双向自然语言（GUI 输入 + `chat` 任务）；请求体为
+    `{"text": "...", "device_snapshot": {sys.info 快照}}`，设备阻塞等待回复时
+    桌面端可用快照直接回答系统信息；
+  - `file.download` 下载 `/dl`，校验 daemon 头 `X-Content-SHA256`/`X-Content-CRC32` 与任务声明，写入同目录 `inbox\`（`.part` + `MoveFileA`）；
+  - `sys.info`、`diag.snapshot`（含 `%COMSPEC% /c ver` 临时文件重定向 + 15000 ms 回收）、`fs.list`、`fs.read`、`chat`、`file.download`；
+  - 纯 Win32 GUI（中文控件：主机/端口/自动发现/配对码/配对并连接/重新连接/断开/状态/任务/日志/对话），网络 I/O 全在工作线程。
+- 能力集冻结为 **6 项**：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`；**不声明 `fs.push`**（冻结 HTTP 面没有 client→host 上传通道），host 侧排队 `fs.push` 会被 `OP_NOT_CAPABLE` 拒绝（已测试）。
+- 测试：`python tools/test_phase3.py` → **167 项检查，0 失败**（源码/GBK/C89/AST、构建 0 警告、PE 与资源、SHA-256/CRC32 已知向量、真实 GUI 窗口冒烟、配对/任务/chat/下载/去重/离线队列/取消/发现/撤销、UDP 发现回填编辑框并由真实“配对并连接”点击验证，以及内存字节/MB、LOWORD build、>2GB 磁盘容量等数据精度断言）。
+- 期间发现并修复真实缺陷：**SHA-256 旋转方向误写为左旋**（应右旋），曾导致下载校验必失败；已用 4 组已知向量对照 `hashlib`/`zlib` 锁定。
+- Step 3.2 结论：通过。
+
+### Phase 4：Tkinter 纯视图管理伴侣
+
+- `dsh98_plugin/plugin_gui.py`：799 行，Tkinter + ttk，**纯视图**。
+- 设备列表、任务列表（状态过滤/详情/取消）、配对码（生成 + 有效期）、文件下发（设备选择/文件/远端名/覆盖/哈希预览/`/ipc/share` + `file.download`）、daemon 启动与刷新、自动刷新。
+- 所有数据经 `DaemonManager.ipc_request`（`IPC_SECRET`，127.0.0.1）实时读取；不读任何状态文件、不缓存设备/任务状态、**不调用 `manager.stop`**；关闭窗口仅销毁 Tk。
+- 自动化契约：`--selftest --action status|pair-code|push-and-snapshot` 隐藏窗口输出 JSON 后退出；正常模式可开真实窗口。
+- 测试：`python tools/test_phase4.py` → **75 项检查，0 失败**（纯视图静态约束、实时状态跟随、真实窗口、daemon 同 pid 存活、关闭后 MCP 仍可 `initialize`/`tools/list`）。
+- Phase 4 结论：通过。
+
+### 原生插件化交付（最终形态，取代 Phase 5 headless 路线）
+
+- 插件包：仓库根目录 `package.json` + `cordis.patch.yml`（根级 `dsh.bundle.patch`）；
+  运行源码在 `dsh98_native_plugin/`（`index.js`、`client.js`、`locale/{en,zh}.json`、
+  `icon.svg`、`docs/DETAIL.md`），Python 后端在 `dsh98_plugin/`。
+- 安装形态：Desktop profile `package.json` 依赖 `dsh98-bridge: link:<repo>`；`node_modules/dsh98-bridge` 为 Junction；`application: applied`，0 warnings。
+- Host 插件能力：
+  - `ctx.tools.register` 三个原生工具：`retro_status`、`retro_exec`、`retro_push_file`；
+  - `ctx.commands.register` 注册 `/dsh98`（`status` / `code` / `gui`）；
+  - 加载时与每次工具调用前 `ensureDaemon()`，通过 `python -m dsh98_plugin.core.daemon_manager start` 自启单例 daemon；
+  - `ctx.llm.stream()` + `ctx.get('agentDefaultModel').currentSelection()` 生成对话回复；
+  - 在 `127.0.0.1` 随机端口启动带 Token 的 `/chat` 桥，写 `%LOCALAPPDATA%\DSH98\dsh_bridge.json`。
+- daemon 侧：`chat_reply()` 优先读取 `dsh_bridge.json` 调桥并返回 `backend="dsh-native"`；`--chat-backend native` 可强制只走桥；无桥时才回退旧 `dsh_adapter`。
+- 实测（真实 Win98 SE，设备 `dev-...` / `WIN98-VM` / 192.0.2.50）：
+  - `sys.info`：`4.10.2222`、`memory_total_bytes=535719936`（510.9 MiB ≈ 511 MB）、ACP 936、磁盘 40944 MB；
+  - `retro_push_file`：89 字节 → `inbox\plugin-e2e.txt`，SHA-256 `698056ac…`、CRC32 `44790a4a`，设备 `verified: true`；
+  - `diag.snapshot`：`inbox_files=1`、`ver=Windows 98 [Version 4.10.2222]`；
+  - `chat` 任务：`DSH-NATIVE-OK`（设备 → daemon → 原生桥 → DSH 账号模型）；
+  - 手动停止 daemon 后调用 `retro_status` 自动拉起（新 pid 8052，1.6 s）；
+  - `retro_exec("cmd /c dir")` 被拒绝 `OP_NOT_CAPABLE`。
+- 原生工具输出字段 `memory_total_mb` 为向下取整（510）；字节字段精确，Windows 98 显示为 511 MB。
+- 结项报告：[ACCEPTANCE_PLUGIN_FINAL.md](ACCEPTANCE_PLUGIN_FINAL.md)。原生插件化结论：通过。
+
+---
+
+## 2. Win98 实机底层铁律（后续 C89 代码必须继承）
+
+1. **严禁调用 `SetConsoleOutputCP()` / `SetConsoleCP()`**
+   - Win98 返回 `ERROR_CALL_NOT_IMPLEMENTED (120)`。
+   - Win98 中文系统 `GetACP()` / `GetOEMCP()` 默认已是 936。
+   - 正式客户端为纯 GUI，不需要设置控制台代码页；直接输出/使用 GBK 字节。
+
+2. **`CreateThread()` 最后一个参数 `lpThreadId` 严禁传 `NULL`**
+   - Win98 要求有效 `DWORD dwThreadId` 变量地址。
+   - 必须：`CreateThread(..., 0, &dwThreadId)`。
+   - 传 `NULL` 在 Win98 返回 `ERROR_INVALID_PARAMETER (87)`。
+
+3. **执行 `%COMSPEC%` / `command.com` 命令时优先使用临时文件重定向**
+   - 形式：`"<COMSPEC>" /c <command> > "<temp_file>"`。
+   - 等待进程结束（15000 ms 超时回收）→ 读取临时文件 → `DeleteFileA` 删除。
+   - 正式客户端不应依赖 `CreatePipe` 匿名管道读取 `command.com` 输出，避免 16 位 command.com / Winoldap 管道兼容问题。
+   - 适用于 `ipconfig`、`ver` 等命令。
+
+4. **Winsock 1.1**
+   - `WSAStartup(MAKEWORD(1, 1), &wsaData)`。
+   - 使用 `<winsock.h>`，链接 `wsock32.lib`。
+   - 不使用 Winsock 2 专属 API。
+
+5. **C89 / GBK**
+   - 所有局部变量必须在 `{}` 块顶部声明。
+   - 不使用 `//`、`stdint.h`、`stdbool.h`、`snprintf`、`long long`、`inline`。
+   - `client/main.c` 保存为 **GBK (CP936)**。
+   - 目标 `_WIN32_WINDOWS=0x0410`。
+
+6. **`client/main.c` 是 GBK 单一源，编辑必须转换**
+   - 不要用 PowerShell 5.1 的 `Set-Content`/`>>` 直接改（默认 ANSI/UTF-16 会破坏中文）。
+   - 流程：`main.c(GBK) → UTF-8 临时文件 → 编辑 → 严格 GBK 回写`。
+   - 参考命令（Python）：
+
+     ```python
+     raw = open("client/main.c", "rb").read()
+     open("main_u8.c", "w", encoding="utf-8", newline="").write(raw.decode("gbk"))
+     # ... 编辑 main_u8.c ...
+     open("client/main.c", "wb").write(open("main_u8.c", encoding="utf-8").read().encode("gbk", "strict"))
+     ```
+
+7. **客户端能力集冻结为 6 项**
+   - `sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`。
+   - **不声明 `fs.push`**：冻结的 HTTP 面只有 loopback `/ipc/share`，没有 client→host 上传通道；文件推送走 `retro_push_file → file.download → /dl`。
+   - host 侧对未声明能力排队任务会返回 `OP_NOT_CAPABLE`（这是正确行为，不要放宽）。
+
+---
+
+## 3. 关键文件与接口契约
+
+### 3.1 文件清单
+
+```text
+<repo>\
+├── AGENTS.MD                         # 架构冻结与 Win98 铁律（含新增兼容规则）
+├── HANDOFF.md                         # 本文件
+├── README.md                          # 项目说明、安装、原生工具与验收摘要
+├── ACCEPTANCE_PHASE3_4.md             # Phase 3 Step 3.2 & Phase 4 验收报告
+├── ACCEPTANCE_PLUGIN_FINAL.md         # 原生插件化结项验收报告
+├── build.bat                          # Open Watcom 局部构建入口
+├── dsh_mcp_config.json                # 标准 mcpServers 配置示例（可选，原生插件不需要）
+├── assets/
+│   └── dsh98.ico                      # 32x32 + 16x16 Win98 DIB 图标
+├── dsh98_native_plugin/               # 原生 DSH 插件（最终交付形态）
+│   ├── package.json                   # dsh98-bridge；dsh.bundle.patch；dsh.client；locale/icon 导出
+│   ├── cordis.patch.yml               # insert dsh98-bridge 行
+│   ├── index.js                       # 原生工具 + /dsh98 命令 + daemon 自启 + chat 桥 + 侧边栏路由
+│   ├── client.js                      # Client 半边：sidebar.footer.action 入口
+│   ├── locale/{en,zh}.json            # 插件标题/描述/详情
+│   ├── icon.svg                       # 原创图标
+│   └── docs/DETAIL.md                 # 功能、用法、限制
+├── client/
+│   ├── main.c                         # GBK/C89 Win98/XP GUI 客户端（+headless harness）
+│   ├── dsh98.rc                       # 图标 + VS_VERSION_INFO
+│   └── dsh98.exe                      # 已编译 32 位 GUI 客户端
+├── build/                             # 临时构建产物（dsh98_clienttest.exe 等）
+├── dsh98_mcp_bundle/
+│   ├── package.json                   # DSH 配置型 bundle（历史 MCP 方案）
+│   └── cordis.patch.yml               # @deepseek-ai/dsh-mcp-client stdio
+├── dsh98_plugin/
+│   ├── mcp_server.py                  # 无状态 MCP stdio 适配器（历史/可选）
+│   ├── plugin_gui.py                  # Tkinter 纯视图管理伴侣（/dsh98 gui 调用）
+│   └── core/
+│       ├── daemon_manager.py          # 单例/拉起/health/IPC/stop
+│       ├── daemon.py                  # 唯一状态核心 + HTTP/UDP + /dl + dsh-native 桥
+│       ├── security.py                # 配对/Token/限流/能力表/路径
+│       └── dsh_adapter.py             # 旧 headless 回退（正常路径不再需要）
+└── tools/
+    ├── make_icon.py                   # 未压缩 DIB 图标生成
+    ├── verify_win98.c                 # GBK/C89 Win98 验证程序
+    ├── verify_win98.exe               # 已编译验证程序
+    ├── fake_win98_device.py           # Phase 2 测试用模拟设备
+    ├── test_phase1.py                 # 112 项核心测试
+    ├── test_phase2.py                 # 51 项 MCP 测试
+    ├── test_phase3.py                 # 167 项客户端验收（含 GUI 冒烟、发现回填与精度断言）
+    ├── test_phase4.py                 # 75 项纯视图验收
+    └── watcom/                        # Open Watcom v2 便携工具链
+```
+
+**原“尚不存在”清单已全部完成**：`client/main.c`、`client/dsh98.rc`、`client/dsh98.exe`、`dsh98_plugin/plugin_gui.py`。
+
+### 3.2 HTTP 网关（默认 0.0.0.0:8765）
+
+所有客户端文本响应为 **GBK**；IPC 响应为 UTF-8。HTTP/1.0，显式 `Content-Length` 和 `Connection: close`，无 chunked。
+
+| 方法/路径 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /health` | 无 | daemon 健康、pid、instance_id、端口、版本 |
+| `GET /ping` | 无 | 轻量探测，GBK JSON |
+| `GET /` | 无 | GBK HTML 状态页 |
+| `GET /dl` | 无 | GBK HTML 下载列表 |
+| `GET /dl/<file>` | 无 | 文件下发；`X-Content-SHA256` / `X-Content-CRC32` |
+| `POST /pair` | 配对码 | 6 位码换 token；每 IP 5 次/分钟失败限流 |
+| `POST /register` | Device Token | 更新 OS/PROTO/CAPS |
+| `POST /heartbeat` | Device Token | 心跳 + 任务计数 |
+| `POST /poll` | Device Token | 拉取任务；QUEUED→DELIVERED，未 ACK 可重发 |
+| `POST /ack` | Device Token | DELIVERED→ACKED |
+| `POST /result` | Device Token | RUNNING/COMPLETED/FAILED/CANCELLED 上报 |
+| `POST /chat` | Device Token | 同步自然语言对话（后端 `dsh` 或 `echo`） |
+| `POST /shutdown` | loopback + IPC Secret | 优雅停止 |
+
+设备鉴权头：
+
+```http
+Authorization: Bearer <64 hex token>
+```
+
+或：
+
+```http
+X-Device-Token: <64 hex token>
+```
+
+配对响应核心字段：
+
+```json
+{
+  "ok": true,
+  "device": { "device_id": "...", "name": "...", "generation": "win98", "proto": 1, "caps": [] },
+  "device_token": "<64 hex>",
+  "token_bytes": 32,
+  "server_caps": []
+}
+```
+
+### 3.3 本地 IPC（仅 127.0.0.1 + `X-IPC-Secret`）
+
+| 方法/路径 | 说明 |
+|---|---|
+| `GET /ipc/status` | pid/instance/端口/设备数/任务计数/配对状态 |
+| `POST /ipc/pairing/new` | 生成 6 位一次性配对码 |
+| `GET /ipc/pairing/status` | 配对码是否仍有效 |
+| `GET /ipc/devices` | 设备列表（不含 token_hash） |
+| `POST /ipc/devices/<id>/revoke` | 撤销设备并取消其活动任务 |
+| `POST /ipc/share?name=<file>&overwrite=0/1` | 原始 octet-stream 暂存文件到 daemon share；最大 2 MiB |
+| `POST /ipc/tasks` | 入队任务：device_id、kind、payload、task_id?、idempotency_key?、ttl? |
+| `GET /ipc/tasks` | 任务列表，可按 device_id/status 过滤 |
+| `GET /ipc/tasks/<id>` | 查询单个任务 |
+| `POST /ipc/tasks/<id>/cancel` | 取消任务，进入 CANCEL_REQUESTED |
+| `POST /shutdown` | 优雅关闭 daemon |
+
+`DaemonManager` 对外 API：
+
+- `ensure_running()` / `status()` / `stop()`
+- `ipc_secret()`
+- `ipc_request(method, path, payload=..., raw_body=..., content_type=..., port=...)`
+- CLI：`python -m dsh98_plugin.core.daemon_manager status|start|stop`
+
+### 3.4 任务状态机
+
+```text
+QUEUED
+  -> DELIVERED
+      -> ACKED
+          -> RUNNING
+              -> COMPLETED
+              -> FAILED
+活动任务 -> CANCEL_REQUESTED -> CANCELLED
+任意非终态 -> EXPIRED（TTL）
+```
+
+- 终态：`COMPLETED` / `FAILED` / `CANCELLED` / `EXPIRED`。
+- DELIVERED 后未 ACK，超过 `--redeliver-after`（默认 5s）重发同一 `task_id`。
+- `task_id` 与 `(device_id, idempotency_key)` 双重去重。
+- `/result` 重复上报终态幂等；非法跳转返回 409。
+- 取消通过 `POST /ipc/tasks/<id>/cancel`。
+- 任务字段包括：`task_id`、`device_id`、`kind`、`payload`、`status`、`created_at`、`expires_at`、`delivery_count`、`result`、`error`。
+
+### 3.5 能力表（PROTO=1）
+
+Win98 与 WinXP 共有：
+
+```text
+sys.info
+fs.list
+fs.read
+fs.push
+file.download
+chat
+diag.snapshot
+```
+
+仅 WinXP：
+
+```text
+screen.capture
+process.list
+```
+
+- `fs.push` 的 MVP 上限是 1 MiB。
+- `file.download` 强制目标路径为 `inbox/<name>`。
+- MCP 文件推送默认上限 2 MiB。
+- 不允许自由拼接 Shell；只接受能力表操作名。
+
+### 3.6 安全契约
+
+- 配对码：6 位、600 秒、一次性。
+- 失败限流：每 IP 每分钟 5 次，超限 429 + Retry-After。
+- device_token：32 字节随机，64 hex 传输。
+- 持久化：仅 SHA-256(token)；`security.json` 无明文。
+- 撤销/重配：`/ipc/devices/<id>/revoke` + 新配对码。
+- 审计：`audit.log` 无明文 token/配对码。
+- 路径：拒绝 `..`、绝对路径、盘符、UNC、ADS、保留设备名、敏感目录。
+- 文件上传/下载：`/ipc/share` + `/dl`，SHA-256/CRC32 校验。
+
+### 3.7 MCP stdio（`dsh98_plugin/mcp_server.py`）
+
+- UTF-8、换行分隔 JSON-RPC 2.0。
+- 生命周期：`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`、`shutdown`、`exit`。
+- stdout 仅 JSON-RPC；日志仅 stderr。
+- `tools/call` 返回：
+
+```json
+{
+  "content": [{"type": "text", "text": "<结构化 JSON>"}],
+  "isError": false
+}
+```
+
+工具：
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `retro_status` | 无 | 设备列表、generation、CAPS、online/heartbeat |
+| `retro_exec` | `device_id, operation, args=None, timeout=15` | 审核操作、阻塞至终态、超时自动 cancel |
+| `retro_push_file` | `device_id, local_path, remote_name, overwrite=False` | 2 MiB、SHA-256/CRC32、inbox 沙盒 |
+
+`retro_push_file` 流程：
+
+1. 本地文件校验、计算 SHA-256/CRC32；
+2. `POST /ipc/share` 暂存到 daemon share；
+3. 创建 `file.download` 任务；
+4. payload 强制 `path = "inbox\\<name>"`；
+5. 客户端 `/dl` 下载并写入 inbox。
+
+DSH 侧工具名通常为：
+
+```text
+mcp__dsh98__retro_status
+mcp__dsh98__retro_exec
+mcp__dsh98__retro_push_file
+```
+
+### 3.8 MCP 挂载
+
+- 通用配置：[dsh_mcp_config.json](dsh_mcp_config.json)
+  - `mcpServers.dsh98-bridge.command`：本机 Python 绝对路径；
+  - `args`：`dsh98_plugin/mcp_server.py --data-dir %LOCALAPPDATA%\DSH98`；
+  - `cwd` / `PYTHONPATH`：`<repo>`；
+  - `PYTHONIOENCODING=utf-8`。
+- DSH 原生配置型 bundle：[dsh98_mcp_bundle/cordis.patch.yml](dsh98_mcp_bundle/cordis.patch.yml)
+  - `@deepseek-ai/dsh-mcp-client`
+  - `serverName: dsh98`
+  - `transport: stdio`
+  - `command` / `args` / `cwd` / `env`
+  - `failOnStartupError: true`
+- **尚未安装到本机 DSH profile**；未修改 profile。
+
+### 3.9 客户端实现契约（`client/`）
+
+- 构建：
+  - `build.bat client` → `client/dsh98.exe`（`nt_win` GUI，链接 `wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib`）；
+  - `build.bat clienttest` → `build/dsh98_clienttest.exe`（`nt` console，`-DDSH98_HEADLESS_TEST`，同一 `main.c`）。
+- 文件与目录（均相对 `dsh98.exe` 所在目录）：
+  - `dsh98_client.ini`：`host/port/udp_port/device_name/os_name/device_id/token`（token 明文，Win98 无 DPAPI；daemon 只存 SHA-256）；
+  - `share\`：`fs.list` / `fs.read` 的暂存区；
+  - `inbox\`：`file.download` 唯一写入位置（先写 `.part` 再 `MoveFileA`）。
+- 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`（6 项，不含 `fs.push`）。
+- 任务执行顺序：`/poll` → `/ack` → `/result RUNNING` → 执行 → `/result COMPLETED|FAILED`；`CANCEL_REQUESTED` 直接回报 `CANCELLED`。
+- Harness CLI（仅 `dsh98_clienttest.exe`）：
+  - `--host H --port P [--udp-port U] [--pair-code C] [--duration SEC] [--name N] [--os O] [--chat TEXT] [--discover]`
+  - `--hash-selftest`：输出 SHA-256 / CRC32 已知向量，供 Python 与 `hashlib`/`zlib` 对拍；
+  - stdout 只输出 `TESTxxx ...` 行，便于自动化解析。
+- 非 ASCII 文件名：`/dl` 用 UTF-8 百分号编码；Win98 无 UTF-8 代码页时 GBK→UTF-8 转换失败会返回失败任务（不写半截），Win98 建议 ASCII 文件名。
+- 自动发现回填：worker 解析到 `DSH98_HOST|ip:port` 后写共享状态并递增 `endpoint_seq`；UI 定时器（350 ms）看到新序号后把 host/port 同步到「服务器/端口」编辑框，保证随后点击「配对并连接」使用发现到的地址，而不是默认 127.0.0.1。`tools/test_phase3.py` 通过真实窗口点击「自动发现」→ 校验编辑框 → 点击「配对并连接」→ 校验 daemon 设备注册来锁定该行为。
+- 计量单位（2026-12-09 精度修补）：
+  - 内存：`GlobalMemoryStatus` 的 `dwTotalPhys` / `dwAvailPhys` 是**字节**；结果同时上报 `memory_total_bytes` / `memory_avail_bytes` 与 `memory_total_mb` / `memory_avail_mb`（÷1048576），不再出现 KB 字段。
+  - 磁盘：动态加载 `GetDiskFreeSpaceExA`（64 位）计算 `disk_free_mb` / `disk_total_mb`，无该导出（部分 Win95/98）时回退 `GetDiskFreeSpaceA`；用于突破 9x FAT32 的 2047.7 MB 封顶。
+  - 版本：`WIN_98_9X` 的 build 取 `LOWORD(dwBuildNumber)`（真实值如 2222），不再使用被高字污染的原始值。
+  - `tools/verify_win98.c` 同步修正（内存字节+MB、`LOWORD` build、Ex 磁盘 API），`build.bat verify` 仍为 0 warnings / 0 errors。
+
+### 3.10 纯视图契约（`dsh98_plugin/plugin_gui.py`）
+
+- 只经 `DaemonManager` 与其 `ipc_request` 读写；禁止读 `security.json`/`tasks.json`/`daemon.json`/`ipc.secret`/`audit.log`，禁止维护设备/任务状态，禁止 `manager.stop`。
+- 关闭窗口只 `destroy()` Tk；daemon 与 MCP 不受影响（已验收：同 pid 存活、MCP 仍可 `initialize`/`tools/list`）。
+- CLI：
+  - 正常：`python dsh98_plugin/plugin_gui.py [--data-dir DIR] [--auto-start]`；
+  - 自动化：`--selftest --action status|pair-code|push-and-snapshot`（隐藏窗口、输出 JSON、退出），`--snapshot-out FILE` 可落盘。
+- 管理动作与 MCP 同源：生成配对码、撤销设备、取消任务、文件下发（`/ipc/share` + `file.download`）。
+
+### 3.11 原生 DSH 插件契约（`dsh98_native_plugin/`，最终交付形态）
+
+- 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
+  `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
+  插入行 `id: dsh98-bridge`。
+- 版本：`1.0.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
+- 环境变量（均可选）：
+  - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
+  - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
+  - `DSH98_DATA_DIR`：daemon 数据目录（默认 `%LOCALAPPDATA%\DSH98`）。
+- 原生工具（`ctx.tools.register`）：`retro_status`、`retro_exec`、`retro_push_file`；
+  参数与 MCP 版本一致，但**不经过 MCP client**，直接走 daemon loopback IPC。
+- 命令：`/dsh98`（`status` / `code` / `gui`）；`gui` 与 `status` 行为见 README。
+- 左侧栏入口（Client 半边）：
+  - `dsh.client`（`platform: web`、`immediately: true`、`inject: ["@deepseek-ai/dsh-client-ui-sidebar"]`）；
+  - `client.js` 在 `sidebar.footer.action` 注册 `id: dsh98-bridge`、`order: 20`；
+    owner prop `wide` 为 true 时显示图标 + “DSH-98”，收起为 56px 图标栏时只显示图标；
+  - 点击调用 Host 路由 `POST /dsh98/open-gui`（仅 loopback），由 Host 启动
+    `dsh98_plugin/plugin_gui.py`；辅助路由 `GET /dsh98/status` 返回 daemon/设备摘要；
+  - 路由返回 JSON，不暴露 device token 或 IPC secret。
+- 重装/升级：修改 `package.json`（尤其 `dsh.client`）后需要
+  `remove_bundle` + `install_bundle` 让 Client 清单重新扫描；浏览器侧如未立即出现
+  入口，刷新页面一次。修改 `index.js` 后需要重启 DSH 以加载新模块代际。
+- daemon 自启：插件加载时与每次工具调用前 `ensureDaemon()`，调用
+  `python -m dsh98_plugin.core.daemon_manager start --data-dir <DATA_DIR>`。
+- chat 桥：
+  - 插件在 `127.0.0.1` 随机端口监听 `POST /chat`，校验 `X-Bridge-Token`；
+  - 描述符 `%LOCALAPPDATA%\DSH98\dsh_bridge.json`（0600）：
+    `{version,url,token,pid,updated_at,backend:"dsh-native"}`；
+  - daemon `chat_reply()` 会把当前设备 `device_id` 与客户端附带的
+    `device_snapshot` 放进桥请求负载；
+  - 桥注入“已配对 Win98/XP 设备”系统提示，并用
+    `ctx.llm.stream({provider,model,messages,system,tools})` 完成最多 4 轮工具循环；
+    provider/model 取自 `ctx.get('agentDefaultModel').currentSelection()`；
+  - 设备等待聊天回复期间无法 `/poll`：同设备 `retro_exec` 直接返回错误
+    （让模型用快照/`retro_status` 回答）；`retro_push_file` 与
+    `retro_download_to_device` 对当前设备 **queue-only**，返回 `queued=true`，
+    任务在本条回复后由设备执行；
+  - 暴露给模型的工具：三个注册工具 + 桥内私有 `retro_download_to_device`
+    （公开 http(s) 下载到临时目录，≤2 MiB，随后 `retro_push_file` 推入
+    `inbox\`；回环/私网/链路本地/凭据 URL 与空文件被拒绝，不执行下载物）；
+  - daemon `chat_reply()` 优先用桥（返回 `backend="dsh-native"`），无桥才回退旧 headless；
+    `--chat-backend native` 强制只走桥。
+- 重装/升级：修改插件文件后移除并重新添加目录（或重跑 `plugin_manager install_bundle`）；
+  修改 `index.js` 后重启 DSH，或用 `plugin_manager set_plugin` 禁用/启用
+  `include:dsh98-bridge` 热重载（本次已验证）。
+---
+
+## 4. 已知环境前提
+
+### DSH
+
+- DSH 版本：`0.2.2-rc.5`。
+- 启动器：
+  `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+- `DSH_HOME`：`%USERPROFILE%\.dsh`
+- 非交互调用已验证：
+
+```bat
+dsh --profile headless --json --permission-mode read-only --approval-policy never -
+```
+
+任务通过 stdin 传入；NDJSON 事件中取 `final.text`。
+
+- 模型配置：
+  - desktop patch（**当前生效**）：`deepseek-account` / `deepseek-flash` / reasoningEffort high；
+  - headless（仅旧回退）：`deepseek-official` / `deepseek-flash`。
+- **原生插件路径不需要 `DEEPSEEK_API_KEY`**：`POST /chat` 经 `dsh_bridge.json` 调用
+  `ctx.llm.stream()`，复用 Desktop 已登录账号；`--chat-backend native` 强制只走桥。
+- 旧 headless 路线仍需 `DEEPSEEK_API_KEY`（缺失报 `MISSING_CREDENTIAL`），仅在没有桥时回退，
+  且不得写入仓库。
+- `dsh_adapter.py` 保留 discovery / model config / ask 映射作兼容回退；原生工具与桥不依赖它。
+- 本机 Desktop profile 已安装并启用 `dsh98-bridge` 插件；profile 依赖为
+  `link:<repo>`。
+
+### 运行时
+
+- 默认 daemon 数据目录：`%LOCALAPPDATA%\DSH98`（可被 `DSH98_DATA_DIR` 覆盖）。
+- 当前本机 Python（MCP 配置使用）：
+  `python`
+- 仓库路径：`<repo>`。
+- 文件：
+  `daemon.json`、`ipc.secret`、`security.json`、`tasks.json`、`audit.log`、`daemon.log`、`share/`。
+- 默认端口：HTTP `8765`、UDP `8081`。
+- 当前最后已知 daemon：由插件自启，端口 8765/8081；不要假定 PID 不变，使用
+  `DaemonManager.status()` / `ensure_running()` 或原生 `retro_status`。
+- 原生插件数据：同一目录下新增 `dsh_bridge.json`（DSH 插件的 chat 桥描述符，0600）。
+- 防火墙：此前因无管理员权限未自动添加规则；若新环境 Win98 无法访问，需管理员放行 TCP 8765 / UDP 8081（`LocalSubnet` 即可）。
+
+### 构建
+
+- Open Watcom v2：`tools/watcom`（`binnt64` 优先，`binnt` 回退）。
+- `build.bat verify` 生成 `tools/verify_win98.exe`（已存在）。
+- `build.bat selftest` 可用。
+- `build.bat client` → **`client\dsh98.exe`**（GUI，`nt_win`，已就绪）。
+- `build.bat clienttest` → `build\dsh98_clienttest.exe`（console harness，`-DDSH98_HEADLESS_TEST`）。
+- 编译参数：`-bt=nt -w4 -ox -D_WIN32_WINDOWS=0x0410`；链接 `wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib`。
+- 源码：`client/main.c` 与 `tools/verify_win98.c` 均为 **GBK 编码、无 BOM**、C89，`0 warnings / 0 errors`。
+- 注意：PowerShell 5.1 直接用 `Set-Content`/`>` 改 `main.c` 会破坏 GBK，见第 2 节第 6 条。
+
+### 测试
+
+```powershell
+python tools/test_phase1.py    # 112 checks, 0 failed
+python tools/test_phase2.py    #  51 checks, 0 failed
+python tools/test_phase3.py    # 167 checks, 0 failed
+python tools/test_phase4.py    #  75 checks, 0 failed
+cmd /c build.bat verify        # tools/verify_win98.exe
+cmd /c build.bat selftest      # toolchain probe
+```
+
+### 原生插件验证
+
+```powershell
+# 安装（本机已执行；重装时在 DSH 设置→插件 移除并重新添加仓库根目录）
+plugin_manager install_bundle target=<repo>
+
+# 当前会话直接调用（无需 MCP 配置）
+retro_status
+retro_exec(device_id="dev-...", operation="sys.info", timeout=45)
+retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", remote_name="plugin-e2e.txt")
+
+# 管理入口（DSH 对话输入）
+/dsh98 status
+/dsh98 code
+/dsh98 gui
+```
+
+- 插件桥文件：`%LOCALAPPDATA%\DSH98\dsh_bridge.json`；DSH 重启后会重写。
+- 插件行/配置可用 `cordis_inspect_query` 的 `Config.listConfigs(name="dsh98-bridge")` 与
+  `Tool.listTools` 确认；安装结果以 `application: applied` 为准。
+
+- 所有测试使用临时数据目录和随机端口；Phase 2/3/4 使用 `--chat-backend echo`，不消耗真实模型凭据。
+- 测试结束自动清理 daemon / 客户端进程 / 临时目录；GUI 一律带超时（Phase 3 用真实窗口 + `WM_CLOSE`，Phase 4 用 selftest + 真实窗口）。
+- Phase 3 的协议层验证使用 `build\dsh98_clienttest.exe`（同一 `main.c`），生产 GUI 只做有界冒烟，不会阻塞 CLI。
+
+---
+
+## 5. Next Action
+
+### 已完成
+
+1. **Phase 3 Step 3.2**：`client/main.c`（GBK/C89）+ `client/dsh98.rc` + `client/dsh98.exe`，`build.bat client` / `clienttest` 就绪；**167 项验收 0 失败**。
+2. **Phase 4**：`dsh98_plugin/plugin_gui.py` 纯视图；**75 项验收 0 失败**。
+3. **原生插件化（最终形态）**：根 `package.json` + `cordis.patch.yml` 为市场 manifest，源码在 `dsh98_native_plugin/`；本机 Desktop profile 当前以兼容 Junction 挂载，重启后按 README 安装仓库根目录；
+   - 三个原生工具在本会话直接可用；
+   - daemon 自启验证通过（停止后由插件拉起，pythonw 无控制台）；
+   - 真实 Win98 设备端到端：Build 2222、内存 535,719,936 字节（≈511 MB）、inbox SHA-256/CRC32 校验通过；
+   - `/chat` 复用 Desktop 账号（`deepseek-account` / `deepseek-flash`），不再需要 `DEEPSEEK_API_KEY`。
+4. 验收记录：[ACCEPTANCE_PLUGIN_FINAL.md](ACCEPTANCE_PLUGIN_FINAL.md)、[ACCEPTANCE_PHASE3_4.md](ACCEPTANCE_PHASE3_4.md)。
+5. **2026-12-09 实机体验修复**：
+   - 客户端“运行日志”改为自动折行的只读多行 EDIT（无 `ES_AUTOHSCROLL`，解除 32 KB 上限），`client/dsh98.exe` 已重编译；
+   - `/chat` 桥挂载工具调用并把 `device_id` 传给模型，新增桥内下载→`inbox\` 私有工具；
+   - **部署动作**：新版 `index.js` 已通过 `plugin_manager` 重载插件生效（无需再重启 DSH；下次冷启动会通过 `ctx.inject(['webServer'])` 等待路由服务）；新版客户端已推送到设备 `C:\DSH98\inbox\dsh98-new.exe`（84,992 字节，SHA-256 `dac572a6…bb29f722`），关闭旧客户端后覆盖 `C:\DSH98\DSH98.EXE` 并重启即可；daemon 当前 pid 50416，已加载新版 `daemon.py`。
+
+### 后续可选（不阻塞交付）
+
+- 在 Win98 实机再走一遍完整 GUI 交互（`/dsh98` 命令、配对码输入、任务/日志面板）作为人工复测；
+- 如需 `memory_total_mb` 显示为四舍五入的 511，可把 `bytes_to_mb` 改为四舍五入并重新编译、替换客户端；
+- 按 v2 规划评估大文件断点续传、远程桌面、多设备编排（**当前禁止擅自扩充**）。
+
+### 维护提醒
+
+- 修改 `dsh98_native_plugin/index.js` 后需重启 DSH 以加载新模块代际；仅改 Python/客户端不必重启插件。
+- 插件安装使用 `link:` 目录，仓库文件即生效；卸载插件不会删除 daemon 数据与已配对设备。
+- 不创建独立状态源；设备/任务状态只经 daemon。
+- 不放宽 `fs.push`：能力集冻结为 6 项，host 拒绝未声明能力是预期行为。
+- 不把 `DEEPSEEK_API_KEY` 写进仓库或测试脚本；原生路径不再需要它。

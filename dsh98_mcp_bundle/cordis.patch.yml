@@ -1,0 +1,17 @@
+# DSH-98 Bridge MCP stdio adapter (configuration-only bundle)
+# The historical MCP adapter is optional; the native DSH plugin is the
+# supported delivery path. Adjust `cwd` to the repository root when using it.
+- insert:
+    - id: dsh98-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: dsh98
+        transport: stdio
+        command: 'python'
+        args:
+          - 'dsh98_plugin/mcp_server.py'
+        cwd: '.'
+        env:
+          PYTHONPATH: '.'
+          PYTHONIOENCODING: 'utf-8'
+        failOnStartupError: true

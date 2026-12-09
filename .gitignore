@@ -1,0 +1,71 @@
+# ---------------------------------------------------------------------------
+# DSH-98 Bridge - local build, toolchain and runtime exclusions
+# ---------------------------------------------------------------------------
+
+# Compiled binaries / linker intermediates
+*.exe
+*.obj
+*.res
+*.dll
+*.lib
+*.pdb
+*.map
+*.ilk
+*.exp
+*.zip
+
+# Build and release output
+build/
+dist/
+release/
+out/
+artifacts/
+
+# Portable Open Watcom toolchain (large, redistributed separately by its owner)
+tools/watcom/
+
+# Python bytecode and environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Daemon / client runtime state and credentials
+*.secret
+dsh_bridge.json
+dsh98_client.ini
+security.json
+tasks.json
+daemon.json
+audit.log
+*.log
+ipc.secret
+
+# Local runtime folders created next to the client
+client/inbox/
+client/share/
+inbox/
+share/
+
+# Environment and editor / OS metadata
+.env
+.env.*
+*.pem
+*.pfx
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node dependency trees (the plugin itself has no runtime dependencies)
+node_modules/
+
+# Temporary test / scratch files
+tmp/
+temp/
+*.tmp

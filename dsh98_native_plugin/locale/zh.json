@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH-98 复古桥",
+    "description": "为 Win98/XP 设备提供原生 retro_status、retro_exec、retro_push_file 工具，并集成守护进程管理、/dsh98 管理入口与使用 DSH 账号模型的对话桥。"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "dsh98-bridge": {
+      "command": "python",
+      "args": [
+        "dsh98_plugin/mcp_server.py"
+      ],
+      "cwd": ".",
+      "env": {
+        "PYTHONPATH": ".",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

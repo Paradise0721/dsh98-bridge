@@ -1,0 +1,354 @@
+# DSH-98 Bridge
+
+[中文](#中文) | [English](#english)
+
+Native **DeepSeek Harness (DSH)** bridge for **Windows 98 SE / Windows XP** retro
+devices. The plugin exposes audited device tools, manages a local daemon, and lets
+the Win98/XP chat box reuse your DSH account model with real tool calling.
+
+---
+
+## 中文
+
+### 简介
+
+DSH-98 Bridge 把一台运行 **Windows 98 SE** 或 **Windows XP** 的老设备接入
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。台式机侧是
+一个 DSH 原生插件（Cordis Host 插件），老设备侧是一个零依赖的单文件 Win32
+客户端（C89 / GBK / Winsock 1.1）。
+
+- 老设备无需安装 Python、Node.js 或任何运行时；
+- 插件使用 DSH 当前 profile 的账号与模型，不需要 `DEEPSEEK_API_KEY`；
+- 设备只能执行白名单能力，文件只能进入客户端 `inbox\` 沙盒。
+
+### 架构
+
+```text
+DSH Desktop (Cordis Host)
+ └─ dsh98-bridge plugin
+     ├─ native tools: retro_status / retro_exec / retro_push_file
+     ├─ /dsh98 command → Tkinter management view
+     ├─ daemon autostart (pythonw + CREATE_NO_WINDOW, no console window)
+     └─ loopback /chat bridge (X-Bridge-Token, DSH account model + tools)
+          ↕ loopback IPC (X-IPC-Secret, 127.0.0.1)
+
+DSH-98 daemon (Python, single state source)
+ ├─ HTTP/1.0 gateway 0.0.0.0:8765 (GBK boundary; /pair /poll /result /chat /dl)
+ └─ UDP discovery 0.0.0.0:8081
+
+          ↕ LAN / GBK
+
+Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
+```
+
+### 核心特性
+
+- **原生工具**：`retro_status`（设备/在线/任务）、`retro_exec`（白名单能力）、
+  `retro_push_file`（本地文件 → 设备 `inbox\`，SHA-256/CRC32 校验）。
+- **带工具的聊天桥**：Win98 聊天框中的模型可查询设备、使用即时系统快照，并把
+  文件排队推送到 `inbox\`；聊天阻塞期间不会等待同一设备的轮询任务。
+- **守护进程静默自启**：Windows 下使用 `pythonw.exe`、`CREATE_NO_WINDOW` 和隐藏
+  `STARTUPINFO`，不弹出黑色控制台窗口。
+- **管理入口**：左侧栏 **DSH-98** 按钮打开单实例 Tkinter 管理视图（设备、任务、
+  配对码、文件下发）。
+- **自动发现与配对**：UDP 广播发现台式机；六位一次性配对码换取 32 字节设备 Token。
+- **跨代际编码隔离**：DSH/外网 UTF-8，Bridge ↔ 老设备严格 GBK（`errors="replace"`）。
+- **可审计**：操作只接受能力名，不接受自由拼接 Shell；所有任务有状态机与终态。
+
+### 环境要求
+
+| 位置 | 要求 |
+|---|---|
+| 宿主机 | Windows 10/11（x64），已安装并登录 DSH Desktop |
+| 宿主机 Python | Python 3.10+（默认 `python`；可用 `DSH98_PYTHON` 指定） |
+| 目标机 | Windows 98 SE 或 Windows XP，32 位，Winsock 1.1 |
+| 网络 | 同一局域网；TCP 8765 与 UDP 8081 可达 |
+| 构建客户端（可选） | Open Watcom v2（`tools/watcom`，`build.bat` 使用局部环境变量） |
+
+### 安装
+
+#### 方式一：DSH 插件市场（推荐）
+
+插件提交到 [dsh.so](https://www.dsh.so/) / [dshplugins.ai](https://dshplugins.ai/)
+后，可在 DSH 的 **设置 → 插件** 中搜索 **DSH-98 Bridge** 并安装。审核通过前，请使用
+下面的 GitHub / 本地目录方式。
+
+#### 方式二：GitHub / 源码
+
+```powershell
+git clone https://github.com/Paradise0721/dsh98-bridge.git
+cd dsh98-bridge
+```
+
+在 DSH 中任选一种方式安装仓库根目录（根 `package.json` 即插件 manifest）：
+
+- **设置 → 插件 → 添加插件**，选择仓库根目录；
+- 或在 DSH 对话中调用：
+  ```text
+  plugin_manager install_bundle target=<repo>
+  ```
+
+安装后确认插件状态为 `application: applied`、`warnings: []`，左侧栏出现 **DSH-98**。
+
+常用环境变量（均可选）：
+
+| 变量 | 说明 |
+|---|---|
+| `DSH98_PYTHON` | 宿主机 Python 路径；默认 `python` |
+| `DSH98_REPO_ROOT` | 仓库根；默认取插件源码目录父级 |
+| `DSH98_DATA_DIR` | daemon 数据目录；默认 `%LOCALAPPDATA%\DSH98` |
+
+#### Win98 / XP 客户端
+
+从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.0.0.zip`，解压得到：
+
+```text
+dsh98.exe
+使用说明_Win98_XP.txt
+```
+
+把 `dsh98.exe` 放到老设备上的任意目录（推荐 `C:\DSH98\`），双击运行。首次使用
+需要配对：
+
+1. 在 DSH 对话输入 `/dsh98 code`，得到六位一次性配对码（600 秒有效）；
+2. 在客户端输入台式机地址/端口与配对码，点击 **配对并连接**；
+3. 配对成功后 Token 保存在客户端同目录 `dsh98_client.ini`，后续自动重连。
+
+也可以从源码自行编译：
+
+```bat
+build.bat client
+:: 产物：client\dsh98.exe
+```
+
+### 使用
+
+```text
+/dsh98          打开 Tkinter 管理视图（设备 / 任务 / 配对码 / 文件下发）
+/dsh98 status   输出 daemon 与设备摘要
+/dsh98 code     生成六位一次性配对码
+```
+
+在 Win98 聊天框里可以直接说：
+
+- “查看这台设备的系统信息” → 使用客户端随聊天附带的快照回答；
+- “把文件推到设备” → 排队到本条回复后写入 `inbox\`；
+- 设备离线或任务超时会如实说明，不会伪造成功。
+
+### 端口、权限与安全边界
+
+- **只用于局域网**：daemon 监听 `0.0.0.0:8765`（HTTP）与 `0.0.0.0:8081`（UDP
+  发现），面向同一局域网内已配对设备。**不要把端口映射/转发到公网**；防火墙只需
+  放行 `LocalSubnet`。不建议在不可信共享网络使用。
+- **配对**：六位一次性码，默认 600 秒；每 IP 每分钟最多 5 次失败；设备 Token 为
+  32 字节随机值，服务端只保存 SHA-256，不存明文。
+- **本地 IPC**：管理视图与 MCP 只经 `127.0.0.1` + 随机 `IPC_SECRET` 访问 daemon。
+- **白名单操作**：客户端只声明 6 项能力：`sys.info`、`fs.list`、`fs.read`、
+  `file.download`、`chat`、`diag.snapshot`；不声明 `fs.push`。不接受任意 Shell。
+- **文件沙盒**：`file.download` 只能写入客户端同目录 `inbox\`，先写 `.part` 再
+  `MoveFileA`；拒绝路径穿越、绝对路径、盘符、UNC、ADS、保留设备名与敏感系统文件名；
+  单文件上限 2 MiB，并校验 SHA-256/CRC32。
+- **聊天桥**：只监听 `127.0.0.1`，使用每次启动随机 Token；系统信息用客户端快照回答；
+  同设备 `retro_exec` 在聊天阻塞期间直接拒绝，文件推送 queue-only，回复后设备才下载。
+- **不执行下载物**：桥内下载工具只接受公开 http(s)（拒绝回环/私网/链路本地/凭据
+  URL），下载到宿主机临时目录后推送，绝不安装或运行。
+- **数据位置**：`%LOCALAPPDATA%\DSH98`（daemon.json、security.json、tasks.json、
+  audit.log、share/ 等）；客户端配置在 `dsh98.exe` 同目录。
+
+### 构建与测试
+
+```powershell
+cmd /c build.bat client        # client\dsh98.exe
+cmd /c build.bat clienttest    # build\dsh98_clienttest.exe（自动化 harness）
+cmd /c build.bat verify        # tools\verify_win98.exe
+python tools/test_phase1.py    # daemon/security/core   112 checks
+python tools/test_phase2.py    # MCP stdio               51 checks
+python tools/test_phase3.py    # C89/GBK client         167 checks
+python tools/test_phase4.py    # Tkinter pure view       75 checks
+```
+
+### 许可证
+
+[MIT](LICENSE)。图标与源码均由本项目贡献者原创或按兼容许可证提供。
+
+---
+
+## English
+
+### Overview
+
+DSH-98 Bridge connects a **Windows 98 SE** or **Windows XP** machine to
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The host side
+is a native DSH plugin (Cordis Host plugin); the retro side is a zero-dependency,
+single-file Win32 client written in ANSI C89 with GBK and Winsock 1.1.
+
+- The retro device needs no Python, Node.js, or extra runtime.
+- The plugin uses the current DSH profile's account and model; no
+  `DEEPSEEK_API_KEY` is required.
+- The device can execute only whitelisted capabilities, and files can land only in
+  the client-side `inbox\` sandbox.
+
+### Architecture
+
+```text
+DSH Desktop (Cordis Host)
+ └─ dsh98-bridge plugin
+     ├─ native tools: retro_status / retro_exec / retro_push_file
+     ├─ /dsh98 command → Tkinter management view
+     ├─ daemon autostart (pythonw + CREATE_NO_WINDOW, no console window)
+     └─ loopback /chat bridge (X-Bridge-Token, DSH account model + tools)
+          ↕ loopback IPC (X-IPC-Secret, 127.0.0.1)
+
+DSH-98 daemon (Python, single source of state)
+ ├─ HTTP/1.0 gateway 0.0.0.0:8765 (GBK boundary; /pair /poll /result /chat /dl)
+ └─ UDP discovery 0.0.0.0:8081
+
+          ↕ LAN / GBK
+
+Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
+```
+
+### Features
+
+- **Native tools**: `retro_status` (devices/online/tasks), `retro_exec`
+  (whitelisted capabilities), and `retro_push_file` (local file → device `inbox\`,
+  SHA-256/CRC32 verified).
+- **Tool-calling chat bridge**: the model in the Win98 chat can inspect devices,
+  answer from a fresh device snapshot, and queue file pushes to `inbox\` without
+  deadlocking on the device's own polling loop.
+- **Silent daemon autostart**: uses `pythonw.exe`, `CREATE_NO_WINDOW`, and a hidden
+  `STARTUPINFO` on Windows; no black console window.
+- **Management entry**: the **DSH-98** sidebar button opens a single-instance
+  Tkinter view (devices, tasks, pairing code, file delivery).
+- **Discovery and pairing**: UDP broadcast discovery; a six-digit one-time code
+  exchanges a 32-byte device token.
+- **Encoding boundary**: UTF-8 inside DSH; strict GBK between the bridge and the
+  retro device (`errors="replace"`).
+- **Auditable**: only capability names, never free-form shell; every task has a
+  state machine and a terminal state.
+
+### Requirements
+
+| Side | Requirement |
+|---|---|
+| Host | Windows 10/11 (x64) with DSH Desktop installed and signed in |
+| Host Python | Python 3.10+ (`python` by default; override with `DSH98_PYTHON`) |
+| Target | Windows 98 SE or Windows XP, 32-bit, Winsock 1.1 |
+| Network | Same LAN; TCP 8765 and UDP 8081 reachable |
+| Client build (optional) | Open Watcom v2 (`tools/watcom`; `build.bat` uses local env only) |
+
+### Installation
+
+#### Option 1: DSH plugin marketplace (recommended)
+
+Once listed on [dsh.so](https://www.dsh.so/) / [dshplugins.ai](https://dshplugins.ai/),
+install **DSH-98 Bridge** from **Settings → Plugins**. Until then, use the GitHub or
+local-directory option below.
+
+#### Option 2: GitHub / source
+
+```powershell
+git clone https://github.com/Paradise0721/dsh98-bridge.git
+cd dsh98-bridge
+```
+
+Install the repository root in DSH (the root `package.json` is the plugin manifest):
+
+- **Settings → Plugins → Add plugin**, select the repository root; or
+- call in DSH:
+  ```text
+  plugin_manager install_bundle target=<repo>
+  ```
+
+Confirm `application: applied`, `warnings: []`, and the **DSH-98** sidebar entry.
+
+Optional environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `DSH98_PYTHON` | Host Python path (default `python`) |
+| `DSH98_REPO_ROOT` | Repository root (defaults to the plugin source parent) |
+| `DSH98_DATA_DIR` | Daemon data directory (default `%LOCALAPPDATA%\DSH98`) |
+
+#### Windows 98 / XP client
+
+Download `dsh98-client-win98-xp-v1.0.0.zip` from GitHub Releases. It contains:
+
+```text
+dsh98.exe
+使用说明_Win98_XP.txt
+```
+
+Place `dsh98.exe` anywhere on the retro machine (recommended `C:\DSH98\`) and run
+it. First use requires pairing:
+
+1. In DSH, run `/dsh98 code` to get a six-digit one-time code (600 seconds);
+2. Enter the host address/port and the code in the client, then click
+   **Pair and connect**;
+3. The token is saved in `dsh98_client.ini` beside the client for later reconnects.
+
+Build from source instead:
+
+```bat
+build.bat client
+:: output: client\dsh98.exe
+```
+
+### Usage
+
+```text
+/dsh98          open the Tkinter management view (devices / tasks / pairing / files)
+/dsh98 status   print daemon and device summary
+/dsh98 code     generate a six-digit one-time pairing code
+```
+
+In the Win98 chat you can say:
+
+- "Show this device's system information" → answered from the snapshot attached by
+  the client;
+- "Push this file to the device" → queued and executed after the current reply;
+- Offline devices and timed-out tasks are reported honestly; success is never
+  fabricated.
+
+### Ports, permissions, and security boundary
+
+- **LAN only**: the daemon listens on `0.0.0.0:8765` (HTTP) and `0.0.0.0:8081`
+  (UDP discovery) for paired devices on the same LAN. **Never port-forward or expose
+  these ports to the public internet.** Allow only `LocalSubnet` in the firewall;
+  avoid untrusted shared networks.
+- **Pairing**: six-digit one-time code, 600 seconds by default; at most five failed
+  attempts per IP per minute; device tokens are 32 random bytes and only their
+  SHA-256 is stored.
+- **Local IPC**: the management view and MCP use `127.0.0.1` plus a random
+  `IPC_SECRET`.
+- **Whitelisted operations**: the client declares exactly six capabilities:
+  `sys.info`, `fs.list`, `fs.read`, `file.download`, `chat`, `diag.snapshot`; it
+  does **not** declare `fs.push`. Free-form shell commands are rejected.
+- **File sandbox**: `file.download` writes only to the client's `inbox\` (`.part`
+  then `MoveFileA`); traversal, absolute paths, drive letters, UNC, ADS, reserved
+  device names, and sensitive system filenames are rejected. Limit: 2 MiB, verified
+  with SHA-256/CRC32.
+- **Chat bridge**: loopback-only, per-launch random token; system information comes
+  from the client snapshot; same-device `retro_exec` is rejected while the device is
+  waiting for a reply, and file pushes are queue-only.
+- **No execution of downloads**: the private download tool accepts public http(s)
+  only (loopback/private/link-local/credential URLs are rejected), downloads to a
+  host temp directory, then pushes to `inbox\`; it never installs or runs the file.
+- **Data location**: `%LOCALAPPDATA%\DSH98` (daemon.json, security.json, tasks.json,
+  audit.log, share/, …); client config lives beside `dsh98.exe`.
+
+### Build and test
+
+```powershell
+cmd /c build.bat client        # client\dsh98.exe
+cmd /c build.bat clienttest    # build\dsh98_clienttest.exe (automation harness)
+cmd /c build.bat verify        # tools\verify_win98.exe
+python tools/test_phase1.py    # daemon/security/core   112 checks
+python tools/test_phase2.py    # MCP stdio               51 checks
+python tools/test_phase3.py    # C89/GBK client         167 checks
+python tools/test_phase4.py    # Tkinter pure view       75 checks
+```
+
+### License
+
+[MIT](LICENSE). Icons and source are original or provided under compatible licenses.

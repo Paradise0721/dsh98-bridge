@@ -1,0 +1,4947 @@
+/*
+ * DSH-98 Bridge - Phase 3 Step 3.2
+ * Win98 / WinXP thin client (strict ANSI C89, Win32 GUI, GBK/CP936 source).
+ *
+ * This file is stored as GBK (CP936): every user-visible string is Simplified
+ * Chinese and is emitted/consumed byte-for-byte with the bridge core, which
+ * speaks GBK at the retro boundary.
+ *
+ * Hard rules inherited from Phase 3 Step 3.1 (real Windows 98 SE 4.10.2222):
+ *   - SetConsoleOutputCP()/SetConsoleCP() must never be called (120 on Win98);
+ *     this program is a GUI subsystem binary and needs no console code page.
+ *   - CreateThread() must receive a valid DWORD thread-id address, never NULL.
+ *   - %COMSPEC% output uses a temp file with a 15000 ms reap timeout.
+ *   - Winsock 1.1 only: WSAStartup(MAKEWORD(1, 1), &wsa) + wsock32.lib.
+ *   - ANSI C89: no //, no stdint.h/stdbool.h, no long long, no declarations
+ *     after statements.
+ *
+ * Build: build.bat client      -> client\dsh98.exe       (nt_win GUI)
+ *        build.bat clienttest  -> build\dsh98_clienttest.exe (console harness
+ *                                 compiled from this same file for automation)
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winsock.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+
+/* Icon resource id, kept in sync with client\dsh98.rc. */
+#define DSH98_ICON_ID            1
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                          */
+/* ------------------------------------------------------------------ */
+#define DSH98_CLIENT_VERSION     "1.0.0-phase3"
+#define DSH98_PROTO_VERSION      1
+#define DSH98_DEFAULT_PORT       8765
+#define DSH98_DEFAULT_UDP_PORT   8081
+#define DSH98_DISCOVERY_REQUEST  "DISCOVER_DSH98_HOST"
+#define DSH98_DISCOVERY_PREFIX   "DSH98_HOST|"
+#define DSH98_CONFIG_NAME        "dsh98_client.ini"
+#define DSH98_STAGING_DIR        "share"
+#define DSH98_INBOX_DIR          "inbox"
+
+#define DSH98_LOG_MAX            100
+#define DSH98_LOG_LINE           512
+#define DSH98_TASK_MAX           100
+#define DSH98_TASK_LINE          140
+#define DSH98_CHAT_MAX           1024
+
+#define DSH98_CONNECT_TIMEOUT_MS 5000
+#define DSH98_HTTP_TIMEOUT_MS    15000
+#define DSH98_CHAT_TIMEOUT_MS    120000
+#define DSH98_DISCOVERY_WAIT_MS  1500
+#define DSH98_PROCESS_WAIT_MS    15000
+
+#define DSH98_MAX_RESPONSE       (17L * 1024L * 1024L)
+#define DSH98_MAX_TEXT_READ      (32L * 1024L)
+#define DSH98_MAX_CHAT_CHARS     4000
+#define DSH98_MAX_LIST_ENTRIES   100
+#define DSH98_MAX_CAPS           8
+
+#define DSH98_RESULT_OK          0
+#define DSH98_RESULT_ERROR       1
+#define DSH98_RESULT_AUTH        2
+#define DSH98_RESULT_PAIR        3
+
+#define DSH98_UI_IDLE            0
+#define DSH98_UI_CONNECTING      1
+#define DSH98_UI_CONNECTED       2
+#define DSH98_UI_NEEDS_PAIR      3
+
+/* ------------------------------------------------------------------ */
+/* Small growable byte buffer                                         */
+/* ------------------------------------------------------------------ */
+typedef struct sbuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} sbuf;
+
+/* ------------------------------------------------------------------ */
+/* Minimal JSON document model                                        */
+/* ------------------------------------------------------------------ */
+#define JV_NULL   0
+#define JV_BOOL   1
+#define JV_NUMBER 2
+#define JV_STRING 3
+#define JV_ARRAY  4
+#define JV_OBJECT 5
+
+typedef struct jval {
+    int type;
+    int boolean;
+    long number;
+    char *text;
+    struct jval *child;
+    struct jval *next;
+    char *key;
+} jval;
+
+typedef struct jpool {
+    char *base;
+    size_t used;
+    size_t cap;
+} jpool;
+
+/* ------------------------------------------------------------------ */
+/* HTTP response                                                      */
+/* ------------------------------------------------------------------ */
+typedef struct http_resp {
+    int status;
+    sbuf body;
+    char sha256[65];
+    char crc32[9];
+} http_resp;
+
+/* ------------------------------------------------------------------ */
+/* Connection context (worker-thread private copy)                    */
+/* ------------------------------------------------------------------ */
+typedef struct client_conn {
+    char host[64];
+    int port;
+    char token[65];
+    char device_id[64];
+    char device_name[72];
+    char os_name[72];
+    char base_dir[MAX_PATH];
+    unsigned long last_heartbeat;
+    int registered;
+} client_conn;
+
+/* ------------------------------------------------------------------ */
+/* Shared UI/worker state                                             */
+/* ------------------------------------------------------------------ */
+typedef struct client_state {
+    CRITICAL_SECTION lock;
+    HANDLE stop_event;
+
+    char host[64];
+    int port;
+    int udp_port;
+    char token[65];
+    char device_id[64];
+    char device_name[72];
+    char os_name[72];
+
+    int paired;
+    int connected;
+    int registered;
+    int ui_state;
+    char status[200];
+
+    char pairing_code[8];
+    int pair_request;
+    int discover_request;
+    int connect_request;
+    int disconnect_request;
+    int chat_request;
+    char chat_text[DSH98_CHAT_MAX];
+
+    unsigned long log_seq;
+    char log_ring[DSH98_LOG_MAX][DSH98_LOG_LINE];
+
+    unsigned long task_seq;
+    char task_ring[DSH98_TASK_MAX][DSH98_TASK_LINE];
+
+    /* Bumped by the worker thread whenever host/port are published by UDP
+     * discovery so the UI thread can mirror the values into the edit boxes. */
+    unsigned long endpoint_seq;
+
+    unsigned long tasks_completed;
+    unsigned long tasks_failed;
+    unsigned long chat_replies;
+} client_state;
+
+static client_state g_state;
+
+/* ------------------------------------------------------------------ */
+/* Prototypes                                                         */
+/* ------------------------------------------------------------------ */
+static int sb_init(sbuf *buffer, size_t capacity);
+static void sb_free(sbuf *buffer);
+static void sb_reset(sbuf *buffer);
+static int sb_reserve(sbuf *buffer, size_t extra);
+static int sb_append(sbuf *buffer, const char *text, size_t length);
+static int sb_puts(sbuf *buffer, const char *text);
+static int sb_putc(sbuf *buffer, char value);
+static int sb_printf(sbuf *buffer, const char *format, ...);
+
+static int jparse(const char *text, size_t length, jpool *pool, jval **result);
+static jval *jv_member(jval *object, const char *key);
+static const char *jv_string(jval *value);
+static const char *jv_member_string(jval *object, const char *key);
+static long jv_integer(jval *value);
+static long jv_member_int(jval *object, const char *key);
+static int jv_bool(jval *value);
+static int sb_json_string_len(sbuf *buffer, const char *text, size_t length);
+static int sb_json_string(sbuf *buffer, const char *text);
+
+static unsigned long crc32_bytes(const unsigned char *data, size_t length);
+static void sha256_hex(const unsigned char *data, size_t length, char *out_hex);
+static void hex_encode(const unsigned char *source, size_t length, char *out_hex);
+static int hex_decode(const char *hex, unsigned char *out, size_t capacity);
+
+static void str_copy(char *target, size_t size, const char *source);
+static void str_format(char *target, size_t size, const char *format, ...);
+static void str_trim(char *text);
+static int str_ieq(const char *left, const char *right);
+static int str_prefix_ieq(const char *value, const char *prefix);
+static int str_starts_with(const char *value, const char *prefix);
+static void str_lower(char *text);
+static void sanitize_line(char *text);
+#ifndef DSH98_HEADLESS_TEST
+static int is_six_digits(const char *text);
+#endif
+
+static void os_detect(char *name_out, size_t name_size, char *version_out, size_t version_size, char *family_out, size_t family_size);
+static void path_exe_dir(char *out, size_t size);
+static void path_join(char *out, size_t size, const char *base, const char *leaf);
+static int path_join_checked(char *out, size_t size, const char *base, const char *leaf);
+static int dir_ensure(const char *path);
+static int file_exists(const char *path);
+static int safe_rel_path(const char *input, char *out, size_t out_size, int allow_empty, int require_file);
+static int safe_inbox_name(const char *name);
+static int url_encode_path(const char *text, char *out, size_t out_size);
+static int read_file_bytes(const char *path, sbuf *out, size_t max_bytes, int *truncated);
+static int write_file_bytes(const char *path, const char *data, size_t length, int overwrite);
+static int file_sha256_crc32(const char *path, char *sha_out, char *crc_out);
+static long bytes_to_mb(unsigned long bytes);
+static int disk_space_mb(const char *root, long *free_mb, long *total_mb);
+
+static void state_init(void);
+static void state_close(void);
+static void state_logf(const char *format, ...);
+static void state_task_row(const char *format, ...);
+#ifndef DSH98_HEADLESS_TEST
+static void state_set_status(const char *text);
+static void state_set_ui(int ui_state);
+static void state_clear_token(void);
+#endif
+
+static int config_load(void);
+static int config_save(void);
+
+static void http_resp_init(http_resp *response);
+static void http_resp_free(http_resp *response);
+static int http_request(const client_conn *conn, const char *method, const char *path,
+                        const char *body, size_t body_length, int authenticated,
+                        http_resp *response, int timeout_ms);
+static void http_error_text(const http_resp *response, char *error, size_t error_size);
+
+static int discovery_probe(int udp_port, char *host_out, size_t host_size, int *port_out);
+
+static int client_pair(const client_conn *conn, const char *code, char *device_id,
+                       size_t device_id_size, char *token, size_t token_size,
+                       char *error, size_t error_size);
+static int client_register(const client_conn *conn, char *error, size_t error_size);
+static int client_heartbeat(const client_conn *conn, long *pending, char *error, size_t error_size);
+static int client_ack(const client_conn *conn, const char *task_id, char *error, size_t error_size);
+static int client_report(const client_conn *conn, const char *task_id, const char *status,
+                         const char *result_json, const char *error_text,
+                         char *error, size_t error_size);
+static int client_poll(client_conn *conn, int *processed, char *error, size_t error_size);
+static int client_run_task(client_conn *conn, jval *task, char *error, size_t error_size);
+static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
+                       char *error, size_t error_size);
+static int client_download_file(const client_conn *conn, const char *name, const char *url_path,
+                                int overwrite, const char *expect_sha, const char *expect_crc,
+                                long *size_out, char *sha_out, char *crc_out,
+                                char *error, size_t error_size);
+static void conn_sync_from_state(client_conn *conn);
+static void conn_reset(client_conn *conn);
+#ifndef DSH98_HEADLESS_TEST
+static void client_serve_tick(client_conn *conn);
+#endif
+
+static int task_sys_info(sbuf *result);
+static int task_diag_snapshot(sbuf *result);
+static int task_fs_list(jval *payload, sbuf *result, char *error, size_t error_size);
+static int task_fs_read(jval *payload, sbuf *result, char *error, size_t error_size);
+static int task_file_download(client_conn *conn, jval *payload, sbuf *result,
+                              char *error, size_t error_size);
+
+#ifndef DSH98_HEADLESS_TEST
+static int gui_run(HINSTANCE instance, int show_command);
+#endif
+
+#ifdef DSH98_HEADLESS_TEST
+static int headless_run(int argc, char *argv[]);
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Byte buffer helpers                                                */
+/* ------------------------------------------------------------------ */
+int _vsnprintf(char *buffer, unsigned int count, const char *format, va_list args);
+
+static int sb_init(sbuf *buffer, size_t capacity)
+{
+    if (capacity < 64) {
+        capacity = 64;
+    }
+    buffer->data = (char *)malloc(capacity);
+    if (buffer->data == NULL) {
+        buffer->len = 0;
+        buffer->cap = 0;
+        return 0;
+    }
+    buffer->data[0] = '\0';
+    buffer->len = 0;
+    buffer->cap = capacity;
+    return 1;
+}
+
+static void sb_free(sbuf *buffer)
+{
+    if (buffer->data != NULL) {
+        free(buffer->data);
+        buffer->data = NULL;
+    }
+    buffer->len = 0;
+    buffer->cap = 0;
+}
+
+static void sb_reset(sbuf *buffer)
+{
+    buffer->len = 0;
+    if (buffer->data != NULL) {
+        buffer->data[0] = '\0';
+    }
+}
+
+static int sb_reserve(sbuf *buffer, size_t extra)
+{
+    size_t needed;
+    size_t capacity;
+    char *grown;
+
+    if (extra > (size_t)(DSH98_MAX_RESPONSE)) {
+        return 0;
+    }
+    needed = buffer->len + extra + 1;
+    if (needed <= buffer->cap) {
+        return 1;
+    }
+    capacity = buffer->cap ? buffer->cap : 128;
+    while (capacity < needed) {
+        if (capacity > (size_t)(DSH98_MAX_RESPONSE)) {
+            return 0;
+        }
+        capacity *= 2;
+    }
+    grown = (char *)realloc(buffer->data, capacity);
+    if (grown == NULL) {
+        return 0;
+    }
+    buffer->data = grown;
+    buffer->cap = capacity;
+    return 1;
+}
+
+static int sb_append(sbuf *buffer, const char *text, size_t length)
+{
+    if (length == 0) {
+        return 1;
+    }
+    if (!sb_reserve(buffer, length)) {
+        return 0;
+    }
+    memcpy(buffer->data + buffer->len, text, length);
+    buffer->len += length;
+    buffer->data[buffer->len] = '\0';
+    return 1;
+}
+
+static int sb_puts(sbuf *buffer, const char *text)
+{
+    return sb_append(buffer, text, strlen(text));
+}
+
+static int sb_putc(sbuf *buffer, char value)
+{
+    if (!sb_reserve(buffer, 1)) {
+        return 0;
+    }
+    buffer->data[buffer->len] = value;
+    buffer->len++;
+    buffer->data[buffer->len] = '\0';
+    return 1;
+}
+
+static int sb_printf(sbuf *buffer, const char *format, ...)
+{
+    char temp[2048];
+    int written;
+    va_list args;
+
+    va_start(args, format);
+    written = _vsnprintf(temp, (unsigned int)(sizeof(temp) - 1), format, args);
+    va_end(args);
+    if (written < 0) {
+        temp[0] = '\0';
+        written = 0;
+    }
+    temp[sizeof(temp) - 1] = '\0';
+    return sb_append(buffer, temp, strlen(temp));
+}
+
+/* ------------------------------------------------------------------ */
+/* Small string helpers                                               */
+/* ------------------------------------------------------------------ */
+static void str_copy(char *target, size_t size, const char *source)
+{
+    size_t length;
+
+    if (size == 0) {
+        return;
+    }
+    if (source == NULL) {
+        target[0] = '\0';
+        return;
+    }
+    length = strlen(source);
+    if (length >= size) {
+        length = size - 1;
+    }
+    memcpy(target, source, length);
+    target[length] = '\0';
+}
+
+static void str_format(char *target, size_t size, const char *format, ...)
+{
+    char buffer[1024];
+    va_list args;
+
+    if (size == 0) {
+        return;
+    }
+    va_start(args, format);
+    _vsnprintf(buffer, (unsigned int)(sizeof(buffer) - 1), format, args);
+    va_end(args);
+    buffer[sizeof(buffer) - 1] = '\0';
+    str_copy(target, size, buffer);
+}
+
+static void str_trim(char *text)
+{
+    size_t length;
+    size_t start;
+
+    length = strlen(text);
+    start = 0;
+    while (start < length && (text[start] == ' ' || text[start] == '\t' ||
+                              text[start] == '\r' || text[start] == '\n')) {
+        start++;
+    }
+    while (length > start && (text[length - 1] == ' ' || text[length - 1] == '\t' ||
+                              text[length - 1] == '\r' || text[length - 1] == '\n')) {
+        length--;
+    }
+    if (start > 0) {
+        memmove(text, text + start, length - start);
+    }
+    text[length - start] = '\0';
+}
+
+static char str_lower_char(char value)
+{
+    if (value >= 'A' && value <= 'Z') {
+        return (char)(value - 'A' + 'a');
+    }
+    return value;
+}
+
+static int str_ieq(const char *left, const char *right)
+{
+    size_t index;
+
+    index = 0;
+    while (left[index] != '\0' && right[index] != '\0') {
+        if (str_lower_char(left[index]) != str_lower_char(right[index])) {
+            return 0;
+        }
+        index++;
+    }
+    return left[index] == '\0' && right[index] == '\0';
+}
+
+static int str_prefix_ieq(const char *value, const char *prefix)
+{
+    size_t index;
+
+    index = 0;
+    while (prefix[index] != '\0') {
+        if (value[index] == '\0') {
+            return 0;
+        }
+        if (str_lower_char(value[index]) != str_lower_char(prefix[index])) {
+            return 0;
+        }
+        index++;
+    }
+    return 1;
+}
+
+static int str_starts_with(const char *value, const char *prefix)
+{
+    size_t index;
+
+    index = 0;
+    while (prefix[index] != '\0') {
+        if (value[index] != prefix[index]) {
+            return 0;
+        }
+        index++;
+    }
+    return 1;
+}
+
+static void str_lower(char *text)
+{
+    size_t index;
+
+    index = 0;
+    while (text[index] != '\0') {
+        text[index] = str_lower_char(text[index]);
+        index++;
+    }
+}
+
+#ifndef DSH98_HEADLESS_TEST
+static int is_six_digits(const char *text)
+{
+    int index;
+
+    if (text == NULL) {
+        return 0;
+    }
+    index = 0;
+    while (text[index] != '\0') {
+        if (text[index] < '0' || text[index] > '9') {
+            return 0;
+        }
+        index++;
+    }
+    return index == 6;
+}
+#endif
+
+static void sanitize_line(char *text)
+{
+    size_t index;
+
+    index = 0;
+    while (text[index] != '\0') {
+        if (text[index] == '\r' || text[index] == '\n' || text[index] == '\t') {
+            text[index] = ' ';
+        }
+        index++;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Hex helpers                                                        */
+/* ------------------------------------------------------------------ */
+static void hex_encode(const unsigned char *source, size_t length, char *out_hex)
+{
+    static const char digits[] = "0123456789abcdef";
+    size_t index;
+
+    for (index = 0; index < length; index++) {
+        out_hex[index * 2] = digits[(source[index] >> 4) & 0x0F];
+        out_hex[index * 2 + 1] = digits[source[index] & 0x0F];
+    }
+    out_hex[length * 2] = '\0';
+}
+
+static int hex_value(char value)
+{
+    if (value >= '0' && value <= '9') {
+        return (int)(value - '0');
+    }
+    if (value >= 'a' && value <= 'f') {
+        return (int)(value - 'a') + 10;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return (int)(value - 'A') + 10;
+    }
+    return -1;
+}
+
+static int hex_decode(const char *hex, unsigned char *out, size_t capacity)
+{
+    size_t length;
+    size_t index;
+    int high;
+    int low;
+
+    length = strlen(hex);
+    if (length % 2 != 0 || length / 2 > capacity) {
+        return 0;
+    }
+    for (index = 0; index < length; index += 2) {
+        high = hex_value(hex[index]);
+        low = hex_value(hex[index + 1]);
+        if (high < 0 || low < 0) {
+            return 0;
+        }
+        out[index / 2] = (unsigned char)((high << 4) | low);
+    }
+    return (int)(length / 2);
+}
+
+/* ------------------------------------------------------------------ */
+/* CRC32 (IEEE 802.3, zlib compatible)                                */
+/* ------------------------------------------------------------------ */
+static unsigned long g_crc_table[256];
+static int g_crc_ready = 0;
+
+static void crc32_build_table(void)
+{
+    unsigned long current;
+    unsigned int index;
+    unsigned int bit;
+
+    for (index = 0; index < 256; index++) {
+        current = (unsigned long)index;
+        for (bit = 0; bit < 8; bit++) {
+            if ((current & 1UL) != 0UL) {
+                current = 0xEDB88320UL ^ (current >> 1);
+            } else {
+                current = current >> 1;
+            }
+        }
+        g_crc_table[index] = current;
+    }
+    g_crc_ready = 1;
+}
+
+static unsigned long crc32_bytes(const unsigned char *data, size_t length)
+{
+    unsigned long value;
+    size_t index;
+
+    if (!g_crc_ready) {
+        crc32_build_table();
+    }
+    value = 0xFFFFFFFFUL;
+    for (index = 0; index < length; index++) {
+        value = g_crc_table[(value ^ (unsigned long)data[index]) & 0xFFUL] ^ (value >> 8);
+    }
+    return value ^ 0xFFFFFFFFUL;
+}
+
+/* ------------------------------------------------------------------ */
+/* SHA-256 (FIPS 180-4), 32-bit unsigned long arithmetic              */
+/* ------------------------------------------------------------------ */
+typedef struct sha256_ctx {
+    unsigned long state[8];
+    unsigned long bytes_lo;
+    unsigned long bytes_hi;
+    unsigned char buffer[64];
+    unsigned int used;
+} sha256_ctx;
+
+#define SHA256_ROR(value, bits) \
+    ((((value) >> (bits)) | ((value) << (32U - (bits)))) & 0xFFFFFFFFUL)
+
+static const unsigned long g_sha256_k[64] = {
+    0x428a2f98UL, 0x71374491UL, 0xb5c0fbcfUL, 0xe9b5dba5UL,
+    0x3956c25bUL, 0x59f111f1UL, 0x923f82a4UL, 0xab1c5ed5UL,
+    0xd807aa98UL, 0x12835b01UL, 0x243185beUL, 0x550c7dc3UL,
+    0x72be5d74UL, 0x80deb1feUL, 0x9bdc06a7UL, 0xc19bf174UL,
+    0xe49b69c1UL, 0xefbe4786UL, 0x0fc19dc6UL, 0x240ca1ccUL,
+    0x2de92c6fUL, 0x4a7484aaUL, 0x5cb0a9dcUL, 0x76f988daUL,
+    0x983e5152UL, 0xa831c66dUL, 0xb00327c8UL, 0xbf597fc7UL,
+    0xc6e00bf3UL, 0xd5a79147UL, 0x06ca6351UL, 0x14292967UL,
+    0x27b70a85UL, 0x2e1b2138UL, 0x4d2c6dfcUL, 0x53380d13UL,
+    0x650a7354UL, 0x766a0abbUL, 0x81c2c92eUL, 0x92722c85UL,
+    0xa2bfe8a1UL, 0xa81a664bUL, 0xc24b8b70UL, 0xc76c51a3UL,
+    0xd192e819UL, 0xd6990624UL, 0xf40e3585UL, 0x106aa070UL,
+    0x19a4c116UL, 0x1e376c08UL, 0x2748774cUL, 0x34b0bcb5UL,
+    0x391c0cb3UL, 0x4ed8aa4aUL, 0x5b9cca4fUL, 0x682e6ff3UL,
+    0x748f82eeUL, 0x78a5636fUL, 0x84c87814UL, 0x8cc70208UL,
+    0x90befffaUL, 0xa4506cebUL, 0xbef9a3f7UL, 0xc67178f2UL
+};
+
+static unsigned long sha256_sigma0(unsigned long value)
+{
+    return SHA256_ROR(value, 7) ^ SHA256_ROR(value, 18) ^ (value >> 3);
+}
+
+static unsigned long sha256_sigma1(unsigned long value)
+{
+    return SHA256_ROR(value, 17) ^ SHA256_ROR(value, 19) ^ (value >> 10);
+}
+
+static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
+{
+    unsigned long w[64];
+    unsigned long a;
+    unsigned long b;
+    unsigned long c;
+    unsigned long d;
+    unsigned long e;
+    unsigned long f;
+    unsigned long g;
+    unsigned long h;
+    unsigned long t1;
+    unsigned long t2;
+    unsigned int index;
+
+    for (index = 0; index < 16; index++) {
+        w[index] = ((unsigned long)block[index * 4] << 24) |
+                   ((unsigned long)block[index * 4 + 1] << 16) |
+                   ((unsigned long)block[index * 4 + 2] << 8) |
+                   ((unsigned long)block[index * 4 + 3]);
+    }
+    for (index = 16; index < 64; index++) {
+        w[index] = (sha256_sigma1(w[index - 2]) + w[index - 7] +
+                    sha256_sigma0(w[index - 15]) + w[index - 16]) & 0xFFFFFFFFUL;
+    }
+    a = ctx->state[0];
+    b = ctx->state[1];
+    c = ctx->state[2];
+    d = ctx->state[3];
+    e = ctx->state[4];
+    f = ctx->state[5];
+    g = ctx->state[6];
+    h = ctx->state[7];
+    for (index = 0; index < 64; index++) {
+        t1 = (h + (SHA256_ROR(e, 6) ^ SHA256_ROR(e, 11) ^ SHA256_ROR(e, 25)) +
+              ((e & f) ^ ((~e) & g)) + g_sha256_k[index] + w[index]) & 0xFFFFFFFFUL;
+        t2 = ((SHA256_ROR(a, 2) ^ SHA256_ROR(a, 13) ^ SHA256_ROR(a, 22)) +
+              ((a & b) ^ (a & c) ^ (b & c))) & 0xFFFFFFFFUL;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & 0xFFFFFFFFUL;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & 0xFFFFFFFFUL;
+    }
+    ctx->state[0] = (ctx->state[0] + a) & 0xFFFFFFFFUL;
+    ctx->state[1] = (ctx->state[1] + b) & 0xFFFFFFFFUL;
+    ctx->state[2] = (ctx->state[2] + c) & 0xFFFFFFFFUL;
+    ctx->state[3] = (ctx->state[3] + d) & 0xFFFFFFFFUL;
+    ctx->state[4] = (ctx->state[4] + e) & 0xFFFFFFFFUL;
+    ctx->state[5] = (ctx->state[5] + f) & 0xFFFFFFFFUL;
+    ctx->state[6] = (ctx->state[6] + g) & 0xFFFFFFFFUL;
+    ctx->state[7] = (ctx->state[7] + h) & 0xFFFFFFFFUL;
+}
+
+static void sha256_init(sha256_ctx *ctx)
+{
+    ctx->state[0] = 0x6a09e667UL;
+    ctx->state[1] = 0xbb67ae85UL;
+    ctx->state[2] = 0x3c6ef372UL;
+    ctx->state[3] = 0xa54ff53aUL;
+    ctx->state[4] = 0x510e527fUL;
+    ctx->state[5] = 0x9b05688cUL;
+    ctx->state[6] = 0x1f83d9abUL;
+    ctx->state[7] = 0x5be0cd19UL;
+    ctx->bytes_lo = 0;
+    ctx->bytes_hi = 0;
+    ctx->used = 0;
+}
+
+static void sha256_update(sha256_ctx *ctx, const unsigned char *data, size_t length)
+{
+    size_t index;
+    unsigned long add_lo;
+
+    add_lo = (unsigned long)length;
+    ctx->bytes_lo += add_lo;
+    if (ctx->bytes_lo < add_lo) {
+        ctx->bytes_hi++;
+    }
+    for (index = 0; index < length; index++) {
+        ctx->buffer[ctx->used] = data[index];
+        ctx->used++;
+        if (ctx->used == 64) {
+            sha256_block(ctx, ctx->buffer);
+            ctx->used = 0;
+        }
+    }
+}
+
+static void sha256_final(sha256_ctx *ctx, unsigned char *digest)
+{
+    unsigned long bits_lo;
+    unsigned long bits_hi;
+    unsigned int index;
+
+    ctx->buffer[ctx->used] = 0x80;
+    ctx->used++;
+    if (ctx->used > 56) {
+        while (ctx->used < 64) {
+            ctx->buffer[ctx->used] = 0;
+            ctx->used++;
+        }
+        sha256_block(ctx, ctx->buffer);
+        ctx->used = 0;
+    }
+    while (ctx->used < 56) {
+        ctx->buffer[ctx->used] = 0;
+        ctx->used++;
+    }
+    bits_hi = (ctx->bytes_hi << 3) | (ctx->bytes_lo >> 29);
+    bits_lo = ctx->bytes_lo << 3;
+    ctx->buffer[56] = (unsigned char)((bits_hi >> 24) & 0xFFUL);
+    ctx->buffer[57] = (unsigned char)((bits_hi >> 16) & 0xFFUL);
+    ctx->buffer[58] = (unsigned char)((bits_hi >> 8) & 0xFFUL);
+    ctx->buffer[59] = (unsigned char)(bits_hi & 0xFFUL);
+    ctx->buffer[60] = (unsigned char)((bits_lo >> 24) & 0xFFUL);
+    ctx->buffer[61] = (unsigned char)((bits_lo >> 16) & 0xFFUL);
+    ctx->buffer[62] = (unsigned char)((bits_lo >> 8) & 0xFFUL);
+    ctx->buffer[63] = (unsigned char)(bits_lo & 0xFFUL);
+    sha256_block(ctx, ctx->buffer);
+    for (index = 0; index < 8; index++) {
+        digest[index * 4] = (unsigned char)((ctx->state[index] >> 24) & 0xFFUL);
+        digest[index * 4 + 1] = (unsigned char)((ctx->state[index] >> 16) & 0xFFUL);
+        digest[index * 4 + 2] = (unsigned char)((ctx->state[index] >> 8) & 0xFFUL);
+        digest[index * 4 + 3] = (unsigned char)(ctx->state[index] & 0xFFUL);
+    }
+}
+
+static void sha256_hex(const unsigned char *data, size_t length, char *out_hex)
+{
+    sha256_ctx ctx;
+    unsigned char digest[32];
+
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, length);
+    sha256_final(&ctx, digest);
+    hex_encode(digest, sizeof(digest), out_hex);
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal JSON reader                                                */
+/*                                                                    */
+/* The bridge speaks JSON for every control plane call.  A tiny        */
+/* recursive-descent reader is enough for the well-formed, schema-     */
+/* constrained responses the daemon produces and keeps the client      */
+/* free of C99 / library dependencies.                                 */
+/* ------------------------------------------------------------------ */
+typedef struct jparser {
+    const char *cursor;
+    const char *end;
+    jpool *pool;
+    int depth;
+} jparser;
+
+static void jpool_init(jpool *pool, size_t capacity)
+{
+    pool->base = (char *)malloc(capacity);
+    pool->used = 0;
+    pool->cap = pool->base ? capacity : 0;
+}
+
+static void jpool_free(jpool *pool)
+{
+    if (pool->base != NULL) {
+        free(pool->base);
+        pool->base = NULL;
+    }
+    pool->used = 0;
+    pool->cap = 0;
+}
+
+static char *jpool_alloc(jpool *pool, size_t length)
+{
+    size_t aligned;
+    char *slice;
+
+    aligned = (length + 3U) & ~(size_t)3U;
+    if (pool->base == NULL || aligned < length || pool->used + aligned > pool->cap) {
+        return NULL;
+    }
+    slice = pool->base + pool->used;
+    pool->used += aligned;
+    memset(slice, 0, aligned);
+    return slice;
+}
+
+static void jskip_space(jparser *parser)
+{
+    while (parser->cursor < parser->end) {
+        char value;
+        value = *parser->cursor;
+        if (value == ' ' || value == '\t' || value == '\r' || value == '\n') {
+            parser->cursor++;
+            continue;
+        }
+        break;
+    }
+}
+
+static int jhex4(const char *text, unsigned int *out)
+{
+    unsigned int value;
+    int index;
+    int digit;
+
+    value = 0;
+    for (index = 0; index < 4; index++) {
+        digit = hex_value(text[index]);
+        if (digit < 0) {
+            return 0;
+        }
+        value = (value << 4) | (unsigned int)digit;
+    }
+    *out = value;
+    return 1;
+}
+
+static int jparse_string(jparser *parser, char **out)
+{
+    const char *scan;
+    const char *probe;
+    char *dest;
+    size_t raw_length;
+    size_t written;
+    char value;
+
+    if (parser->cursor >= parser->end || *parser->cursor != '"') {
+        return 0;
+    }
+    scan = parser->cursor + 1;
+    /* First pass: measure the raw literal so the pool slice stays bounded. */
+    probe = scan;
+    raw_length = 0;
+    while (probe < parser->end) {
+        if (*probe == '\\') {
+            if (probe + 1 >= parser->end) {
+                return 0;
+            }
+            probe += 2;
+            raw_length += 2;
+            continue;
+        }
+        if (*probe == '"') {
+            break;
+        }
+        probe++;
+        raw_length++;
+    }
+    if (probe >= parser->end) {
+        return 0;
+    }
+    dest = jpool_alloc(parser->pool, raw_length + 1);
+    if (dest == NULL) {
+        return 0;
+    }
+    written = 0;
+    while (scan < parser->end) {
+        value = *scan;
+        scan++;
+        if (value == '"') {
+            dest[written] = '\0';
+            parser->cursor = scan;
+            *out = dest;
+            return 1;
+        }
+        if (value == '\\') {
+            unsigned int codepoint;
+            if (scan >= parser->end) {
+                return 0;
+            }
+            value = *scan;
+            scan++;
+            switch (value) {
+            case '"':
+                dest[written] = '"';
+                written++;
+                break;
+            case '\\':
+                dest[written] = '\\';
+                written++;
+                break;
+            case '/':
+                dest[written] = '/';
+                written++;
+                break;
+            case 'b':
+                dest[written] = '\b';
+                written++;
+                break;
+            case 'f':
+                dest[written] = '\f';
+                written++;
+                break;
+            case 'n':
+                dest[written] = '\n';
+                written++;
+                break;
+            case 'r':
+                dest[written] = '\r';
+                written++;
+                break;
+            case 't':
+                dest[written] = '\t';
+                written++;
+                break;
+            case 'u':
+                if (scan + 4 > parser->end) {
+                    return 0;
+                }
+                if (!jhex4(scan, &codepoint)) {
+                    return 0;
+                }
+                scan += 4;
+                /* The bridge serialises with ensure_ascii=false, so \u escapes
+                 * only represent ASCII control characters in practice.  Any
+                 * non-ASCII code point becomes '?' rather than corrupting the
+                 * GBK byte stream. */
+                if (codepoint < 0x80U) {
+                    dest[written] = (char)codepoint;
+                } else {
+                    dest[written] = '?';
+                }
+                written++;
+                break;
+            default:
+                return 0;
+            }
+            continue;
+        }
+        if ((unsigned char)value < 0x20U && value != '\t') {
+            return 0;
+        }
+        dest[written] = value;
+        written++;
+    }
+    return 0;
+}
+
+static int jparse_value(jparser *parser, jval *out);
+
+static int jparse_object(jparser *parser, jval *out)
+{
+    jval *last;
+    jval *child;
+    char *key;
+
+    out->type = JV_OBJECT;
+    last = NULL;
+    parser->cursor++;
+    jskip_space(parser);
+    if (parser->cursor < parser->end && *parser->cursor == '}') {
+        parser->cursor++;
+        return 1;
+    }
+    for (;;) {
+        jskip_space(parser);
+        key = NULL;
+        if (!jparse_string(parser, &key)) {
+            return 0;
+        }
+        jskip_space(parser);
+        if (parser->cursor >= parser->end || *parser->cursor != ':') {
+            return 0;
+        }
+        parser->cursor++;
+        jskip_space(parser);
+        child = (jval *)jpool_alloc(parser->pool, sizeof(jval));
+        if (child == NULL) {
+            return 0;
+        }
+        if (!jparse_value(parser, child)) {
+            return 0;
+        }
+        child->key = key;
+        if (last == NULL) {
+            out->child = child;
+        } else {
+            last->next = child;
+        }
+        last = child;
+        jskip_space(parser);
+        if (parser->cursor >= parser->end) {
+            return 0;
+        }
+        if (*parser->cursor == ',') {
+            parser->cursor++;
+            continue;
+        }
+        if (*parser->cursor == '}') {
+            parser->cursor++;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int jparse_array(jparser *parser, jval *out)
+{
+    jval *last;
+    jval *child;
+
+    out->type = JV_ARRAY;
+    last = NULL;
+    parser->cursor++;
+    jskip_space(parser);
+    if (parser->cursor < parser->end && *parser->cursor == ']') {
+        parser->cursor++;
+        return 1;
+    }
+    for (;;) {
+        jskip_space(parser);
+        child = (jval *)jpool_alloc(parser->pool, sizeof(jval));
+        if (child == NULL) {
+            return 0;
+        }
+        if (!jparse_value(parser, child)) {
+            return 0;
+        }
+        if (last == NULL) {
+            out->child = child;
+        } else {
+            last->next = child;
+        }
+        last = child;
+        jskip_space(parser);
+        if (parser->cursor >= parser->end) {
+            return 0;
+        }
+        if (*parser->cursor == ',') {
+            parser->cursor++;
+            continue;
+        }
+        if (*parser->cursor == ']') {
+            parser->cursor++;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int jparse_number(jparser *parser, jval *out)
+{
+    char text[64];
+    size_t used;
+    int seen_digit;
+
+    used = 0;
+    seen_digit = 0;
+    if (parser->cursor < parser->end &&
+        (*parser->cursor == '-' || *parser->cursor == '+')) {
+        text[used] = *parser->cursor;
+        used++;
+        parser->cursor++;
+    }
+    while (parser->cursor < parser->end && used + 1 < sizeof(text)) {
+        char value;
+        value = *parser->cursor;
+        if ((value >= '0' && value <= '9')) {
+            seen_digit = 1;
+        } else if (value != '.' && value != 'e' && value != 'E' &&
+                   value != '+' && value != '-') {
+            break;
+        }
+        text[used] = value;
+        used++;
+        parser->cursor++;
+    }
+    if (!seen_digit) {
+        return 0;
+    }
+    text[used] = '\0';
+    out->type = JV_NUMBER;
+    out->number = strtol(text, NULL, 10);
+    return 1;
+}
+
+static int jparse_value(jparser *parser, jval *out)
+{
+    char value;
+
+    if (parser->depth > 24) {
+        return 0;
+    }
+    jskip_space(parser);
+    if (parser->cursor >= parser->end) {
+        return 0;
+    }
+    value = *parser->cursor;
+    parser->depth++;
+    switch (value) {
+    case '{':
+        if (!jparse_object(parser, out)) {
+            parser->depth--;
+            return 0;
+        }
+        break;
+    case '[':
+        if (!jparse_array(parser, out)) {
+            parser->depth--;
+            return 0;
+        }
+        break;
+    case '"':
+        out->type = JV_STRING;
+        if (!jparse_string(parser, &out->text)) {
+            parser->depth--;
+            return 0;
+        }
+        break;
+    case 't':
+        if (parser->end - parser->cursor < 4 || strncmp(parser->cursor, "true", 4) != 0) {
+            parser->depth--;
+            return 0;
+        }
+        parser->cursor += 4;
+        out->type = JV_BOOL;
+        out->boolean = 1;
+        break;
+    case 'f':
+        if (parser->end - parser->cursor < 5 || strncmp(parser->cursor, "false", 5) != 0) {
+            parser->depth--;
+            return 0;
+        }
+        parser->cursor += 5;
+        out->type = JV_BOOL;
+        out->boolean = 0;
+        break;
+    case 'n':
+        if (parser->end - parser->cursor < 4 || strncmp(parser->cursor, "null", 4) != 0) {
+            parser->depth--;
+            return 0;
+        }
+        parser->cursor += 4;
+        out->type = JV_NULL;
+        break;
+    default:
+        if (!jparse_number(parser, out)) {
+            parser->depth--;
+            return 0;
+        }
+        break;
+    }
+    parser->depth--;
+    return 1;
+}
+
+static int jparse(const char *text, size_t length, jpool *pool, jval **result)
+{
+    jparser parser;
+    jval *root;
+
+    if (text == NULL || length == 0) {
+        return 0;
+    }
+    jpool_init(pool, length * 4 + 2048);
+    if (pool->base == NULL) {
+        return 0;
+    }
+    root = (jval *)jpool_alloc(pool, sizeof(jval));
+    if (root == NULL) {
+        jpool_free(pool);
+        return 0;
+    }
+    parser.cursor = text;
+    parser.end = text + length;
+    parser.pool = pool;
+    parser.depth = 0;
+    if (!jparse_value(&parser, root)) {
+        jpool_free(pool);
+        return 0;
+    }
+    jskip_space(&parser);
+    if (parser.cursor != parser.end) {
+        jpool_free(pool);
+        return 0;
+    }
+    *result = root;
+    return 1;
+}
+
+static jval *jv_member(jval *object, const char *key)
+{
+    jval *item;
+
+    if (object == NULL || object->type != JV_OBJECT) {
+        return NULL;
+    }
+    item = object->child;
+    while (item != NULL) {
+        if (item->key != NULL && strcmp(item->key, key) == 0) {
+            return item;
+        }
+        item = item->next;
+    }
+    return NULL;
+}
+
+static const char *jv_string(jval *value)
+{
+    if (value == NULL || value->type != JV_STRING || value->text == NULL) {
+        return "";
+    }
+    return value->text;
+}
+
+static const char *jv_member_string(jval *object, const char *key)
+{
+    return jv_string(jv_member(object, key));
+}
+
+static long jv_integer(jval *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    if (value->type == JV_NUMBER) {
+        return value->number;
+    }
+    if (value->type == JV_BOOL) {
+        return value->boolean ? 1 : 0;
+    }
+    return 0;
+}
+
+static long jv_member_int(jval *object, const char *key)
+{
+    return jv_integer(jv_member(object, key));
+}
+
+static int jv_bool(jval *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    if (value->type == JV_BOOL) {
+        return value->boolean;
+    }
+    if (value->type == JV_NUMBER) {
+        return value->number != 0;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal JSON writer                                                */
+/* ------------------------------------------------------------------ */
+static int sb_json_string_len(sbuf *buffer, const char *text, size_t length)
+{
+    size_t index;
+    char escaped[8];
+
+    if (!sb_putc(buffer, '"')) {
+        return 0;
+    }
+    for (index = 0; index < length; index++) {
+        unsigned char value;
+        value = (unsigned char)text[index];
+        if (value == '"' || value == '\\') {
+            if (!sb_putc(buffer, '\\') || !sb_putc(buffer, (char)value)) {
+                return 0;
+            }
+            continue;
+        }
+        if (value == '\n') {
+            if (!sb_puts(buffer, "\\n")) {
+                return 0;
+            }
+            continue;
+        }
+        if (value == '\r') {
+            if (!sb_puts(buffer, "\\r")) {
+                return 0;
+            }
+            continue;
+        }
+        if (value == '\t') {
+            if (!sb_puts(buffer, "\\t")) {
+                return 0;
+            }
+            continue;
+        }
+        if (value < 0x20U) {
+            sprintf(escaped, "\\u%04x", (unsigned int)value);
+            if (!sb_puts(buffer, escaped)) {
+                return 0;
+            }
+            continue;
+        }
+        if (!sb_putc(buffer, (char)value)) {
+            return 0;
+        }
+    }
+    return sb_putc(buffer, '"');
+}
+
+static int sb_json_string(sbuf *buffer, const char *text)
+{
+    return sb_json_string_len(buffer, text, strlen(text));
+}
+
+/* ------------------------------------------------------------------ */
+/* Platform detection                                                 */
+/* ------------------------------------------------------------------ */
+static void os_detect(char *name_out, size_t name_size, char *version_out, size_t version_size,
+                      char *family_out, size_t family_size)
+{
+    OSVERSIONINFOA info;
+    DWORD version;
+    DWORD major;
+    DWORD minor;
+    DWORD build;
+    char version_text[32];
+
+    major = 0;
+    minor = 0;
+    build = 0;
+    version_text[0] = '\0';
+    str_copy(family_out, family_size, "unknown");
+    ZeroMemory(&info, sizeof(info));
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (GetVersionExA(&info) == FALSE) {
+        version = GetVersion();
+        major = version & 0xFFUL;
+        minor = (version >> 8) & 0xFFUL;
+        build = (version >> 16) & 0xFFFFUL;
+        str_copy(name_out, name_size, "Windows");
+        sprintf(version_text, "%lu.%lu.%lu", (unsigned long)major, (unsigned long)minor,
+                (unsigned long)build);
+        str_copy(version_out, version_size, version_text);
+        return;
+    }
+    major = info.dwMajorVersion;
+    minor = info.dwMinorVersion;
+    /* On WIN_98_9X the high word of dwBuildNumber carries the major version;
+     * only the low 16 bits are the real build number (e.g. 2222). */
+    build = (DWORD)LOWORD(info.dwBuildNumber);
+    if (info.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) {
+        str_copy(family_out, family_size, "win9x");
+        if (minor >= 90UL) {
+            str_copy(name_out, name_size, "Windows Me");
+        } else if (minor >= 10UL) {
+            str_copy(name_out, name_size, "Windows 98");
+        } else {
+            str_copy(name_out, name_size, "Windows 95");
+        }
+    } else {
+        str_copy(family_out, family_size, "winnt");
+        if (major >= 6UL) {
+            str_copy(name_out, name_size, "Windows Vista");
+        } else if (major >= 5UL) {
+            str_copy(name_out, name_size, "Windows XP");
+        } else {
+            str_copy(name_out, name_size, "Windows NT");
+        }
+    }
+    sprintf(version_text, "%lu.%lu.%lu", (unsigned long)major, (unsigned long)minor,
+            (unsigned long)build);
+    str_copy(version_out, version_size, version_text);
+}
+
+/* ------------------------------------------------------------------ */
+/* Paths / directories / files                                        */
+/* ------------------------------------------------------------------ */
+static void path_exe_dir(char *out, size_t size)
+{
+    char module[MAX_PATH];
+    long index;
+
+    out[0] = '\0';
+    if (GetModuleFileNameA(NULL, module, (DWORD)sizeof(module)) == 0) {
+        return;
+    }
+    module[sizeof(module) - 1] = '\0';
+    index = (long)strlen(module) - 1;
+    while (index >= 0) {
+        if (module[index] == '\\' || module[index] == '/') {
+            module[index] = '\0';
+            break;
+        }
+        index--;
+    }
+    str_copy(out, size, module);
+}
+
+static void path_join(char *out, size_t size, const char *base, const char *leaf)
+{
+    size_t base_length;
+
+    out[0] = '\0';
+    base_length = strlen(base);
+    if (base_length == 0) {
+        str_copy(out, size, leaf);
+        return;
+    }
+    if (base_length + strlen(leaf) + 2 > size) {
+        str_copy(out, size, leaf);
+        return;
+    }
+    str_copy(out, size, base);
+    if (out[base_length - 1] != '\\' && out[base_length - 1] != '/') {
+        out[base_length] = '\\';
+        out[base_length + 1] = '\0';
+    }
+    str_copy(out + strlen(out), size - strlen(out), leaf);
+}
+
+static int path_join_checked(char *out, size_t size, const char *base, const char *leaf)
+{
+    size_t needed;
+
+    needed = strlen(base) + strlen(leaf) + 2;
+    if (needed > size) {
+        if (size > 0) {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+    path_join(out, size, base, leaf);
+    return out[0] != '\0';
+}
+
+static int dir_ensure(const char *path)
+{
+    DWORD attributes;
+    DWORD error;
+
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    attributes = GetFileAttributesA(path);
+    if (attributes != 0xFFFFFFFFUL) {
+        return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    if (CreateDirectoryA(path, NULL)) {
+        return 1;
+    }
+    error = GetLastError();
+    return error == ERROR_ALREADY_EXISTS;
+}
+
+static int file_exists(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    return GetFileAttributesA(path) != 0xFFFFFFFFUL;
+}
+
+static int is_reserved_name(const char *component)
+{
+    static const char *const reserved[] = {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    char stem[32];
+    size_t index;
+    size_t used;
+
+    used = 0;
+    index = 0;
+    while (component[index] != '\0' && component[index] != '.') {
+        if (used + 1 < sizeof(stem)) {
+            stem[used] = component[index];
+            used++;
+        }
+        index++;
+    }
+    stem[used] = '\0';
+    for (index = 0; index < sizeof(reserved) / sizeof(reserved[0]); index++) {
+        if (str_ieq(stem, reserved[index])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int safe_component_ok(const char *component)
+{
+    size_t length;
+
+    length = strlen(component);
+    if (length == 0 || length > 100) {
+        return 0;
+    }
+    if (strcmp(component, ".") == 0 || strcmp(component, "..") == 0) {
+        return 0;
+    }
+    if (strchr(component, ':') != NULL) {
+        return 0;
+    }
+    if (component[length - 1] == ' ' || component[length - 1] == '.') {
+        return 0;
+    }
+    return !is_reserved_name(component);
+}
+
+/* Mirrors dsh98_plugin/core/security.py:safe_relative_path(). */
+static int safe_rel_path(const char *input, char *out, size_t out_size, int allow_empty,
+                         int require_file)
+{
+    char work[300];
+    size_t length;
+    size_t index;
+    size_t used;
+    size_t start;
+    size_t component_length;
+    int saw_component;
+
+    if (out_size == 0 || out == NULL) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (input == NULL) {
+        return 0;
+    }
+    length = strlen(input);
+    if (length == 0) {
+        return allow_empty;
+    }
+    if (length > 240 || length + 1 > sizeof(work)) {
+        return 0;
+    }
+    for (index = 0; index < length; index++) {
+        unsigned char value;
+        value = (unsigned char)input[index];
+        if (value < 0x20U || value == 0x7FU) {
+            return 0;
+        }
+        work[index] = (input[index] == '\\') ? '/' : input[index];
+    }
+    work[length] = '\0';
+    if (work[0] == '/' || work[0] == '~') {
+        return 0;
+    }
+    if (length >= 2 && work[1] == ':') {
+        return 0;
+    }
+    if (require_file && work[length - 1] == '/') {
+        return 0;
+    }
+    used = 0;
+    saw_component = 0;
+    index = 0;
+    while (index < length) {
+        char component[128];
+
+        start = index;
+        while (index < length && work[index] != '/') {
+            index++;
+        }
+        component_length = index - start;
+        if (component_length == 0 || component_length >= sizeof(component)) {
+            return 0;
+        }
+        memcpy(component, work + start, component_length);
+        component[component_length] = '\0';
+        if (!safe_component_ok(component)) {
+            return 0;
+        }
+        if (saw_component) {
+            if (used + 1 >= out_size) {
+                return 0;
+            }
+            out[used] = '/';
+            used++;
+        }
+        if (used + component_length + 1 > out_size) {
+            return 0;
+        }
+        memcpy(out + used, component, component_length + 1);
+        used += component_length;
+        saw_component = 1;
+        if (index < length && work[index] == '/') {
+            index++;
+        }
+    }
+    if (!saw_component) {
+        return allow_empty;
+    }
+    return 1;
+}
+
+static int safe_inbox_name(const char *name)
+{
+    static const char *const sensitive[] = {
+        "autoexec.bat", "config.sys", "win.ini", "system.ini", "boot.ini",
+        "ntldr", "ntdetect.com", "io.sys", "msdos.sys", "bootmgr",
+        "pagefile.sys", "hiberfil.sys", "swapfile.sys", "desktop.ini"
+    };
+    size_t length;
+    size_t index;
+
+    if (name == NULL) {
+        return 0;
+    }
+    length = strlen(name);
+    if (length < 1 || length > 120) {
+        return 0;
+    }
+    if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL) {
+        return 0;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
+    if (name[0] == '.') {
+        return 0;
+    }
+    for (index = 0; index < length; index++) {
+        unsigned char value;
+        value = (unsigned char)name[index];
+        if (value < 0x20U || value == 0x7FU) {
+            return 0;
+        }
+    }
+    if (name[length - 1] == ' ' || name[length - 1] == '.') {
+        return 0;
+    }
+    if (is_reserved_name(name)) {
+        return 0;
+    }
+    for (index = 0; index < sizeof(sensitive) / sizeof(sensitive[0]); index++) {
+        if (str_ieq(name, sensitive[index])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* GBK -> UTF-8 (Windows XP and newer).  Windows 98 SE can refuse the  */
+/* UTF-8 code page, so callers degrade to ASCII-only names instead of  */
+/* corrupting the request.                                            */
+/* ------------------------------------------------------------------ */
+static int gbk_to_utf8(const char *input, char *out, size_t out_size)
+{
+    WCHAR wide[600];
+    int wide_length;
+    int converted;
+
+    if (out_size == 0 || strlen(input) + 1 > sizeof(wide) / sizeof(WCHAR)) {
+        return 0;
+    }
+    wide_length = MultiByteToWideChar(936, 0, input, -1, wide, 600);
+    if (wide_length <= 0) {
+        return 0;
+    }
+    converted = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)out_size, NULL, NULL);
+    return converted > 0;
+}
+
+static int url_encode_path(const char *text, char *out, size_t out_size)
+{
+    static const char hex_digits[] = "0123456789ABCDEF";
+    char utf8[1800];
+    size_t index;
+    size_t used;
+    unsigned char value;
+
+    if (out_size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (!gbk_to_utf8(text, utf8, sizeof(utf8))) {
+        index = 0;
+        while (text[index] != '\0') {
+            if ((unsigned char)text[index] >= 0x80U) {
+                return 0;
+            }
+            index++;
+        }
+        str_copy(utf8, sizeof(utf8), text);
+    }
+    used = 0;
+    index = 0;
+    while (utf8[index] != '\0') {
+        value = (unsigned char)utf8[index];
+        if ((value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+            (value >= '0' && value <= '9') || value == '-' || value == '_' ||
+            value == '.' || value == '~' || value == '/') {
+            if (used + 2 > out_size) {
+                return 0;
+            }
+            out[used] = (char)value;
+            used++;
+        } else {
+            if (used + 4 > out_size) {
+                return 0;
+            }
+            out[used] = '%';
+            out[used + 1] = hex_digits[(value >> 4) & 0x0F];
+            out[used + 2] = hex_digits[value & 0x0F];
+            used += 3;
+        }
+        index++;
+    }
+    out[used] = '\0';
+    return 1;
+}
+
+static int read_file_bytes(const char *path, sbuf *out, size_t max_bytes, int *truncated)
+{
+    HANDLE file;
+    char chunk[4096];
+    DWORD got;
+    int ok;
+
+    if (truncated != NULL) {
+        *truncated = 0;
+    }
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    ok = 1;
+    for (;;) {
+        got = 0;
+        if (!ReadFile(file, chunk, (DWORD)sizeof(chunk), &got, NULL) || got == 0) {
+            break;
+        }
+        if (out->len + (size_t)got > max_bytes) {
+            size_t room;
+            room = max_bytes > out->len ? max_bytes - out->len : 0;
+            if (room > 0 && !sb_append(out, chunk, room)) {
+                ok = 0;
+            }
+            if (truncated != NULL) {
+                *truncated = 1;
+            }
+            break;
+        }
+        if (!sb_append(out, chunk, (size_t)got)) {
+            ok = 0;
+            break;
+        }
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+static int write_file_bytes(const char *path, const char *data, size_t length, int overwrite)
+{
+    char temp_path[MAX_PATH * 2];
+    HANDLE file;
+    DWORD written;
+    int ok;
+
+    if (strlen(path) + 8 > sizeof(temp_path)) {
+        return 0;
+    }
+    sprintf(temp_path, "%s.part", path);
+    file = CreateFileA(temp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    written = 0;
+    ok = 1;
+    if (length > 0) {
+        if (!WriteFile(file, data, (DWORD)length, &written, NULL) || written != (DWORD)length) {
+            ok = 0;
+        }
+    }
+    if (!FlushFileBuffers(file)) {
+        ok = 0;
+    }
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileA(temp_path);
+        return 0;
+    }
+    if (file_exists(path)) {
+        if (!overwrite) {
+            DeleteFileA(temp_path);
+            return 0;
+        }
+        if (!DeleteFileA(path)) {
+            DeleteFileA(temp_path);
+            return 0;
+        }
+    }
+    if (!MoveFileA(temp_path, path)) {
+        DeleteFileA(temp_path);
+        return 0;
+    }
+    return 1;
+}
+
+static int file_sha256_crc32(const char *path, char *sha_out, char *crc_out)
+{
+    HANDLE file;
+    sha256_ctx ctx;
+    unsigned char chunk[4096];
+    DWORD got;
+    unsigned long crc;
+    unsigned char digest[32];
+
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    sha256_init(&ctx);
+    crc = 0xFFFFFFFFUL;
+    for (;;) {
+        size_t index;
+        got = 0;
+        if (!ReadFile(file, chunk, (DWORD)sizeof(chunk), &got, NULL) || got == 0) {
+            break;
+        }
+        sha256_update(&ctx, chunk, (size_t)got);
+        if (!g_crc_ready) {
+            crc32_build_table();
+        }
+        for (index = 0; index < (size_t)got; index++) {
+            crc = g_crc_table[(crc ^ (unsigned long)chunk[index]) & 0xFFUL] ^ (crc >> 8);
+        }
+    }
+    CloseHandle(file);
+    crc = crc ^ 0xFFFFFFFFUL;
+    sha256_final(&ctx, digest);
+    hex_encode(digest, sizeof(digest), sha_out);
+    sprintf(crc_out, "%08lx", (unsigned long)crc);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Capacity helpers: bytes are the storage unit, MB is display only    */
+/* ------------------------------------------------------------------ */
+static long bytes_to_mb(unsigned long bytes)
+{
+    return (long)((double)bytes / 1048576.0);
+}
+
+/* GetDiskFreeSpaceA caps FAT32 numbers at 2047.7 MB on Windows 9x, so the
+ * 64-bit GetDiskFreeSpaceExA is loaded dynamically and used when present;
+ * Windows 95/98 without it fall back to the 32-bit API.  The 64-bit results
+ * are read as two DWORD halves to stay inside ANSI C89 (no long long). */
+typedef struct dsh98_uint64 {
+    unsigned long low;
+    unsigned long high;
+} dsh98_uint64;
+
+typedef BOOL (WINAPI *dsh98_disk_space_ex_fn)(const char *root, void *free_bytes,
+                                              void *total_bytes, void *total_free_bytes);
+
+static double dsh98_uint64_mb(unsigned long low, unsigned long high)
+{
+    return ((double)high * 4294967296.0 + (double)low) / 1048576.0;
+}
+
+static int disk_space_mb(const char *root, long *free_mb, long *total_mb)
+{
+    HMODULE module;
+    FARPROC procedure;
+    dsh98_disk_space_ex_fn query_ex;
+    dsh98_uint64 free_bytes;
+    dsh98_uint64 total_bytes;
+    dsh98_uint64 total_free_bytes;
+    DWORD sectors_per_cluster;
+    DWORD bytes_per_sector;
+    DWORD free_clusters;
+    DWORD total_clusters;
+    double factor;
+
+    *free_mb = 0;
+    *total_mb = 0;
+    module = GetModuleHandleA("kernel32.dll");
+    if (module == NULL) {
+        module = LoadLibraryA("kernel32.dll");
+    }
+    query_ex = NULL;
+    if (module != NULL) {
+        procedure = GetProcAddress(module, "GetDiskFreeSpaceExA");
+        if (procedure != NULL) {
+            query_ex = (dsh98_disk_space_ex_fn)procedure;
+        }
+    }
+    if (query_ex != NULL) {
+        ZeroMemory(&free_bytes, sizeof(free_bytes));
+        ZeroMemory(&total_bytes, sizeof(total_bytes));
+        ZeroMemory(&total_free_bytes, sizeof(total_free_bytes));
+        if (query_ex(root, &free_bytes, &total_bytes, &total_free_bytes)) {
+            *free_mb = (long)dsh98_uint64_mb(free_bytes.low, free_bytes.high);
+            *total_mb = (long)dsh98_uint64_mb(total_bytes.low, total_bytes.high);
+            return 1;
+        }
+    }
+    sectors_per_cluster = 0;
+    bytes_per_sector = 0;
+    free_clusters = 0;
+    total_clusters = 0;
+    if (!GetDiskFreeSpaceA(root, &sectors_per_cluster, &bytes_per_sector,
+                           &free_clusters, &total_clusters)) {
+        return 0;
+    }
+    factor = (double)sectors_per_cluster * (double)bytes_per_sector / 1048576.0;
+    *free_mb = (long)(factor * (double)free_clusters);
+    *total_mb = (long)(factor * (double)total_clusters);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* COMSPEC helper: temp-file redirection, 15000 ms reap timeout       */
+/* ------------------------------------------------------------------ */
+static int run_comspec_command(const char *command, sbuf *out, int timeout_ms)
+{
+    char comspec[MAX_PATH];
+    char temp_path[MAX_PATH];
+    char temp_file[MAX_PATH];
+    char command_line[MAX_PATH * 3];
+    STARTUPINFOA startup;
+    PROCESS_INFORMATION process;
+    DWORD wait_result;
+    DWORD exit_code;
+    DWORD got;
+    HANDLE file;
+    char chunk[512];
+    int ok;
+
+    if (GetEnvironmentVariableA("COMSPEC", comspec, (DWORD)sizeof(comspec)) == 0) {
+        return 0;
+    }
+    if (GetTempPathA((DWORD)sizeof(temp_path), temp_path) == 0) {
+        return 0;
+    }
+    if (GetTempFileNameA(temp_path, "DSH", 0, temp_file) == 0) {
+        return 0;
+    }
+    DeleteFileA(temp_file);
+    if (strlen(comspec) + strlen(command) + strlen(temp_file) + 16 > sizeof(command_line)) {
+        DeleteFileA(temp_file);
+        return 0;
+    }
+    sprintf(command_line, "\"%s\" /c %s > \"%s\"", comspec, command, temp_file);
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    ZeroMemory(&process, sizeof(process));
+    if (!CreateProcessA(NULL, command_line, NULL, NULL, FALSE, 0, NULL, NULL,
+                        &startup, &process)) {
+        DeleteFileA(temp_file);
+        return 0;
+    }
+    exit_code = 0;
+    wait_result = WaitForSingleObject(process.hProcess, (DWORD)timeout_ms);
+    if (wait_result == WAIT_TIMEOUT) {
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, 3000);
+    } else if (wait_result == WAIT_OBJECT_0) {
+        GetExitCodeProcess(process.hProcess, &exit_code);
+    }
+    (void)exit_code;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    ok = 0;
+    file = CreateFileA(temp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        for (;;) {
+            got = 0;
+            if (!ReadFile(file, chunk, (DWORD)sizeof(chunk), &got, NULL) || got == 0) {
+                break;
+            }
+            if (!sb_append(out, chunk, (size_t)got)) {
+                break;
+            }
+        }
+        CloseHandle(file);
+        ok = 1;
+    }
+    DeleteFileA(temp_file);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared state helpers                                               */
+/* ------------------------------------------------------------------ */
+static void state_init(void)
+{
+    ZeroMemory(&g_state, sizeof(g_state));
+    InitializeCriticalSection(&g_state.lock);
+    g_state.stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_state.port = DSH98_DEFAULT_PORT;
+    g_state.udp_port = DSH98_DEFAULT_UDP_PORT;
+    g_state.ui_state = DSH98_UI_IDLE;
+    str_copy(g_state.status, sizeof(g_state.status), "未连接");
+}
+
+static void state_close(void)
+{
+    if (g_state.stop_event != NULL) {
+        CloseHandle(g_state.stop_event);
+        g_state.stop_event = NULL;
+    }
+    DeleteCriticalSection(&g_state.lock);
+}
+
+static void state_logf(const char *format, ...)
+{
+    char buffer[1024];
+    char line[DSH98_LOG_LINE];
+    va_list args;
+    SYSTEMTIME stamp;
+    unsigned long slot;
+
+    va_start(args, format);
+    _vsnprintf(buffer, (unsigned int)(sizeof(buffer) - 1), format, args);
+    va_end(args);
+    buffer[sizeof(buffer) - 1] = '\0';
+    sanitize_line(buffer);
+    GetLocalTime(&stamp);
+    str_format(line, sizeof(line), "[%02d:%02d:%02d] %s",
+               (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond, buffer);
+    line[sizeof(line) - 1] = '\0';
+    EnterCriticalSection(&g_state.lock);
+    slot = g_state.log_seq % DSH98_LOG_MAX;
+    str_copy(g_state.log_ring[slot], DSH98_LOG_LINE, line);
+    g_state.log_seq++;
+    LeaveCriticalSection(&g_state.lock);
+    OutputDebugStringA(line);
+    OutputDebugStringA("\r\n");
+}
+
+static void state_task_row(const char *format, ...)
+{
+    char buffer[DSH98_TASK_LINE];
+    char line[DSH98_TASK_LINE];
+    va_list args;
+    SYSTEMTIME stamp;
+    unsigned long slot;
+
+    va_start(args, format);
+    _vsnprintf(buffer, (unsigned int)(sizeof(buffer) - 1), format, args);
+    va_end(args);
+    buffer[sizeof(buffer) - 1] = '\0';
+    sanitize_line(buffer);
+    GetLocalTime(&stamp);
+    str_format(line, sizeof(line), "%02d:%02d %s",
+               (int)stamp.wHour, (int)stamp.wMinute, buffer);
+    line[sizeof(line) - 1] = '\0';
+    EnterCriticalSection(&g_state.lock);
+    slot = g_state.task_seq % DSH98_TASK_MAX;
+    str_copy(g_state.task_ring[slot], DSH98_TASK_LINE, line);
+    g_state.task_seq++;
+    LeaveCriticalSection(&g_state.lock);
+}
+
+#ifndef DSH98_HEADLESS_TEST
+static void state_set_status(const char *text)
+{
+    EnterCriticalSection(&g_state.lock);
+    str_copy(g_state.status, sizeof(g_state.status), text);
+    LeaveCriticalSection(&g_state.lock);
+}
+#endif
+
+#ifndef DSH98_HEADLESS_TEST
+static void state_set_ui(int ui_state)
+{
+    EnterCriticalSection(&g_state.lock);
+    g_state.ui_state = ui_state;
+    LeaveCriticalSection(&g_state.lock);
+}
+#endif
+
+#ifndef DSH98_HEADLESS_TEST
+static void state_clear_token(void)
+{
+    EnterCriticalSection(&g_state.lock);
+    g_state.token[0] = '\0';
+    g_state.device_id[0] = '\0';
+    g_state.paired = 0;
+    g_state.connected = 0;
+    g_state.registered = 0;
+    g_state.ui_state = DSH98_UI_NEEDS_PAIR;
+    str_copy(g_state.status, sizeof(g_state.status), "需要重新配对");
+    LeaveCriticalSection(&g_state.lock);
+    config_save();
+}
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Configuration file (kept next to dsh98.exe)                        */
+/* ------------------------------------------------------------------ */
+static void config_path(char *out, size_t size)
+{
+    char base[MAX_PATH];
+    path_exe_dir(base, sizeof(base));
+    path_join(out, size, base, DSH98_CONFIG_NAME);
+}
+
+static void config_assign(const char *key, const char *value)
+{
+    if (str_ieq(key, "host")) {
+        str_copy(g_state.host, sizeof(g_state.host), value);
+    } else if (str_ieq(key, "port")) {
+        long port;
+        port = strtol(value, NULL, 10);
+        if (port > 0 && port <= 65535) {
+            g_state.port = (int)port;
+        }
+    } else if (str_ieq(key, "udp_port")) {
+        long port;
+        port = strtol(value, NULL, 10);
+        if (port > 0 && port <= 65535) {
+            g_state.udp_port = (int)port;
+        }
+    } else if (str_ieq(key, "device_name")) {
+        str_copy(g_state.device_name, sizeof(g_state.device_name), value);
+    } else if (str_ieq(key, "os_name")) {
+        str_copy(g_state.os_name, sizeof(g_state.os_name), value);
+    } else if (str_ieq(key, "device_id")) {
+        str_copy(g_state.device_id, sizeof(g_state.device_id), value);
+    } else if (str_ieq(key, "token")) {
+        unsigned char decoded[32];
+        if ((int)strlen(value) == 64 && hex_decode(value, decoded, sizeof(decoded)) == 32) {
+            str_copy(g_state.token, sizeof(g_state.token), value);
+        }
+    }
+}
+
+static int config_load(void)
+{
+    char path[MAX_PATH * 2];
+    FILE *handle;
+    char line[512];
+    int loaded;
+
+    config_path(path, sizeof(path));
+    handle = fopen(path, "rb");
+    if (handle == NULL) {
+        return 0;
+    }
+    loaded = 0;
+    while (fgets(line, (int)sizeof(line), handle) != NULL) {
+        char *separator;
+        str_trim(line);
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+        separator = strchr(line, '=');
+        if (separator == NULL) {
+            continue;
+        }
+        *separator = '\0';
+        str_trim(line);
+        separator++;
+        str_trim(separator);
+        config_assign(line, separator);
+        loaded = 1;
+    }
+    fclose(handle);
+    if (g_state.token[0] != '\0') {
+        g_state.paired = 1;
+        g_state.connected = 1;
+        g_state.ui_state = DSH98_UI_CONNECTING;
+        str_copy(g_state.status, sizeof(g_state.status), "正在连接已配对的主机");
+    }
+    return loaded;
+}
+
+static int config_save(void)
+{
+    char path[MAX_PATH * 2];
+    FILE *handle;
+    char host[64];
+    char token[65];
+    char device_id[64];
+    char device_name[72];
+    char os_name[72];
+    int port;
+    int udp_port;
+
+    EnterCriticalSection(&g_state.lock);
+    str_copy(host, sizeof(host), g_state.host);
+    str_copy(token, sizeof(token), g_state.token);
+    str_copy(device_id, sizeof(device_id), g_state.device_id);
+    str_copy(device_name, sizeof(device_name), g_state.device_name);
+    str_copy(os_name, sizeof(os_name), g_state.os_name);
+    port = g_state.port;
+    udp_port = g_state.udp_port;
+    LeaveCriticalSection(&g_state.lock);
+
+    config_path(path, sizeof(path));
+    handle = fopen(path, "wb");
+    if (handle == NULL) {
+        return 0;
+    }
+    fprintf(handle, "# DSH-98 Bridge client configuration\r\n");
+    fprintf(handle, "version=1\r\n");
+    fprintf(handle, "host=%s\r\n", host);
+    fprintf(handle, "port=%d\r\n", port);
+    fprintf(handle, "udp_port=%d\r\n", udp_port);
+    fprintf(handle, "device_name=%s\r\n", device_name);
+    fprintf(handle, "os_name=%s\r\n", os_name);
+    fprintf(handle, "device_id=%s\r\n", device_id);
+    fprintf(handle, "token=%s\r\n", token);
+    fflush(handle);
+    fclose(handle);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Socket helpers (Winsock 1.1, non-blocking connect + select budget)  */
+/* ------------------------------------------------------------------ */
+static int wait_socket(SOCKET sock, int for_write, int timeout_ms)
+{
+    fd_set set;
+    struct timeval timeout;
+    int selected;
+
+    if (timeout_ms <= 0) {
+        return 0;
+    }
+    FD_ZERO(&set);
+    FD_SET(sock, &set);
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+    if (for_write) {
+        selected = select((int)sock + 1, NULL, &set, NULL, &timeout);
+    } else {
+        selected = select((int)sock + 1, &set, NULL, NULL, &timeout);
+    }
+    return selected > 0;
+}
+
+static struct in_addr *resolve_ipv4(const char *host, struct in_addr *out)
+{
+    unsigned long raw;
+    struct hostent *resolved;
+
+    raw = inet_addr(host);
+    if (raw != INADDR_NONE) {
+        out->s_addr = raw;
+        return out;
+    }
+    resolved = gethostbyname(host);
+    if (resolved == NULL || resolved->h_addr_list == NULL || resolved->h_addr_list[0] == NULL) {
+        return NULL;
+    }
+    memcpy(&out->s_addr, resolved->h_addr_list[0], (size_t)resolved->h_length);
+    return out;
+}
+
+static SOCKET net_connect(const char *host, int port, int timeout_ms)
+{
+    SOCKET sock;
+    struct sockaddr_in target;
+    struct in_addr address;
+    u_long nonblocking;
+    int result;
+    int error;
+    int error_length;
+
+    sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) {
+        return INVALID_SOCKET;
+    }
+    ZeroMemory(&address, sizeof(address));
+    if (resolve_ipv4(host, &address) == NULL) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    ZeroMemory(&target, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons((u_short)port);
+    target.sin_addr.s_addr = address.s_addr;
+
+    nonblocking = 1;
+    ioctlsocket(sock, FIONBIO, &nonblocking);
+    result = connect(sock, (struct sockaddr *)&target, (int)sizeof(target));
+    if (result == SOCKET_ERROR) {
+        error = WSAGetLastError();
+        if (error != WSAEWOULDBLOCK) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+        if (!wait_socket(sock, 1, timeout_ms)) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+        error = 0;
+        error_length = (int)sizeof(error);
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&error, &error_length);
+        if (error != 0) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+    }
+    return sock;
+}
+
+static int net_send_all(SOCKET sock, const char *data, size_t length, int timeout_ms)
+{
+    size_t sent;
+    DWORD start;
+    int result;
+
+    sent = 0;
+    start = GetTickCount();
+    while (sent < length) {
+        int remaining;
+        remaining = timeout_ms - (int)(GetTickCount() - start);
+        if (remaining <= 0) {
+            return 0;
+        }
+        if (!wait_socket(sock, 1, remaining)) {
+            return 0;
+        }
+        result = send(sock, data + sent, (int)(length - sent), 0);
+        if (result == SOCKET_ERROR) {
+            int error;
+            error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK) {
+                continue;
+            }
+            return 0;
+        }
+        if (result == 0) {
+            return 0;
+        }
+        sent += (size_t)result;
+    }
+    return 1;
+}
+
+static size_t find_header_end(const char *data, size_t length)
+{
+    size_t index;
+
+    if (length < 4) {
+        return (size_t)-1;
+    }
+    for (index = 0; index + 3 < length; index++) {
+        if (data[index] == '\r' && data[index + 1] == '\n' &&
+            data[index + 2] == '\r' && data[index + 3] == '\n') {
+            return index;
+        }
+    }
+    return (size_t)-1;
+}
+
+static int header_value(const char *headers, const char *name, char *out, size_t size)
+{
+    const char *cursor;
+    size_t name_length;
+
+    if (size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    name_length = strlen(name);
+    cursor = headers;
+    while (*cursor != '\0') {
+        const char *line_end;
+        const char *colon;
+        line_end = strstr(cursor, "\r\n");
+        if (line_end == NULL) {
+            line_end = cursor + strlen(cursor);
+        }
+        colon = cursor;
+        while (colon < line_end && *colon != ':') {
+            colon++;
+        }
+        if (colon < line_end) {
+            size_t header_length;
+            header_length = (size_t)(colon - cursor);
+            if (header_length == name_length && str_prefix_ieq(cursor, name)) {
+                const char *value;
+                const char *end;
+                size_t copy_length;
+                value = colon + 1;
+                end = line_end;
+                while (value < end && (*value == ' ' || *value == '\t')) {
+                    value++;
+                }
+                while (end > value && (end[-1] == ' ' || end[-1] == '\t')) {
+                    end--;
+                }
+                copy_length = (size_t)(end - value);
+                if (copy_length >= size) {
+                    copy_length = size - 1;
+                }
+                memcpy(out, value, copy_length);
+                out[copy_length] = '\0';
+                return 1;
+            }
+        }
+        if (*line_end == '\0') {
+            break;
+        }
+        cursor = line_end + 2;
+    }
+    return 0;
+}
+
+static void http_resp_init(http_resp *response)
+{
+    response->status = 0;
+    response->sha256[0] = '\0';
+    response->crc32[0] = '\0';
+    sb_init(&response->body, 512);
+}
+
+static void http_resp_free(http_resp *response)
+{
+    sb_free(&response->body);
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP/1.0 request: explicit Content-Length, Connection: close, no    */
+/* chunked encoding.  Body bytes are GBK JSON for bridge endpoints.    */
+/* ------------------------------------------------------------------ */
+static int http_request(const client_conn *conn, const char *method, const char *path,
+                        const char *body, size_t body_length, int authenticated,
+                        http_resp *response, int timeout_ms)
+{
+    SOCKET sock;
+    sbuf request;
+    sbuf raw;
+    DWORD start;
+    size_t header_end;
+    long content_length;
+    int ok;
+    char chunk[4096];
+    int result;
+
+    sock = INVALID_SOCKET;
+    header_end = (size_t)-1;
+    content_length = -1;
+    ok = 0;
+    response->status = 0;
+    response->sha256[0] = '\0';
+    response->crc32[0] = '\0';
+    if (!sb_init(&request, 1024)) {
+        return -1;
+    }
+    if (!sb_init(&raw, 4096)) {
+        sb_free(&request);
+        return -1;
+    }
+    if (!sb_printf(&request, "%s %s HTTP/1.0\r\n", method, path)) {
+        goto cleanup;
+    }
+    if (!sb_printf(&request, "Host: %s:%d\r\n", conn->host, conn->port)) {
+        goto cleanup;
+    }
+    if (!sb_puts(&request, "Connection: close\r\n")) {
+        goto cleanup;
+    }
+    if (!sb_printf(&request, "User-Agent: DSH98-Client/%s\r\n", DSH98_CLIENT_VERSION)) {
+        goto cleanup;
+    }
+    if (authenticated && conn->token[0] != '\0') {
+        if (!sb_printf(&request, "Authorization: Bearer %s\r\n", conn->token)) {
+            goto cleanup;
+        }
+    }
+    if (body != NULL && body_length > 0) {
+        if (!sb_printf(&request, "Content-Type: application/json; charset=gbk\r\n")) {
+            goto cleanup;
+        }
+        if (!sb_printf(&request, "Content-Length: %d\r\n", (int)body_length)) {
+            goto cleanup;
+        }
+    }
+    if (!sb_puts(&request, "\r\n")) {
+        goto cleanup;
+    }
+    if (body != NULL && body_length > 0) {
+        if (!sb_append(&request, body, body_length)) {
+            goto cleanup;
+        }
+    }
+
+    sock = net_connect(conn->host, conn->port, DSH98_CONNECT_TIMEOUT_MS);
+    if (sock == INVALID_SOCKET) {
+        goto cleanup;
+    }
+    if (!net_send_all(sock, request.data, request.len, timeout_ms)) {
+        goto cleanup;
+    }
+
+    start = GetTickCount();
+    for (;;) {
+        int remaining;
+        fd_set read_set;
+        struct timeval timeout;
+
+        remaining = timeout_ms - (int)(GetTickCount() - start);
+        if (remaining <= 0) {
+            break;
+        }
+        FD_ZERO(&read_set);
+        FD_SET(sock, &read_set);
+        timeout.tv_sec = remaining / 1000;
+        timeout.tv_usec = (remaining % 1000) * 1000;
+        result = select((int)sock + 1, &read_set, NULL, NULL, &timeout);
+        if (result <= 0) {
+            break;
+        }
+        result = recv(sock, chunk, (int)sizeof(chunk), 0);
+        if (result == SOCKET_ERROR) {
+            int error;
+            error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK) {
+                continue;
+            }
+            break;
+        }
+        if (result == 0) {
+            break;
+        }
+        if (!sb_append(&raw, chunk, (size_t)result)) {
+            break;
+        }
+        if ((long)raw.len > DSH98_MAX_RESPONSE) {
+            break;
+        }
+        if (header_end == (size_t)-1) {
+            header_end = find_header_end(raw.data, raw.len);
+            if (header_end != (size_t)-1) {
+                char header_block[4096];
+                size_t block_length;
+                char length_text[32];
+
+                block_length = header_end;
+                if (block_length >= sizeof(header_block)) {
+                    block_length = sizeof(header_block) - 1;
+                }
+                memcpy(header_block, raw.data, block_length);
+                header_block[block_length] = '\0';
+                length_text[0] = '\0';
+                if (header_value(header_block, "Content-Length", length_text, sizeof(length_text))) {
+                    content_length = strtol(length_text, NULL, 10);
+                }
+                header_value(header_block, "X-Content-SHA256", response->sha256,
+                             sizeof(response->sha256));
+                header_value(header_block, "X-Content-CRC32", response->crc32,
+                             sizeof(response->crc32));
+                str_lower(response->sha256);
+                str_lower(response->crc32);
+                if (str_prefix_ieq(header_block, "HTTP/")) {
+                    const char *space;
+                    space = strchr(header_block, ' ');
+                    if (space != NULL) {
+                        response->status = (int)strtol(space + 1, NULL, 10);
+                    }
+                }
+            }
+        }
+        if (header_end != (size_t)-1 && content_length >= 0) {
+            size_t total_needed;
+            total_needed = header_end + 4 + (size_t)content_length;
+            if (raw.len >= total_needed) {
+                break;
+            }
+        }
+    }
+
+    if (header_end == (size_t)-1 || response->status == 0) {
+        goto cleanup;
+    }
+    {
+        size_t body_start;
+        size_t body_count;
+
+        body_start = header_end + 4;
+        if (body_start > raw.len) {
+            body_start = raw.len;
+        }
+        body_count = raw.len - body_start;
+        if (content_length >= 0 && body_count > (size_t)content_length) {
+            body_count = (size_t)content_length;
+        }
+        if (!sb_append(&response->body, raw.data + body_start, body_count)) {
+            goto cleanup;
+        }
+    }
+    ok = 1;
+
+cleanup:
+    if (sock != INVALID_SOCKET) {
+        closesocket(sock);
+    }
+    sb_free(&request);
+    sb_free(&raw);
+    return ok ? 0 : -1;
+}
+
+static void http_error_text(const http_resp *response, char *error, size_t error_size)
+{
+    jpool pool;
+    jval *root;
+    const char *code;
+    const char *message;
+
+    if (error_size == 0) {
+        return;
+    }
+    error[0] = '\0';
+    ZeroMemory(&pool, sizeof(pool));
+    root = NULL;
+    if (response->body.data != NULL && response->body.len > 0 &&
+        jparse(response->body.data, response->body.len, &pool, &root)) {
+        code = jv_member_string(root, "error");
+        message = jv_member_string(root, "message");
+        if (code[0] != '\0') {
+            if (message[0] != '\0') {
+                str_format(error, error_size, "%s: %s", code, message);
+            } else {
+                str_copy(error, error_size, code);
+            }
+            error[error_size - 1] = '\0';
+        }
+        jpool_free(&pool);
+    }
+    if (error[0] == '\0') {
+        str_format(error, error_size, "HTTP %d", response->status);
+        error[error_size - 1] = '\0';
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* UDP auto discovery: DISCOVER_DSH98_HOST -> DSH98_HOST|ip:port      */
+/* ------------------------------------------------------------------ */
+static int discovery_probe(int udp_port, char *host_out, size_t host_size, int *port_out)
+{
+    SOCKET sock;
+    BOOL broadcast;
+    struct sockaddr_in target;
+    struct sockaddr_in from;
+    int from_length;
+    char request[64];
+    char reply[256];
+    int received;
+    int selected;
+    int attempt;
+    int found;
+    fd_set read_set;
+    struct timeval timeout;
+
+    if (host_size == 0) {
+        return 0;
+    }
+    host_out[0] = '\0';
+    *port_out = 0;
+    sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) {
+        return 0;
+    }
+    broadcast = TRUE;
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&broadcast,
+               (int)sizeof(broadcast));
+    str_copy(request, sizeof(request), DSH98_DISCOVERY_REQUEST);
+    found = 0;
+    for (attempt = 0; attempt < 2 && !found; attempt++) {
+        ZeroMemory(&target, sizeof(target));
+        target.sin_family = AF_INET;
+        target.sin_port = htons((u_short)udp_port);
+        if (attempt == 0) {
+            target.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        } else {
+            target.sin_addr.s_addr = inet_addr("127.0.0.1");
+        }
+        if (sendto(sock, request, (int)strlen(request), 0,
+                   (struct sockaddr *)&target, (int)sizeof(target)) == SOCKET_ERROR) {
+            continue;
+        }
+        FD_ZERO(&read_set);
+        FD_SET(sock, &read_set);
+        timeout.tv_sec = DSH98_DISCOVERY_WAIT_MS / 1000;
+        timeout.tv_usec = (DSH98_DISCOVERY_WAIT_MS % 1000) * 1000;
+        selected = select((int)sock + 1, &read_set, NULL, NULL, &timeout);
+        if (selected <= 0) {
+            continue;
+        }
+        from_length = (int)sizeof(from);
+        received = recvfrom(sock, reply, (int)sizeof(reply) - 1, 0,
+                            (struct sockaddr *)&from, &from_length);
+        if (received <= 0) {
+            continue;
+        }
+        reply[received] = '\0';
+        if (str_starts_with(reply, DSH98_DISCOVERY_PREFIX)) {
+            char *value;
+            char *colon;
+            char host_text[64];
+            int port_text;
+
+            value = reply + strlen(DSH98_DISCOVERY_PREFIX);
+            colon = strrchr(value, ':');
+            if (colon == NULL) {
+                continue;
+            }
+            *colon = '\0';
+            str_copy(host_text, sizeof(host_text), value);
+            port_text = atoi(colon + 1);
+            if (host_text[0] == '\0' || port_text <= 0 || port_text > 65535) {
+                continue;
+            }
+            str_copy(host_out, host_size, host_text);
+            *port_out = port_text;
+            found = 1;
+        }
+    }
+    closesocket(sock);
+    return found;
+}
+
+/* Capabilities negotiated by this client (PROTO=1, Win98+WinXP common set).
+ * fs.push is intentionally not advertised: the frozen HTTP surface has no
+ * client->host upload channel, so file delivery uses file.download. */
+#define DSH98_CAPS_JSON \
+    "[\"sys.info\",\"fs.list\",\"fs.read\",\"file.download\",\"chat\",\"diag.snapshot\"]"
+
+static int client_json_call(const client_conn *conn, const char *path, const char *body,
+                            size_t body_length, int authenticated, http_resp *response,
+                            int timeout_ms, char *error, size_t error_size)
+{
+    int transport;
+
+    transport = http_request(conn, "POST", path, body, body_length, authenticated, response,
+                             timeout_ms);
+    if (transport != 0) {
+        str_copy(error, error_size, "无法连接主机");
+        return DSH98_RESULT_ERROR;
+    }
+    if (response->status == 200) {
+        return DSH98_RESULT_OK;
+    }
+    http_error_text(response, error, error_size);
+    if (response->status == 401) {
+        return DSH98_RESULT_AUTH;
+    }
+    if (response->status == 400 || response->status == 409 || response->status == 429) {
+        return DSH98_RESULT_PAIR;
+    }
+    return DSH98_RESULT_ERROR;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pairing / registration / heartbeat / poll                          */
+/* ------------------------------------------------------------------ */
+static int client_pair(const client_conn *conn, const char *code, char *device_id,
+                       size_t device_id_size, char *token, size_t token_size,
+                       char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    jpool pool;
+    jval *root;
+    int result;
+    int parsed;
+
+    result = DSH98_RESULT_ERROR;
+    error[0] = '\0';
+    parsed = 0;
+    root = NULL;
+    ZeroMemory(&pool, sizeof(pool));
+    if (!sb_init(&body, 512)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{\"code\":");
+    sb_json_string(&body, code);
+    sb_puts(&body, ",\"name\":");
+    sb_json_string(&body, conn->device_name);
+    sb_puts(&body, ",\"os\":");
+    sb_json_string(&body, conn->os_name);
+    sb_printf(&body, ",\"proto\":%d,\"caps\":%s}", DSH98_PROTO_VERSION, DSH98_CAPS_JSON);
+
+    result = client_json_call(conn, "/pair", body.data, body.len, 0, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    if (result != DSH98_RESULT_OK) {
+        if (error[0] == '\0') {
+            str_copy(error, error_size, "配对失败");
+        }
+        goto cleanup;
+    }
+    if (!jparse(response.body.data, response.body.len, &pool, &root)) {
+        str_copy(error, error_size, "配对响应不是有效 JSON");
+        result = DSH98_RESULT_ERROR;
+        goto cleanup;
+    }
+    parsed = 1;
+    {
+        const char *token_value;
+        jval *device;
+        const char *device_value;
+
+        token_value = jv_member_string(root, "device_token");
+        if (strlen(token_value) != 64) {
+            str_copy(error, error_size, "配对响应缺少 64 位十六进制 device_token");
+            result = DSH98_RESULT_ERROR;
+            goto cleanup;
+        }
+        device = jv_member(root, "device");
+        device_value = jv_member_string(device, "device_id");
+        str_copy(token, token_size, token_value);
+        str_copy(device_id, device_id_size, device_value);
+        result = DSH98_RESULT_OK;
+    }
+
+cleanup:
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+static int client_register(const client_conn *conn, char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    int result;
+
+    error[0] = '\0';
+    if (!sb_init(&body, 512)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{\"name\":");
+    sb_json_string(&body, conn->device_name);
+    sb_puts(&body, ",\"os\":");
+    sb_json_string(&body, conn->os_name);
+    sb_printf(&body, ",\"proto\":%d,\"caps\":%s}", DSH98_PROTO_VERSION, DSH98_CAPS_JSON);
+    result = client_json_call(conn, "/register", body.data, body.len, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+static int client_heartbeat(const client_conn *conn, long *pending, char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    jpool pool;
+    jval *root;
+    int result;
+    int parsed;
+
+    error[0] = '\0';
+    *pending = 0;
+    parsed = 0;
+    root = NULL;
+    ZeroMemory(&pool, sizeof(pool));
+    if (!sb_init(&body, 128)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{}");
+    result = client_json_call(conn, "/heartbeat", body.data, body.len, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    if (result == DSH98_RESULT_OK &&
+        jparse(response.body.data, response.body.len, &pool, &root)) {
+        parsed = 1;
+        *pending = jv_member_int(root, "pending");
+    }
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+static int client_ack(const client_conn *conn, const char *task_id, char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    int result;
+
+    error[0] = '\0';
+    if (!sb_init(&body, 256)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{\"task_id\":");
+    sb_json_string(&body, task_id);
+    sb_puts(&body, "}");
+    result = client_json_call(conn, "/ack", body.data, body.len, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+static int client_report(const client_conn *conn, const char *task_id, const char *status,
+                         const char *result_json, const char *error_text,
+                         char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    int result;
+
+    error[0] = '\0';
+    if (!sb_init(&body, 512)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{\"task_id\":");
+    sb_json_string(&body, task_id);
+    sb_puts(&body, ",\"status\":");
+    sb_json_string(&body, status);
+    if (result_json != NULL) {
+        sb_puts(&body, ",\"result\":");
+        sb_puts(&body, result_json);
+    }
+    if (error_text != NULL && error_text[0] != '\0') {
+        sb_puts(&body, ",\"error\":");
+        sb_json_string(&body, error_text);
+    }
+    sb_puts(&body, "}");
+    result = client_json_call(conn, "/result", body.data, body.len, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+static int client_poll(client_conn *conn, int *processed, char *error, size_t error_size)
+{
+    sbuf body;
+    http_resp response;
+    jpool pool;
+    jval *root;
+    jval *tasks;
+    jval *task;
+    int result;
+    int parsed;
+
+    error[0] = '\0';
+    *processed = 0;
+    parsed = 0;
+    root = NULL;
+    tasks = NULL;
+    ZeroMemory(&pool, sizeof(pool));
+    if (!sb_init(&body, 128)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    http_resp_init(&response);
+    sb_puts(&body, "{\"limit\":10}");
+    result = client_json_call(conn, "/poll", body.data, body.len, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    if (result == DSH98_RESULT_OK &&
+        jparse(response.body.data, response.body.len, &pool, &root)) {
+        parsed = 1;
+        tasks = jv_member(root, "tasks");
+        if (tasks != NULL && tasks->type == JV_ARRAY) {
+            task = tasks->child;
+            while (task != NULL) {
+                int task_result;
+                task_result = client_run_task(conn, task, error, error_size);
+                (*processed)++;
+                if (task_result == DSH98_RESULT_AUTH) {
+                    result = DSH98_RESULT_AUTH;
+                    break;
+                }
+                task = task->next;
+            }
+        }
+    }
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    http_resp_free(&response);
+    sb_free(&body);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Task execution                                                     */
+/* ------------------------------------------------------------------ */
+static int task_sys_info(sbuf *result)
+{
+    char os_name[72];
+    char version[32];
+    char family[16];
+    char computer[64];
+    char user[80];
+    char exe_dir[MAX_PATH];
+    char drive[4];
+    DWORD computer_size;
+    DWORD user_size;
+    MEMORYSTATUS memory;
+    unsigned long memory_total_bytes;
+    unsigned long memory_avail_bytes;
+    long memory_total_mb;
+    long memory_avail_mb;
+    long free_mb;
+    long total_mb;
+
+    os_detect(os_name, sizeof(os_name), version, sizeof(version), family, sizeof(family));
+    computer_size = (DWORD)sizeof(computer);
+    computer[0] = '\0';
+    GetComputerNameA(computer, &computer_size);
+    user_size = (DWORD)sizeof(user);
+    user[0] = '\0';
+    GetUserNameA(user, &user_size);
+    ZeroMemory(&memory, sizeof(memory));
+    GlobalMemoryStatus(&memory);
+    /* GlobalMemoryStatus returns physical memory in BYTES; bytes are the
+     * stored unit and MB is derived only for reporting. */
+    memory_total_bytes = (unsigned long)memory.dwTotalPhys;
+    memory_avail_bytes = (unsigned long)memory.dwAvailPhys;
+    memory_total_mb = bytes_to_mb(memory_total_bytes);
+    memory_avail_mb = bytes_to_mb(memory_avail_bytes);
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    drive[0] = (exe_dir[0] == '\0') ? 'C' : exe_dir[0];
+    drive[1] = ':';
+    drive[2] = '\\';
+    drive[3] = '\0';
+    free_mb = 0;
+    total_mb = 0;
+    if (!disk_space_mb(drive, &free_mb, &total_mb)) {
+        free_mb = 0;
+        total_mb = 0;
+    }
+
+    if (!sb_puts(result, "{")) {
+        return 0;
+    }
+    sb_puts(result, "\"os\":");
+    sb_json_string(result, os_name);
+    sb_puts(result, ",\"version\":");
+    sb_json_string(result, version);
+    sb_puts(result, ",\"family\":");
+    sb_json_string(result, family);
+    sb_puts(result, ",\"computer\":");
+    sb_json_string(result, computer);
+    sb_puts(result, ",\"user\":");
+    sb_json_string(result, user);
+    sb_printf(result, ",\"acp\":%d,\"oemcp\":%d", (int)GetACP(), (int)GetOEMCP());
+    sb_printf(result, ",\"memory_total_bytes\":%lu,\"memory_avail_bytes\":%lu",
+              memory_total_bytes, memory_avail_bytes);
+    sb_printf(result, ",\"memory_total_mb\":%ld,\"memory_avail_mb\":%ld",
+              memory_total_mb, memory_avail_mb);
+    sb_printf(result, ",\"disk_free_mb\":%ld,\"disk_total_mb\":%ld", free_mb, total_mb);
+    sb_printf(result, ",\"proto\":%d", DSH98_PROTO_VERSION);
+    sb_puts(result, ",\"client\":");
+    sb_json_string(result, "dsh98-client/" DSH98_CLIENT_VERSION);
+    sb_puts(result, ",\"caps\":");
+    sb_puts(result, DSH98_CAPS_JSON);
+    sb_puts(result, "}");
+    return 1;
+}
+
+static long count_dir_entries(const char *path)
+{
+    char pattern[MAX_PATH * 2];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+    long count;
+
+    if (strlen(path) + 4 > sizeof(pattern)) {
+        return 0;
+    }
+    sprintf(pattern, "%s\\*", path);
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    count = 0;
+    do {
+        if (strcmp(entry.cFileName, ".") != 0 && strcmp(entry.cFileName, "..") != 0) {
+            count++;
+        }
+    } while (FindNextFileA(find_handle, &entry));
+    FindClose(find_handle);
+    return count;
+}
+
+static int task_diag_snapshot(sbuf *result)
+{
+    char os_name[72];
+    char version[32];
+    char family[16];
+    char exe_dir[MAX_PATH];
+    char exe_path[MAX_PATH];
+    char temp_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    char share[MAX_PATH * 2];
+    char ver_output[240];
+    char exe_sha[65];
+    char exe_crc[9];
+    char drive[4];
+    sbuf command_output;
+    MEMORYSTATUS memory;
+    unsigned long memory_total_bytes;
+    unsigned long memory_avail_bytes;
+    long memory_total_mb;
+    long memory_avail_mb;
+    long free_mb;
+    long total_mb;
+    int got_version;
+
+    os_detect(os_name, sizeof(os_name), version, sizeof(version), family, sizeof(family));
+    ZeroMemory(&memory, sizeof(memory));
+    GlobalMemoryStatus(&memory);
+    memory_total_bytes = (unsigned long)memory.dwTotalPhys;
+    memory_avail_bytes = (unsigned long)memory.dwAvailPhys;
+    memory_total_mb = bytes_to_mb(memory_total_bytes);
+    memory_avail_mb = bytes_to_mb(memory_avail_bytes);
+    temp_dir[0] = '\0';
+    GetTempPathA((DWORD)sizeof(temp_dir), temp_dir);
+    exe_path[0] = '\0';
+    GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof(exe_path));
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    path_join(share, sizeof(share), exe_dir, DSH98_STAGING_DIR);
+    drive[0] = (exe_dir[0] == '\0') ? 'C' : exe_dir[0];
+    drive[1] = ':';
+    drive[2] = '\\';
+    drive[3] = '\0';
+    free_mb = 0;
+    total_mb = 0;
+    if (!disk_space_mb(drive, &free_mb, &total_mb)) {
+        free_mb = 0;
+        total_mb = 0;
+    }
+
+    ver_output[0] = '\0';
+    got_version = 0;
+    if (!sb_init(&command_output, 256)) {
+        return 0;
+    }
+    if (run_comspec_command("ver", &command_output, DSH98_PROCESS_WAIT_MS) &&
+        command_output.len > 0) {
+        size_t copy_length;
+        copy_length = command_output.len;
+        if (copy_length >= sizeof(ver_output)) {
+            copy_length = sizeof(ver_output) - 1;
+        }
+        memcpy(ver_output, command_output.data, copy_length);
+        ver_output[copy_length] = '\0';
+        sanitize_line(ver_output);
+        str_trim(ver_output);
+        got_version = 1;
+    }
+    sb_free(&command_output);
+    exe_sha[0] = '\0';
+    exe_crc[0] = '\0';
+    file_sha256_crc32(exe_path, exe_sha, exe_crc);
+
+    if (!sb_puts(result, "{")) {
+        return 0;
+    }
+    sb_puts(result, "\"os\":");
+    sb_json_string(result, os_name);
+    sb_puts(result, ",\"version\":");
+    sb_json_string(result, version);
+    sb_puts(result, ",\"family\":");
+    sb_json_string(result, family);
+    sb_printf(result, ",\"memory_load\":%ld", (long)memory.dwMemoryLoad);
+    sb_printf(result, ",\"memory_total_bytes\":%lu,\"memory_avail_bytes\":%lu",
+              memory_total_bytes, memory_avail_bytes);
+    sb_printf(result, ",\"memory_total_mb\":%ld,\"memory_avail_mb\":%ld",
+              memory_total_mb, memory_avail_mb);
+    sb_printf(result, ",\"disk_free_mb\":%ld,\"disk_total_mb\":%ld", free_mb, total_mb);
+    sb_puts(result, ",\"temp\":");
+    sb_json_string(result, temp_dir);
+    sb_puts(result, ",\"exe\":");
+    sb_json_string(result, exe_path);
+    sb_puts(result, ",\"inbox\":");
+    sb_json_string(result, inbox);
+    sb_printf(result, ",\"inbox_files\":%ld", count_dir_entries(inbox));
+    sb_printf(result, ",\"share_files\":%ld", count_dir_entries(share));
+    sb_printf(result, ",\"uptime_sec\":%ld", (long)(GetTickCount() / 1000UL));
+    sb_puts(result, ",\"winsock\":");
+    sb_json_string(result, "1.1");
+    sb_printf(result, ",\"command_output_present\":%d", got_version ? 1 : 0);
+    sb_puts(result, ",\"ver\":");
+    sb_json_string(result, ver_output);
+    sb_puts(result, ",\"exe_sha256\":");
+    sb_json_string(result, exe_sha);
+    sb_puts(result, ",\"exe_crc32\":");
+    sb_json_string(result, exe_crc);
+    sb_printf(result, ",\"tasks_done\":%ld,\"tasks_failed\":%ld",
+              (long)g_state.tasks_completed, (long)g_state.tasks_failed);
+    sb_puts(result, "}");
+    return 1;
+}
+
+static int task_fs_list(jval *payload, sbuf *result, char *error, size_t error_size)
+{
+    char relative[260];
+    char staging[MAX_PATH * 2];
+    char target[MAX_PATH * 2];
+    char pattern[MAX_PATH * 2];
+    char exe_dir[MAX_PATH];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+    DWORD attributes;
+    long count;
+    int emitted;
+    const char *requested;
+
+    requested = jv_member_string(payload, "path");
+    if (!safe_rel_path(requested, relative, sizeof(relative), 1, 0)) {
+        str_copy(error, error_size, "路径校验失败");
+        return 0;
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(staging, sizeof(staging), exe_dir, DSH98_STAGING_DIR);
+    dir_ensure(staging);
+    if (relative[0] == '\0') {
+        str_copy(target, sizeof(target), staging);
+    } else {
+        char native[300];
+        size_t index;
+        str_copy(native, sizeof(native), relative);
+        for (index = 0; native[index] != '\0'; index++) {
+            if (native[index] == '/') {
+                native[index] = '\\';
+            }
+        }
+        path_join(target, sizeof(target), staging, native);
+    }
+    attributes = GetFileAttributesA(target);
+    if (attributes == 0xFFFFFFFFUL || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        str_copy(error, error_size, "暂存目录不存在");
+        return 0;
+    }
+    if (!sb_puts(result, "{\"path\":")) {
+        return 0;
+    }
+    sb_json_string(result, relative);
+    sb_puts(result, ",\"entries\":[");
+    count = 0;
+    emitted = 0;
+    if (strlen(target) + 4 <= sizeof(pattern)) {
+        sprintf(pattern, "%s\\*", target);
+        find_handle = FindFirstFileA(pattern, &entry);
+        if (find_handle != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+                    continue;
+                }
+                if (emitted > 0) {
+                    sb_putc(result, ',');
+                }
+                sb_puts(result, "{\"name\":");
+                sb_json_string(result, entry.cFileName);
+                sb_printf(result, ",\"dir\":%d,\"size\":%ld}",
+                          (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0,
+                          (long)entry.nFileSizeLow);
+                emitted++;
+                count++;
+            } while (FindNextFileA(find_handle, &entry));
+            FindClose(find_handle);
+        }
+    }
+    sb_printf(result, "],\"count\":%ld}", count);
+    return 1;
+}
+
+static int task_fs_read(jval *payload, sbuf *result, char *error, size_t error_size)
+{
+    char relative[260];
+    char staging[MAX_PATH * 2];
+    char target[MAX_PATH * 2];
+    char exe_dir[MAX_PATH];
+    char native[300];
+    sbuf content;
+    size_t index;
+    int truncated;
+    int ok;
+
+    if (!safe_rel_path(jv_member_string(payload, "path"), relative, sizeof(relative), 0, 1)) {
+        str_copy(error, error_size, "路径校验失败");
+        return 0;
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(staging, sizeof(staging), exe_dir, DSH98_STAGING_DIR);
+    str_copy(native, sizeof(native), relative);
+    for (index = 0; native[index] != '\0'; index++) {
+        if (native[index] == '/') {
+            native[index] = '\\';
+        }
+    }
+    path_join(target, sizeof(target), staging, native);
+    if (!file_exists(target)) {
+        str_copy(error, error_size, "暂存文件不存在");
+        return 0;
+    }
+    if (!sb_init(&content, 4096)) {
+        str_copy(error, error_size, "内存不足");
+        return 0;
+    }
+    truncated = 0;
+    ok = read_file_bytes(target, &content, (size_t)DSH98_MAX_TEXT_READ, &truncated);
+    if (!ok) {
+        sb_free(&content);
+        str_copy(error, error_size, "暂存文件读取失败");
+        return 0;
+    }
+    sb_puts(result, "{\"path\":");
+    sb_json_string(result, relative);
+    sb_printf(result, ",\"size\":%ld,\"truncated\":%d,\"content\":",
+              (long)content.len, truncated ? 1 : 0);
+    sb_json_string_len(result, content.data, content.len);
+    sb_puts(result, "}");
+    sb_free(&content);
+    return 1;
+}
+
+static int task_file_download(client_conn *conn, jval *payload, sbuf *result,
+                              char *error, size_t error_size)
+{
+    char name[140];
+    char declared[300];
+    char expected[300];
+    char url_path[2048];
+    char sha[65];
+    char crc[9];
+    long size;
+    int overwrite;
+    int ok;
+
+    str_copy(name, sizeof(name), jv_member_string(payload, "name"));
+    url_path[0] = '\0';
+    if (!safe_inbox_name(name)) {
+        str_copy(error, error_size, "inbox 文件名校验失败");
+        return 0;
+    }
+    if (jv_member_string(payload, "path")[0] == '\0') {
+        sprintf(declared, "inbox/%s", name);
+    } else if (!safe_rel_path(jv_member_string(payload, "path"), declared, sizeof(declared), 0, 1)) {
+        str_copy(error, error_size, "下载目标路径不在 inbox 沙箱内");
+        return 0;
+    }
+    sprintf(expected, "inbox/%s", name);
+    if (!str_ieq(declared, expected)) {
+        str_copy(error, error_size, "下载目标路径不在 inbox 沙箱内");
+        return 0;
+    }
+    overwrite = jv_bool(jv_member(payload, "overwrite"));
+    if (jv_member_string(payload, "url")[0] != '\0') {
+        str_copy(url_path, sizeof(url_path), jv_member_string(payload, "url"));
+        if (url_path[0] != '/' || strstr(url_path, "..") != NULL) {
+            str_copy(error, error_size, "下载 URL 不在 /dl 共享内");
+            return 0;
+        }
+    }
+    ok = client_download_file(conn, name, url_path[0] != '\0' ? url_path : NULL, overwrite,
+                              jv_member_string(payload, "sha256"),
+                              jv_member_string(payload, "crc32"),
+                              &size, sha, crc, error, error_size);
+    if (!ok) {
+        return 0;
+    }
+    sb_puts(result, "{\"name\":");
+    sb_json_string(result, name);
+    sb_puts(result, ",\"path\":");
+    sb_json_string(result, declared);
+    sb_printf(result, ",\"size\":%ld", size);
+    sb_puts(result, ",\"sha256\":");
+    sb_json_string(result, sha);
+    sb_puts(result, ",\"crc32\":");
+    sb_json_string(result, crc);
+    sb_puts(result, ",\"verified\":true}");
+    return 1;
+}
+
+static int client_run_task(client_conn *conn, jval *task, char *error, size_t error_size)
+{
+    const char *task_id;
+    const char *kind;
+    const char *status;
+    jval *payload;
+    sbuf result;
+    char report_error[256];
+    int ok;
+    int report_result;
+    int finished;
+
+    task_id = jv_member_string(task, "task_id");
+    kind = jv_member_string(task, "kind");
+    status = jv_member_string(task, "status");
+    payload = jv_member(task, "payload");
+    error[0] = '\0';
+    report_error[0] = '\0';
+    if (task_id[0] == '\0' || kind[0] == '\0') {
+        str_copy(error, error_size, "任务缺少 task_id 或 kind");
+        return DSH98_RESULT_ERROR;
+    }
+    state_task_row("任务 %s [%s] %s", task_id, kind, status[0] ? status : "?");
+    if (strcmp(status, "CANCEL_REQUESTED") == 0) {
+        report_result = client_report(conn, task_id, "CANCELLED", NULL, "宿主已取消",
+                                      report_error, sizeof(report_error));
+        state_task_row("任务 %s 已取消", task_id);
+        return report_result == DSH98_RESULT_AUTH ? DSH98_RESULT_AUTH : DSH98_RESULT_OK;
+    }
+    report_result = client_ack(conn, task_id, error, error_size);
+    if (report_result == DSH98_RESULT_AUTH) {
+        return DSH98_RESULT_AUTH;
+    }
+    if (report_result != DSH98_RESULT_OK) {
+        state_logf("任务 %s 确认失败：%s", task_id, error);
+        return DSH98_RESULT_ERROR;
+    }
+    report_result = client_report(conn, task_id, "RUNNING", NULL, NULL, error, error_size);
+    if (report_result == DSH98_RESULT_AUTH) {
+        return DSH98_RESULT_AUTH;
+    }
+    if (!sb_init(&result, 512)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    ok = 0;
+    finished = 0;
+    if (strcmp(kind, "sys.info") == 0) {
+        ok = task_sys_info(&result);
+        finished = 1;
+    } else if (strcmp(kind, "diag.snapshot") == 0) {
+        ok = task_diag_snapshot(&result);
+        finished = 1;
+    } else if (strcmp(kind, "fs.list") == 0) {
+        ok = task_fs_list(payload, &result, error, error_size);
+        finished = 1;
+    } else if (strcmp(kind, "fs.read") == 0) {
+        ok = task_fs_read(payload, &result, error, error_size);
+        finished = 1;
+    } else if (strcmp(kind, "file.download") == 0) {
+        ok = task_file_download(conn, payload, &result, error, error_size);
+        finished = 1;
+    } else if (strcmp(kind, "chat") == 0) {
+        sbuf reply;
+        if (sb_init(&reply, 512)) {
+            ok = client_chat(conn, jv_member_string(payload, "text"), &reply, error,
+                             error_size) == DSH98_RESULT_OK;
+            if (ok) {
+                sb_puts(&result, "{\"reply\":");
+                sb_json_string_len(&result, reply.data, reply.len);
+                sb_puts(&result, ",\"kind\":\"chat\"}");
+            }
+            sb_free(&reply);
+        } else {
+            str_copy(error, error_size, "内存不足");
+        }
+        finished = 1;
+    } else {
+        str_copy(error, error_size, "客户端不支持该任务类型");
+    }
+    if (!ok && error[0] == '\0') {
+        str_copy(error, error_size, finished ? "任务执行失败" : "不支持的任务类型");
+    }
+    if (ok) {
+        report_result = client_report(conn, task_id, "COMPLETED", result.data, NULL,
+                                      report_error, sizeof(report_error));
+    } else {
+        report_result = client_report(conn, task_id, "FAILED", NULL, error,
+                                      report_error, sizeof(report_error));
+    }
+    if (ok) {
+        EnterCriticalSection(&g_state.lock);
+        g_state.tasks_completed++;
+        LeaveCriticalSection(&g_state.lock);
+        state_task_row("任务 %s %s 完成", task_id, kind);
+    } else {
+        EnterCriticalSection(&g_state.lock);
+        g_state.tasks_failed++;
+        LeaveCriticalSection(&g_state.lock);
+        state_task_row("任务 %s %s 失败：%s", task_id, kind, error);
+    }
+    sb_free(&result);
+    return report_result == DSH98_RESULT_AUTH ? DSH98_RESULT_AUTH : DSH98_RESULT_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Chat                                                               */
+/* ------------------------------------------------------------------ */
+static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
+                       char *error, size_t error_size)
+{
+    sbuf body;
+    sbuf snapshot;
+    http_resp response;
+    jpool pool;
+    jval *root;
+    int result;
+    int parsed;
+    int has_snapshot;
+
+    error[0] = '\0';
+    parsed = 0;
+    has_snapshot = 0;
+    root = NULL;
+    ZeroMemory(&pool, sizeof(pool));
+    if (text == NULL || text[0] == '\0') {
+        str_copy(error, error_size, "聊天内容为空");
+        return DSH98_RESULT_ERROR;
+    }
+    if (!sb_init(&body, 512)) {
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    if (!sb_init(&snapshot, 512)) {
+        sb_free(&body);
+        str_copy(error, error_size, "内存不足");
+        return DSH98_RESULT_ERROR;
+    }
+    /* The device is blocked waiting for this reply, so it cannot poll a
+     * sys.info task while the assistant is answering.  Attach a fresh
+     * snapshot so the desktop-side agent can answer system questions from
+     * the chat request itself. */
+    has_snapshot = task_sys_info(&snapshot);
+    http_resp_init(&response);
+    sb_puts(&body, "{\"text\":");
+    sb_json_string(&body, text);
+    if (has_snapshot && snapshot.data != NULL) {
+        sb_puts(&body, ",\"device_snapshot\":");
+        sb_puts(&body, snapshot.data);
+    }
+    sb_puts(&body, "}");
+    result = client_json_call(conn, "/chat", body.data, body.len, 1, &response,
+                              DSH98_CHAT_TIMEOUT_MS, error, error_size);
+    if (result == DSH98_RESULT_OK &&
+        jparse(response.body.data, response.body.len, &pool, &root)) {
+        parsed = 1;
+        sb_reset(reply);
+        sb_puts(reply, jv_member_string(root, "reply"));
+        EnterCriticalSection(&g_state.lock);
+        g_state.chat_replies++;
+        LeaveCriticalSection(&g_state.lock);
+    } else if (result == DSH98_RESULT_OK) {
+        str_copy(error, error_size, "聊天响应不是有效 JSON");
+        result = DSH98_RESULT_ERROR;
+    }
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    http_resp_free(&response);
+    sb_free(&snapshot);
+    sb_free(&body);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Download with SHA-256 / CRC32 verification + inbox sandbox         */
+/* ------------------------------------------------------------------ */
+static int client_download_file(const client_conn *conn, const char *name, const char *url_path,
+                                int overwrite, const char *expect_sha, const char *expect_crc,
+                                long *size_out, char *sha_out, char *crc_out,
+                                char *error, size_t error_size)
+{
+    char encoded[2048];
+    char request_path[2200];
+    char inbox[MAX_PATH * 2];
+    char target[MAX_PATH * 2];
+    char actual_sha[65];
+    char actual_crc[9];
+    http_resp response;
+    int result;
+
+    error[0] = '\0';
+    *size_out = 0;
+    sha_out[0] = '\0';
+    crc_out[0] = '\0';
+    if (!safe_inbox_name(name)) {
+        str_copy(error, error_size, "inbox 文件名校验失败");
+        return 0;
+    }
+    path_join(inbox, sizeof(inbox), conn->base_dir, DSH98_INBOX_DIR);
+    if (!dir_ensure(inbox)) {
+        str_copy(error, error_size, "无法创建 inbox 目录");
+        return 0;
+    }
+    if (!path_join_checked(target, sizeof(target), inbox, name)) {
+        str_copy(error, error_size, "inbox 目标路径过长");
+        return 0;
+    }
+    if (!overwrite && file_exists(target)) {
+        str_copy(error, error_size, "inbox 目标已存在且未允许覆盖");
+        return 0;
+    }
+    if (url_path != NULL && url_path[0] != '\0') {
+        if (url_path[0] != '/' || strlen(url_path) >= sizeof(request_path)) {
+            str_copy(error, error_size, "下载 URL 不在 /dl 共享内");
+            return 0;
+        }
+        str_copy(request_path, sizeof(request_path), url_path);
+    } else {
+        if (!url_encode_path(name, encoded, sizeof(encoded))) {
+            str_copy(error, error_size, "非 ASCII 文件名需要 UTF-8 代码页（Windows XP）支持");
+            return 0;
+        }
+        sprintf(request_path, "/dl/%s", encoded);
+    }
+    http_resp_init(&response);
+    result = http_request(conn, "GET", request_path, NULL, 0, 0, &response,
+                          DSH98_HTTP_TIMEOUT_MS);
+    if (result != 0) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "下载请求失败");
+        return 0;
+    }
+    if (response.status != 200) {
+        http_error_text(&response, error, error_size);
+        http_resp_free(&response);
+        return 0;
+    }
+    sha256_hex((const unsigned char *)response.body.data, response.body.len, actual_sha);
+    sprintf(actual_crc, "%08lx", (unsigned long)crc32_bytes(
+                (const unsigned char *)response.body.data, response.body.len));
+    if (response.sha256[0] != '\0' && !str_ieq(response.sha256, actual_sha)) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "下载内容 SHA-256 校验失败");
+        return 0;
+    }
+    if (response.crc32[0] != '\0' && !str_ieq(response.crc32, actual_crc)) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "下载内容 CRC32 校验失败");
+        return 0;
+    }
+    if (expect_sha != NULL && expect_sha[0] != '\0' && !str_ieq(expect_sha, actual_sha)) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "任务声明的 SHA-256 与内容不一致");
+        return 0;
+    }
+    if (expect_crc != NULL && expect_crc[0] != '\0' && !str_ieq(expect_crc, actual_crc)) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "任务声明的 CRC32 与内容不一致");
+        return 0;
+    }
+    if (!write_file_bytes(target, response.body.data, response.body.len, overwrite)) {
+        http_resp_free(&response);
+        str_copy(error, error_size, "写入 inbox 文件失败");
+        return 0;
+    }
+    *size_out = (long)response.body.len;
+    str_copy(sha_out, 65, actual_sha);
+    str_copy(crc_out, 9, actual_crc);
+    http_resp_free(&response);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Connection context (worker-thread private copy of shared state)     */
+/* ------------------------------------------------------------------ */
+static void conn_reset(client_conn *conn)
+{
+    ZeroMemory(conn, sizeof(client_conn));
+    conn->port = DSH98_DEFAULT_PORT;
+}
+
+static void conn_sync_from_state(client_conn *conn)
+{
+    char base[MAX_PATH];
+
+    EnterCriticalSection(&g_state.lock);
+    str_copy(conn->host, sizeof(conn->host), g_state.host);
+    conn->port = g_state.port;
+    str_copy(conn->token, sizeof(conn->token), g_state.token);
+    str_copy(conn->device_id, sizeof(conn->device_id), g_state.device_id);
+    str_copy(conn->device_name, sizeof(conn->device_name), g_state.device_name);
+    str_copy(conn->os_name, sizeof(conn->os_name), g_state.os_name);
+    LeaveCriticalSection(&g_state.lock);
+    path_exe_dir(base, sizeof(base));
+    str_copy(conn->base_dir, sizeof(conn->base_dir), base);
+}
+
+#ifndef DSH98_HEADLESS_TEST
+/* One registration / heartbeat / poll cycle. */
+static void client_serve_tick(client_conn *conn)
+{
+    char error[256];
+    char status[200];
+    long pending;
+    int result;
+    int processed;
+    DWORD now;
+
+    error[0] = '\0';
+    pending = 0;
+    if (conn->token[0] == '\0' || conn->host[0] == '\0') {
+        return;
+    }
+    if (!conn->registered) {
+        result = client_register(conn, error, sizeof(error));
+        if (result == DSH98_RESULT_OK) {
+            conn->registered = 1;
+            conn->last_heartbeat = GetTickCount();
+            EnterCriticalSection(&g_state.lock);
+            g_state.registered = 1;
+            g_state.paired = 1;
+            g_state.connected = 1;
+            g_state.ui_state = DSH98_UI_CONNECTED;
+            LeaveCriticalSection(&g_state.lock);
+            str_format(status, sizeof(status), "已连接 %s:%d",
+                       conn->host, conn->port);
+            status[sizeof(status) - 1] = '\0';
+            state_set_status(status);
+            state_logf("已注册到主机 %s:%d，设备 ID %s", conn->host, conn->port,
+                       conn->device_id);
+            config_save();
+            return;
+        }
+        if (result == DSH98_RESULT_AUTH) {
+            state_logf("设备令牌被拒绝：%s", error);
+            state_clear_token();
+            conn->token[0] = '\0';
+            conn->registered = 0;
+            return;
+        }
+        state_set_status("连接失败，正在重试");
+        state_logf("注册失败：%s", error);
+        return;
+    }
+    now = GetTickCount();
+    if (conn->last_heartbeat == 0 || now - conn->last_heartbeat >= 15000UL) {
+        result = client_heartbeat(conn, &pending, error, sizeof(error));
+        conn->last_heartbeat = now;
+        if (result == DSH98_RESULT_AUTH) {
+            state_logf("心跳被拒绝：%s", error);
+            state_clear_token();
+            conn->token[0] = '\0';
+            conn->registered = 0;
+            return;
+        }
+        if (result == DSH98_RESULT_OK) {
+            str_format(status, sizeof(status),
+                       "已连接 %s:%d（待处理任务 %ld）", conn->host, conn->port, pending);
+            status[sizeof(status) - 1] = '\0';
+            state_set_status(status);
+        } else {
+            state_set_status("心跳失败，正在重试");
+            state_logf("心跳失败：%s", error);
+        }
+    }
+    error[0] = '\0';
+    result = client_poll(conn, &processed, error, sizeof(error));
+    if (result == DSH98_RESULT_AUTH) {
+        state_logf("拉取任务被拒绝：%s", error);
+        state_clear_token();
+        conn->token[0] = '\0';
+        conn->registered = 0;
+        return;
+    }
+    if (result != DSH98_RESULT_OK && error[0] != '\0') {
+        state_logf("拉取任务失败：%s", error);
+    }
+}
+#endif /* DSH98_HEADLESS_TEST */
+
+#ifndef DSH98_HEADLESS_TEST
+
+/* ------------------------------------------------------------------ */
+/* Win32 GUI (pure GUI subsystem; no console code page handling)       */
+/* ------------------------------------------------------------------ */
+#define DSH98_WINDOW_CLASS   "DSH98ClientWnd"
+#define DSH98_TIMER_ID       1
+#define DSH98_TIMER_MS       350
+
+#define IDC_LABEL_HOST       1001
+#define IDC_HOST             1002
+#define IDC_LABEL_PORT       1003
+#define IDC_PORT             1004
+#define IDC_DISCOVER         1005
+#define IDC_CONNECT          1006
+#define IDC_DISCONNECT       1007
+#define IDC_LABEL_CODE       1008
+#define IDC_CODE             1009
+#define IDC_PAIR             1010
+#define IDC_HINT             1011
+#define IDC_STATUS           1012
+#define IDC_LABEL_TASKS      1013
+#define IDC_TASKS            1014
+#define IDC_LABEL_LOG        1015
+#define IDC_LOG              1016
+#define IDC_CHAT             1017
+#define IDC_SEND             1018
+
+typedef struct gui_view {
+    HWND hwnd;
+    HWND label_host;
+    HWND host;
+    HWND label_port;
+    HWND port;
+    HWND discover;
+    HWND connect;
+    HWND disconnect;
+    HWND label_code;
+    HWND code;
+    HWND pair;
+    HWND hint;
+    HWND status;
+    HWND label_tasks;
+    HWND tasks;
+    HWND label_log;
+    HWND log;
+    HWND chat;
+    HWND send;
+    HFONT font;
+    unsigned long seen_log;
+    unsigned long seen_task;
+    unsigned long seen_endpoint;
+} gui_view;
+
+static gui_view g_view;
+static HINSTANCE g_instance;
+static HANDLE g_worker = NULL;
+
+static HWND gui_create_control(HWND parent, const char *class_name, const char *text,
+                               DWORD style, int control_id)
+{
+    HWND control;
+
+    control = CreateWindowExA(0, class_name, text, style, 0, 0, 10, 10, parent,
+                              (HMENU)(unsigned int)control_id, g_instance, NULL);
+    if (control != NULL && g_view.font != NULL) {
+        SendMessageA(control, WM_SETFONT, (WPARAM)g_view.font, (LPARAM)1);
+    }
+    return control;
+}
+
+/* The "run log" is a read-only multiline EDIT: without ES_AUTOHSCROLL every
+ * paragraph wraps at the window width, so model replies are never clipped at
+ * the right edge.  The ring holds the last DSH98_LOG_MAX entries; the control
+ * is rebuilt from it once it passes the Win9x-safe size, keeping live output
+ * far below the 64 KB EDIT text window and the 32 KB default limit. */
+#define DSH98_LOG_COMPACT_AT   56000
+
+static char g_log_buffer[DSH98_LOG_MAX * (DSH98_LOG_LINE + 2) + 2];
+
+static void gui_log_rebuild(unsigned long log_seq)
+{
+    unsigned long start;
+    unsigned long index;
+    size_t used;
+    size_t length;
+
+    start = (log_seq > DSH98_LOG_MAX) ? (log_seq - DSH98_LOG_MAX) : 0;
+    used = 0;
+    g_log_buffer[0] = '\0';
+    for (index = start; index < log_seq; index++) {
+        EnterCriticalSection(&g_state.lock);
+        str_copy(g_log_buffer + used, sizeof(g_log_buffer) - used,
+                 g_state.log_ring[index % DSH98_LOG_MAX]);
+        LeaveCriticalSection(&g_state.lock);
+        length = strlen(g_log_buffer + used);
+        used += length;
+        if (used + 3 > sizeof(g_log_buffer)) {
+            break;
+        }
+        g_log_buffer[used++] = '\r';
+        g_log_buffer[used++] = '\n';
+        g_log_buffer[used] = '\0';
+    }
+    SetWindowTextA(g_view.log, g_log_buffer);
+    SendMessageA(g_view.log, EM_SETSEL, (WPARAM)used, (LPARAM)used);
+    SendMessageA(g_view.log, EM_SCROLLCARET, 0, 0);
+}
+
+static void gui_log_append(const char *line)
+{
+    int length;
+
+    length = GetWindowTextLengthA(g_view.log);
+    SendMessageA(g_view.log, EM_SETSEL, (WPARAM)length, (LPARAM)length);
+    SendMessageA(g_view.log, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)line);
+    SendMessageA(g_view.log, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)"\r\n");
+    SendMessageA(g_view.log, EM_SCROLLCARET, 0, 0);
+}
+
+static void gui_layout(HWND hwnd)
+{
+    RECT client;
+    int width;
+    int height;
+    int margin;
+    int gap;
+    int row_height;
+    int label_height;
+    int y;
+    int chat_top;
+    int list_top;
+    int tasks_top;
+    int tasks_height;
+    int log_label_top;
+    int log_top;
+    int log_height;
+    int available;
+    int button_right;
+    int discover_width;
+    int connect_width;
+    int disconnect_width;
+
+    if (g_view.host == NULL || GetClientRect(hwnd, &client) == FALSE) {
+        return;
+    }
+    width = (int)(client.right - client.left);
+    height = (int)(client.bottom - client.top);
+    if (width < 200 || height < 200) {
+        return;
+    }
+    margin = 8;
+    gap = 6;
+    row_height = 24;
+    label_height = 16;
+
+    discover_width = 84;
+    connect_width = 84;
+    disconnect_width = 64;
+    button_right = width - margin;
+
+    y = margin;
+    MoveWindow(g_view.label_host, margin, y + 4, 40, label_height, TRUE);
+    MoveWindow(g_view.host, margin + 42, y, 150, row_height, TRUE);
+    MoveWindow(g_view.label_port, margin + 42 + 154, y + 4, 34, label_height, TRUE);
+    MoveWindow(g_view.port, margin + 42 + 154 + 36, y, 56, row_height, TRUE);
+    MoveWindow(g_view.disconnect, button_right - disconnect_width, y, disconnect_width, row_height, TRUE);
+    button_right -= disconnect_width + gap;
+    MoveWindow(g_view.connect, button_right - connect_width, y, connect_width, row_height, TRUE);
+    button_right -= connect_width + gap;
+    MoveWindow(g_view.discover, button_right - discover_width, y, discover_width, row_height, TRUE);
+
+    y += row_height + gap;
+    MoveWindow(g_view.label_code, margin, y + 4, 48, label_height, TRUE);
+    MoveWindow(g_view.code, margin + 50, y, 72, row_height, TRUE);
+    MoveWindow(g_view.pair, margin + 50 + 76, y, 100, row_height, TRUE);
+    MoveWindow(g_view.hint, margin + 50 + 76 + 104, y + 4,
+               width - (margin + 50 + 76 + 104) - margin, label_height, TRUE);
+
+    y += row_height + gap;
+    MoveWindow(g_view.status, margin, y, width - margin * 2, label_height + 4, TRUE);
+
+    list_top = y + label_height + 4 + gap;
+    chat_top = height - margin - row_height;
+    if (chat_top < list_top + 120) {
+        chat_top = list_top + 120;
+    }
+    available = chat_top - gap - list_top;
+    if (available < 100) {
+        available = 100;
+    }
+    tasks_top = list_top + label_height + 2;
+    tasks_height = (available * 45) / 100;
+    if (tasks_height < 48) {
+        tasks_height = 48;
+    }
+    log_label_top = tasks_top + tasks_height + gap;
+    log_top = log_label_top + label_height + 2;
+    log_height = chat_top - gap - log_top;
+    if (log_height < 48) {
+        log_height = 48;
+    }
+    MoveWindow(g_view.label_tasks, margin, list_top, width - margin * 2, label_height, TRUE);
+    MoveWindow(g_view.tasks, margin, tasks_top, width - margin * 2, tasks_height, TRUE);
+    MoveWindow(g_view.label_log, margin, log_label_top, width - margin * 2, label_height, TRUE);
+    MoveWindow(g_view.log, margin, log_top, width - margin * 2, log_height, TRUE);
+    MoveWindow(g_view.chat, margin, chat_top, width - margin * 2 - 92, row_height, TRUE);
+    MoveWindow(g_view.send, width - margin - 84, chat_top, 84, row_height, TRUE);
+}
+
+static void gui_create_controls(HWND hwnd)
+{
+    DWORD edit_style;
+    DWORD log_style;
+    DWORD button_style;
+    DWORD static_style;
+    DWORD list_style;
+
+    edit_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
+    log_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL;
+    button_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
+    static_style = WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX;
+    list_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP |
+                 LBS_NOINTEGRALHEIGHT;
+
+    g_view.font = (HFONT)GetStockObject(ANSI_VAR_FONT);
+
+    g_view.label_host = gui_create_control(hwnd, "STATIC", "服务器", static_style, IDC_LABEL_HOST);
+    g_view.host = gui_create_control(hwnd, "EDIT", "", edit_style, IDC_HOST);
+    g_view.label_port = gui_create_control(hwnd, "STATIC", "端口", static_style, IDC_LABEL_PORT);
+    g_view.port = gui_create_control(hwnd, "EDIT", "", edit_style | ES_NUMBER, IDC_PORT);
+    g_view.discover = gui_create_control(hwnd, "BUTTON", "自动发现", button_style, IDC_DISCOVER);
+    g_view.connect = gui_create_control(hwnd, "BUTTON", "重新连接", button_style, IDC_CONNECT);
+    g_view.disconnect = gui_create_control(hwnd, "BUTTON", "断开", button_style, IDC_DISCONNECT);
+
+    g_view.label_code = gui_create_control(hwnd, "STATIC", "配对码", static_style, IDC_LABEL_CODE);
+    g_view.code = gui_create_control(hwnd, "EDIT", "", edit_style | ES_NUMBER, IDC_CODE);
+    g_view.pair = gui_create_control(hwnd, "BUTTON", "配对并连接", button_style, IDC_PAIR);
+    g_view.hint = gui_create_control(hwnd, "STATIC",
+                                     "配对码请在台式机 DSH98 管理界面生成（10 分钟内有效）",
+                                     static_style, IDC_HINT);
+
+    g_view.status = gui_create_control(hwnd, "STATIC", "未连接", static_style, IDC_STATUS);
+    g_view.label_tasks = gui_create_control(hwnd, "STATIC", "任务记录", static_style, IDC_LABEL_TASKS);
+    g_view.tasks = gui_create_control(hwnd, "LISTBOX", "", list_style | WS_TABSTOP, IDC_TASKS);
+    g_view.label_log = gui_create_control(hwnd, "STATIC", "运行日志", static_style, IDC_LABEL_LOG);
+    g_view.log = gui_create_control(hwnd, "EDIT", "", log_style, IDC_LOG);
+    if (g_view.log != NULL) {
+        /* Lift the 32 KB default EDIT limit.  Keep the request inside the
+         * Win9x 16-bit limit field (65535) so Windows 98 clamps predictably;
+         * the ring/rebuild policy stays well below that ceiling. */
+        SendMessageA(g_view.log, EM_SETLIMITTEXT, (WPARAM)0x0000FFFF, 0);
+    }
+    g_view.chat = gui_create_control(hwnd, "EDIT", "", edit_style, IDC_CHAT);
+    g_view.send = gui_create_control(hwnd, "BUTTON", "发送", button_style, IDC_SEND);
+
+    SetWindowTextA(g_view.port, "8765");
+    if (g_state.host[0] != '\0') {
+        SetWindowTextA(g_view.host, g_state.host);
+    } else {
+        SetWindowTextA(g_view.host, "127.0.0.1");
+    }
+    {
+        char port_text[16];
+        sprintf(port_text, "%d", g_state.port);
+        SetWindowTextA(g_view.port, port_text);
+    }
+    EnterCriticalSection(&g_state.lock);
+    g_view.seen_endpoint = g_state.endpoint_seq;
+    LeaveCriticalSection(&g_state.lock);
+}
+
+/* Append only the newly published rows so the listboxes do not flicker. */
+static void gui_refresh(void)
+{
+    char status[200];
+    char line[DSH98_LOG_LINE];
+    char host_text[64];
+    char port_text[16];
+    unsigned long log_seq;
+    unsigned long task_seq;
+    unsigned long endpoint_seq;
+    int endpoint_port;
+    int count;
+
+    if (g_view.hwnd == NULL) {
+        return;
+    }
+    EnterCriticalSection(&g_state.lock);
+    str_copy(status, sizeof(status), g_state.status);
+    log_seq = g_state.log_seq;
+    task_seq = g_state.task_seq;
+    endpoint_seq = g_state.endpoint_seq;
+    LeaveCriticalSection(&g_state.lock);
+    SetWindowTextA(g_view.status, status);
+
+    /* UDP discovery publishes host/port from the worker thread; mirror the
+     * new endpoint into the "服务器/端口" edit boxes so a following
+     * "配对并连接" click targets the discovered host, not the stale default. */
+    if (endpoint_seq != g_view.seen_endpoint) {
+        EnterCriticalSection(&g_state.lock);
+        str_copy(host_text, sizeof(host_text), g_state.host);
+        endpoint_port = g_state.port;
+        LeaveCriticalSection(&g_state.lock);
+        if (host_text[0] != '\0') {
+            SetWindowTextA(g_view.host, host_text);
+        }
+        sprintf(port_text, "%d", endpoint_port);
+        SetWindowTextA(g_view.port, port_text);
+        g_view.seen_endpoint = endpoint_seq;
+    }
+
+    if (log_seq < g_view.seen_log) {
+        SetWindowTextA(g_view.log, "");
+        g_view.seen_log = 0;
+    }
+    if (log_seq > g_view.seen_log) {
+        while (g_view.seen_log < log_seq) {
+            if (GetWindowTextLengthA(g_view.log) > DSH98_LOG_COMPACT_AT) {
+                gui_log_rebuild(log_seq);
+                g_view.seen_log = log_seq;
+                break;
+            }
+            EnterCriticalSection(&g_state.lock);
+            str_copy(line, sizeof(line), g_state.log_ring[g_view.seen_log % DSH98_LOG_MAX]);
+            LeaveCriticalSection(&g_state.lock);
+            gui_log_append(line);
+            g_view.seen_log++;
+        }
+    }
+
+    if (task_seq < g_view.seen_task) {
+        SendMessageA(g_view.tasks, LB_RESETCONTENT, 0, 0);
+        g_view.seen_task = 0;
+    }
+    while (g_view.seen_task < task_seq) {
+        EnterCriticalSection(&g_state.lock);
+        str_copy(line, sizeof(line), g_state.task_ring[g_view.seen_task % DSH98_TASK_MAX]);
+        LeaveCriticalSection(&g_state.lock);
+        SendMessageA(g_view.tasks, LB_ADDSTRING, 0, (LPARAM)line);
+        g_view.seen_task++;
+        count = (int)SendMessageA(g_view.tasks, LB_GETCOUNT, 0, 0);
+        if (count > DSH98_TASK_MAX) {
+            SendMessageA(g_view.tasks, LB_DELETESTRING, 0, 0);
+            count = (int)SendMessageA(g_view.tasks, LB_GETCOUNT, 0, 0);
+        }
+        SendMessageA(g_view.tasks, LB_SETTOPINDEX, (WPARAM)(count - 1), 0);
+    }
+}
+
+static void gui_apply_host_port(void)
+{
+    char host[64];
+    char port_text[16];
+    long port;
+
+    GetWindowTextA(g_view.host, host, (int)sizeof(host));
+    host[sizeof(host) - 1] = '\0';
+    str_trim(host);
+    GetWindowTextA(g_view.port, port_text, (int)sizeof(port_text));
+    port_text[sizeof(port_text) - 1] = '\0';
+    str_trim(port_text);
+    port = strtol(port_text, NULL, 10);
+    EnterCriticalSection(&g_state.lock);
+    if (host[0] != '\0') {
+        str_copy(g_state.host, sizeof(g_state.host), host);
+    }
+    if (port > 0 && port <= 65535) {
+        g_state.port = (int)port;
+    }
+    LeaveCriticalSection(&g_state.lock);
+    config_save();
+}
+
+/* ------------------------------------------------------------------ */
+/* Worker thread: all network I/O happens off the UI thread            */
+/* ------------------------------------------------------------------ */
+static DWORD WINAPI client_worker(LPVOID parameter)
+{
+    client_conn conn;
+    char pair_code[8];
+    char chat_text[DSH98_CHAT_MAX];
+    char error[256];
+    char status[200];
+    int discover_request;
+    int pair_request;
+    int chat_request;
+    int connected;
+    int result;
+    int udp_port;
+    char found_host[64];
+    int found_port;
+    char new_token[65];
+    char new_device[64];
+    sbuf reply;
+
+    (void)parameter;
+    conn_reset(&conn);
+    conn_sync_from_state(&conn);
+    conn.registered = 0;
+    for (;;) {
+        if (WaitForSingleObject(g_state.stop_event, DSH98_TIMER_MS) == WAIT_OBJECT_0) {
+            break;
+        }
+        discover_request = 0;
+        pair_request = 0;
+        chat_request = 0;
+        pair_code[0] = '\0';
+        chat_text[0] = '\0';
+        udp_port = DSH98_DEFAULT_UDP_PORT;
+        EnterCriticalSection(&g_state.lock);
+        if (g_state.discover_request) {
+            g_state.discover_request = 0;
+            discover_request = 1;
+        }
+        if (g_state.pair_request) {
+            g_state.pair_request = 0;
+            pair_request = 1;
+            str_copy(pair_code, sizeof(pair_code), g_state.pairing_code);
+        }
+        if (g_state.chat_request) {
+            g_state.chat_request = 0;
+            chat_request = 1;
+            str_copy(chat_text, sizeof(chat_text), g_state.chat_text);
+        }
+        if (g_state.connect_request) {
+            g_state.connect_request = 0;
+            conn.registered = 0;
+        }
+        if (g_state.disconnect_request) {
+            g_state.disconnect_request = 0;
+            conn.registered = 0;
+        }
+        udp_port = g_state.udp_port;
+        connected = g_state.connected && g_state.paired;
+        LeaveCriticalSection(&g_state.lock);
+
+        if (discover_request) {
+            state_set_status("正在自动发现主机...");
+            found_host[0] = '\0';
+            found_port = 0;
+            if (discovery_probe(udp_port, found_host, sizeof(found_host), &found_port)) {
+                EnterCriticalSection(&g_state.lock);
+                str_copy(g_state.host, sizeof(g_state.host), found_host);
+                g_state.port = found_port;
+                g_state.endpoint_seq++;
+                LeaveCriticalSection(&g_state.lock);
+                config_save();
+                str_format(status, sizeof(status), "已发现主机 %s:%d",
+                           found_host, found_port);
+                status[sizeof(status) - 1] = '\0';
+                state_set_status(status);
+                state_logf("发现主机 %s:%d", found_host, found_port);
+            } else {
+                state_set_status("自动发现失败，请填写台式机地址");
+                state_logf("自动发现超时：未收到 DSH98_HOST 应答（UDP %d）", udp_port);
+            }
+            conn_sync_from_state(&conn);
+            conn.registered = 0;
+        }
+
+        if (pair_request) {
+            conn_sync_from_state(&conn);
+            conn.registered = 0;
+            state_set_status("正在配对...");
+            state_set_ui(DSH98_UI_CONNECTING);
+            error[0] = '\0';
+            new_token[0] = '\0';
+            new_device[0] = '\0';
+            result = client_pair(&conn, pair_code, new_device, sizeof(new_device),
+                                 new_token, sizeof(new_token), error, sizeof(error));
+            if (result == DSH98_RESULT_OK) {
+                EnterCriticalSection(&g_state.lock);
+                str_copy(g_state.token, sizeof(g_state.token), new_token);
+                str_copy(g_state.device_id, sizeof(g_state.device_id), new_device);
+                g_state.paired = 1;
+                g_state.connected = 1;
+                LeaveCriticalSection(&g_state.lock);
+                config_save();
+                conn_sync_from_state(&conn);
+                conn.registered = 0;
+                conn.last_heartbeat = 0;
+                state_logf("配对成功，设备 ID %s", new_device);
+                state_set_ui(DSH98_UI_CONNECTED);
+            } else {
+                state_logf("配对失败：%s", error);
+                state_set_status("配对失败，请检查配对码与主机地址");
+                state_set_ui(DSH98_UI_NEEDS_PAIR);
+            }
+        }
+
+        if (chat_request) {
+            conn_sync_from_state(&conn);
+            if (!connected) {
+                state_logf("尚未连接主机，无法发送对话");
+            } else if (sb_init(&reply, 512)) {
+                error[0] = '\0';
+                state_logf("我：%s", chat_text);
+                result = client_chat(&conn, chat_text, &reply, error, sizeof(error));
+                if (result == DSH98_RESULT_OK) {
+                    state_logf("DSH：%s", reply.data);
+                } else if (result == DSH98_RESULT_AUTH) {
+                    state_logf("对话被拒绝：%s", error);
+                    state_clear_token();
+                    conn.registered = 0;
+                } else {
+                    state_logf("对话失败：%s", error);
+                }
+                sb_free(&reply);
+            }
+        }
+
+        if (connected) {
+            conn_sync_from_state(&conn);
+            client_serve_tick(&conn);
+        } else {
+            conn.registered = 0;
+        }
+    }
+    return 0;
+}
+
+static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    char code[16];
+    char text[DSH98_CHAT_MAX];
+
+    switch (message) {
+    case WM_CREATE:
+        g_view.hwnd = hwnd;
+        gui_create_controls(hwnd);
+        gui_layout(hwnd);
+        SetTimer(hwnd, DSH98_TIMER_ID, DSH98_TIMER_MS, NULL);
+        return 0;
+    case WM_SIZE:
+        gui_layout(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = 640;
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.y = 460;
+        return 0;
+    case WM_TIMER:
+        if (wparam == DSH98_TIMER_ID) {
+            gui_refresh();
+        }
+        return 0;
+    case WM_COMMAND:
+        switch ((int)LOWORD(wparam)) {
+        case IDC_DISCOVER:
+            EnterCriticalSection(&g_state.lock);
+            g_state.discover_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            return 0;
+        case IDC_CONNECT:
+            gui_apply_host_port();
+            EnterCriticalSection(&g_state.lock);
+            g_state.connected = 1;
+            g_state.registered = 0;
+            g_state.connect_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            state_set_status("正在连接主机...");
+            return 0;
+        case IDC_DISCONNECT:
+            EnterCriticalSection(&g_state.lock);
+            g_state.connected = 0;
+            g_state.registered = 0;
+            g_state.disconnect_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            state_set_status("已断开（后台 daemon 与 MCP 服务不受影响）");
+            state_logf("已断开主机连接");
+            return 0;
+        case IDC_PAIR:
+            gui_apply_host_port();
+            GetWindowTextA(g_view.code, code, (int)sizeof(code));
+            code[sizeof(code) - 1] = '\0';
+            str_trim(code);
+            if (!is_six_digits(code)) {
+                MessageBoxA(hwnd, "请输入 6 位数字配对码。", "DSH-98 Bridge",
+                            MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            EnterCriticalSection(&g_state.lock);
+            str_copy(g_state.pairing_code, sizeof(g_state.pairing_code), code);
+            g_state.pair_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            state_set_status("正在配对...");
+            return 0;
+        case IDC_SEND:
+            GetWindowTextA(g_view.chat, text, (int)sizeof(text));
+            text[sizeof(text) - 1] = '\0';
+            str_trim(text);
+            if (text[0] == '\0') {
+                return 0;
+            }
+            EnterCriticalSection(&g_state.lock);
+            str_copy(g_state.chat_text, sizeof(g_state.chat_text), text);
+            g_state.chat_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            SetWindowTextA(g_view.chat, "");
+            return 0;
+        default:
+            break;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, DSH98_TIMER_ID);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+static int gui_run(HINSTANCE instance, int show_command)
+{
+    WNDCLASSA window_class;
+    HWND hwnd;
+    MSG message;
+    DWORD thread_id;
+    char os_name[72];
+    char version[32];
+    char family[16];
+    char computer[64];
+    DWORD computer_size;
+
+    g_instance = instance;
+    state_init();
+    config_load();
+    os_detect(os_name, sizeof(os_name), version, sizeof(version), family, sizeof(family));
+    computer_size = (DWORD)sizeof(computer);
+    computer[0] = '\0';
+    GetComputerNameA(computer, &computer_size);
+    EnterCriticalSection(&g_state.lock);
+    if (g_state.os_name[0] == '\0') {
+        str_copy(g_state.os_name, sizeof(g_state.os_name), os_name);
+    }
+    if (g_state.device_name[0] == '\0') {
+        str_copy(g_state.device_name, sizeof(g_state.device_name),
+                 computer[0] != '\0' ? computer : "WIN98-CLIENT");
+    }
+    LeaveCriticalSection(&g_state.lock);
+
+    ZeroMemory(&window_class, sizeof(window_class));
+    window_class.lpfnWndProc = client_window_proc;
+    window_class.hInstance = instance;
+    window_class.hIcon = LoadIconA(instance, MAKEINTRESOURCEA(DSH98_ICON_ID));
+    if (window_class.hIcon == NULL) {
+        window_class.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+    }
+    window_class.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    window_class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    window_class.lpszClassName = DSH98_WINDOW_CLASS;
+    if (RegisterClassA(&window_class) == 0) {
+        MessageBoxA(NULL, "窗口类注册失败。", "DSH-98 Bridge", MB_OK | MB_ICONERROR);
+        state_close();
+        return 1;
+    }
+    hwnd = CreateWindowExA(0, DSH98_WINDOW_CLASS, "DSH-98 Bridge 客户端 (Win98/XP)",
+                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 720, 560,
+                           NULL, NULL, instance, NULL);
+    if (hwnd == NULL) {
+        MessageBoxA(NULL, "主窗口创建失败。", "DSH-98 Bridge", MB_OK | MB_ICONERROR);
+        state_close();
+        return 1;
+    }
+    ShowWindow(hwnd, show_command);
+    UpdateWindow(hwnd);
+
+    thread_id = 0;
+    g_worker = CreateThread(NULL, 0, client_worker, NULL, 0, &thread_id);
+    if (g_worker == NULL) {
+        MessageBoxA(hwnd, "无法创建网络线程（CreateThread 失败），客户端只能离线运行。",
+                    "DSH-98 Bridge", MB_OK | MB_ICONERROR);
+    } else {
+        state_logf("客户端已启动，Winsock 1.1，线程 ID %lu", (unsigned long)thread_id);
+    }
+    if (g_state.paired && g_state.host[0] != '\0') {
+        state_logf("尝试连接已配对主机 %s:%d", g_state.host, g_state.port);
+    } else {
+        state_logf("尚未配对：输入配对码后点击“配对并连接”");
+    }
+    gui_refresh();
+
+    while (GetMessageA(&message, NULL, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageA(&message);
+    }
+
+    if (g_state.stop_event != NULL) {
+        SetEvent(g_state.stop_event);
+    }
+    if (g_worker != NULL) {
+        if (WaitForSingleObject(g_worker, 20000) == WAIT_OBJECT_0) {
+            CloseHandle(g_worker);
+            g_worker = NULL;
+            state_close();
+        } else {
+            CloseHandle(g_worker);
+            g_worker = NULL;
+        }
+    } else {
+        state_close();
+    }
+    return 0;
+}
+
+#endif /* DSH98_HEADLESS_TEST */
+
+/* ------------------------------------------------------------------ */
+/* Entry points                                                       */
+/*                                                                    */
+/* The production build is a Win32 GUI binary (nt_win) so no console   */
+/* code page handling is required or allowed on Windows 98.  The same  */
+/* source file also compiles a console harness (build.bat clienttest)  */
+/* used by tools/test_phase3.py for automated protocol verification.   */
+/* ------------------------------------------------------------------ */
+#ifdef DSH98_HEADLESS_TEST
+
+static void print_result(const char *name, int ok, const char *detail)
+{
+    if (detail != NULL && detail[0] != '\0') {
+        printf("TEST%s ok=%d %s\n", name, ok, detail);
+    } else {
+        printf("TEST%s ok=%d\n", name, ok);
+    }
+    fflush(stdout);
+}
+
+/* Known-answer mode for the SHA-256 / CRC32 implementations.  The Python
+ * acceptance test recomputes every digest with hashlib/zlib. */
+static int run_hash_selftest(void)
+{
+    unsigned char binary[256];
+    char sha[65];
+    char crc[9];
+    unsigned int index;
+
+    for (index = 0; index < 256; index++) {
+        binary[index] = (unsigned char)index;
+    }
+    sha256_hex((const unsigned char *)"", 0, sha);
+    sprintf(crc, "%08lx", (unsigned long)crc32_bytes((const unsigned char *)"", 0));
+    printf("TESTHASH case=empty sha=%s crc=%s\n", sha, crc);
+    sha256_hex((const unsigned char *)"abc", 3, sha);
+    sprintf(crc, "%08lx", (unsigned long)crc32_bytes((const unsigned char *)"abc", 3));
+    printf("TESTHASH case=abc sha=%s crc=%s\n", sha, crc);
+    sha256_hex((const unsigned char *)"123456789", 9, sha);
+    sprintf(crc, "%08lx", (unsigned long)crc32_bytes((const unsigned char *)"123456789", 9));
+    printf("TESTHASH case=digits sha=%s crc=%s\n", sha, crc);
+    sha256_hex(binary, sizeof(binary), sha);
+    sprintf(crc, "%08lx", (unsigned long)crc32_bytes(binary, sizeof(binary)));
+    printf("TESTHASH case=binary sha=%s crc=%s\n", sha, crc);
+    fflush(stdout);
+    return 0;
+}
+
+static void headless_defaults(char *host, size_t host_size, int *port, int *udp_port,
+                              int *duration, char *name, size_t name_size,
+                              char *os_name, size_t os_size, char *chat_text,
+                              size_t chat_size, int *use_discovery)
+{
+    char version[32];
+    char family[16];
+    DWORD computer_size;
+    char computer[64];
+
+    (void)chat_size;
+    str_copy(host, host_size, "");
+    *port = DSH98_DEFAULT_PORT;
+    *udp_port = DSH98_DEFAULT_UDP_PORT;
+    *duration = 20;
+    *use_discovery = 0;
+    chat_text[0] = '\0';
+    computer_size = (DWORD)sizeof(computer);
+    computer[0] = '\0';
+    GetComputerNameA(computer, &computer_size);
+    str_copy(name, name_size, computer[0] != '\0' ? computer : "WIN98-CLIENT");
+    os_detect(os_name, os_size, version, sizeof(version), family, sizeof(family));
+    if (strstr(os_name, "98") == NULL && strstr(os_name, "XP") == NULL) {
+        str_copy(os_name, os_size, "Windows 98");
+    }
+}
+
+static int headless_run(int argc, char *argv[])
+{
+    char host[64];
+    char name[72];
+    char os_name[72];
+    char pair_code[16];
+    char chat_text[DSH98_CHAT_MAX];
+    char token[65];
+    char device_id[64];
+    char error[256];
+    char detail[256];
+    int port;
+    int udp_port;
+    int duration;
+    int use_discovery;
+    int index;
+    int failures;
+    int result;
+    int registered;
+    int processed;
+    int total_processed;
+    int did_chat;
+    long pending;
+    DWORD start;
+    DWORD now;
+    DWORD next_heartbeat;
+    client_conn conn;
+    sbuf reply;
+
+    headless_defaults(host, sizeof(host), &port, &udp_port, &duration, name, sizeof(name),
+                      os_name, sizeof(os_name), chat_text, sizeof(chat_text), &use_discovery);
+    pair_code[0] = '\0';
+    for (index = 1; index < argc; index++) {
+        const char *argument;
+        argument = argv[index];
+        if (strcmp(argument, "--hash-selftest") == 0) {
+            return run_hash_selftest();
+        }
+        if (strcmp(argument, "--host") == 0 && index + 1 < argc) {
+            index++;
+            str_copy(host, sizeof(host), argv[index]);
+        } else if (strcmp(argument, "--port") == 0 && index + 1 < argc) {
+            index++;
+            port = atoi(argv[index]);
+        } else if (strcmp(argument, "--udp-port") == 0 && index + 1 < argc) {
+            index++;
+            udp_port = atoi(argv[index]);
+        } else if (strcmp(argument, "--pair-code") == 0 && index + 1 < argc) {
+            index++;
+            str_copy(pair_code, sizeof(pair_code), argv[index]);
+        } else if (strcmp(argument, "--duration") == 0 && index + 1 < argc) {
+            index++;
+            duration = atoi(argv[index]);
+        } else if (strcmp(argument, "--name") == 0 && index + 1 < argc) {
+            index++;
+            str_copy(name, sizeof(name), argv[index]);
+        } else if (strcmp(argument, "--os") == 0 && index + 1 < argc) {
+            index++;
+            str_copy(os_name, sizeof(os_name), argv[index]);
+        } else if (strcmp(argument, "--chat") == 0 && index + 1 < argc) {
+            index++;
+            str_copy(chat_text, sizeof(chat_text), argv[index]);
+        } else if (strcmp(argument, "--discover") == 0) {
+            use_discovery = 1;
+        } else if (strcmp(argument, "--help") == 0) {
+            printf("dsh98_clienttest --host H --port P [--udp-port U] [--pair-code C]\n");
+            printf("                 [--duration SEC] [--name N] [--os O] [--chat TEXT]\n");
+            printf("                 [--discover]\n");
+            return 0;
+        }
+    }
+    if (port <= 0 || port > 65535) {
+        port = DSH98_DEFAULT_PORT;
+    }
+    if (udp_port <= 0 || udp_port > 65535) {
+        udp_port = DSH98_DEFAULT_UDP_PORT;
+    }
+    if (duration < 1) {
+        duration = 1;
+    }
+    if (duration > 300) {
+        duration = 300;
+    }
+
+    state_init();
+    EnterCriticalSection(&g_state.lock);
+    g_state.port = port;
+    g_state.udp_port = udp_port;
+    str_copy(g_state.device_name, sizeof(g_state.device_name), name);
+    str_copy(g_state.os_name, sizeof(g_state.os_name), os_name);
+    str_copy(g_state.host, sizeof(g_state.host), host);
+    LeaveCriticalSection(&g_state.lock);
+    config_load();
+    if (use_discovery) {
+        /* Auto discovery must not be short-circuited by a cached host. */
+        EnterCriticalSection(&g_state.lock);
+        g_state.host[0] = '\0';
+        LeaveCriticalSection(&g_state.lock);
+    }
+    conn_reset(&conn);
+    conn_sync_from_state(&conn);
+    conn.registered = 0;
+    failures = 0;
+    total_processed = 0;
+    did_chat = 0;
+    registered = 0;
+
+    if (use_discovery && g_state.host[0] == '\0') {
+        char found_host[64];
+        int found_port;
+
+        found_host[0] = '\0';
+        found_port = 0;
+        if (discovery_probe(udp_port, found_host, sizeof(found_host), &found_port)) {
+            EnterCriticalSection(&g_state.lock);
+            str_copy(g_state.host, sizeof(g_state.host), found_host);
+            g_state.port = found_port;
+            LeaveCriticalSection(&g_state.lock);
+            str_format(detail, sizeof(detail), "host=%s port=%d",
+                       found_host, found_port);
+            detail[sizeof(detail) - 1] = '\0';
+            print_result("DISCOVER", 1, detail);
+        } else {
+            print_result("DISCOVER", 0, NULL);
+            failures++;
+        }
+        conn_sync_from_state(&conn);
+    }
+    if (g_state.host[0] == '\0') {
+        print_result("HOST", 0, "host_missing");
+        state_close();
+        return 2;
+    }
+    str_format(detail, sizeof(detail), "host=%s port=%d name=%s",
+               conn.host, conn.port, conn.device_name);
+    detail[sizeof(detail) - 1] = '\0';
+    print_result("TARGET", 1, detail);
+
+    if (pair_code[0] != '\0') {
+        error[0] = '\0';
+        token[0] = '\0';
+        device_id[0] = '\0';
+        result = client_pair(&conn, pair_code, device_id, sizeof(device_id),
+                             token, sizeof(token), error, sizeof(error));
+        if (result == DSH98_RESULT_OK) {
+            EnterCriticalSection(&g_state.lock);
+            str_copy(g_state.token, sizeof(g_state.token), token);
+            str_copy(g_state.device_id, sizeof(g_state.device_id), device_id);
+            g_state.paired = 1;
+            g_state.connected = 1;
+            LeaveCriticalSection(&g_state.lock);
+            config_save();
+            str_format(detail, sizeof(detail),
+                       "device_id=%s token_len=%d", device_id, (int)strlen(token));
+            detail[sizeof(detail) - 1] = '\0';
+            print_result("PAIR", 1, detail);
+            state_logf("配对成功，设备 ID %s", device_id);
+        } else {
+            print_result("PAIR", 0, "see_log");
+            printf("TESTPAIRERR %s\n", error);
+            fflush(stdout);
+            failures++;
+            state_close();
+            return 3;
+        }
+        conn_sync_from_state(&conn);
+    }
+    if (conn.token[0] == '\0') {
+        print_result("TOKEN", 0, "no_token");
+        state_close();
+        return 4;
+    }
+    error[0] = '\0';
+    result = client_register(&conn, error, sizeof(error));
+    if (result != DSH98_RESULT_OK) {
+        print_result("REGISTER", 0, "http_error");
+        failures++;
+        state_close();
+        return 5;
+    }
+    registered = 1;
+    conn.registered = 1;
+    conn.last_heartbeat = GetTickCount();
+    print_result("REGISTER", 1, "caps=6 proto=1");
+    state_logf("已注册主机 %s:%d", conn.host, conn.port);
+    str_format(detail, sizeof(detail), "device_id=%s",
+               g_state.device_id);
+    detail[sizeof(detail) - 1] = '\0';
+    print_result("READY", 1, detail);
+
+    if (chat_text[0] != '\0') {
+        if (sb_init(&reply, 512)) {
+            error[0] = '\0';
+            result = client_chat(&conn, chat_text, &reply, error, sizeof(error));
+            if (result == DSH98_RESULT_OK) {
+                str_format(detail, sizeof(detail), "reply_len=%d",
+                           (int)reply.len);
+                detail[sizeof(detail) - 1] = '\0';
+                print_result("CHAT", 1, detail);
+            } else {
+                print_result("CHAT", 0, "failed");
+                failures++;
+            }
+            sb_free(&reply);
+        }
+        did_chat = 1;
+    }
+
+    start = GetTickCount();
+    next_heartbeat = start;
+    while ((int)(GetTickCount() - start) < duration * 1000) {
+        now = GetTickCount();
+        if ((int)(now - next_heartbeat) >= 0) {
+            error[0] = '\0';
+            pending = 0;
+            result = client_heartbeat(&conn, &pending, error, sizeof(error));
+            if (result != DSH98_RESULT_OK) {
+                print_result("HEARTBEAT", 0, "failed");
+                failures++;
+                break;
+            }
+            print_result("HEARTBEAT", 1, "ok");
+            next_heartbeat = now + 5000UL;
+        }
+        error[0] = '\0';
+        processed = 0;
+        result = client_poll(&conn, &processed, error, sizeof(error));
+        if (result == DSH98_RESULT_AUTH) {
+            print_result("POLL", 0, "unauthorized");
+            failures++;
+            break;
+        }
+        total_processed += processed;
+        if (result != DSH98_RESULT_OK) {
+            print_result("POLL", 0, "transport");
+            failures++;
+            break;
+        }
+        Sleep(100);
+    }
+    /* Task-level failures (for example an explicitly rejected capability) are
+     * reported in the DONE line for the caller to inspect; only transport,
+     * pairing and authentication problems fail the harness. */
+    str_format(detail, sizeof(detail),
+               "tasks=%d completed=%ld failed=%ld chat=%d registered=%d",
+               total_processed, (long)g_state.tasks_completed,
+               (long)g_state.tasks_failed, did_chat, registered);
+    detail[sizeof(detail) - 1] = '\0';
+    print_result("DONE", failures == 0 ? 1 : 0, detail);
+    state_close();
+    return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char *argv[])
+{
+    WSADATA wsa;
+    int startup;
+    int exit_code;
+
+    startup = WSAStartup(MAKEWORD(1, 1), &wsa);
+    if (startup != 0) {
+        printf("TESTWINSOCK ok=0 code=%d\n", startup);
+        return 2;
+    }
+    printf("TESTWINSOCK ok=1 version=%u.%u\n", (unsigned int)LOBYTE(wsa.wVersion),
+           (unsigned int)HIBYTE(wsa.wVersion));
+    fflush(stdout);
+    exit_code = headless_run(argc, argv);
+    WSACleanup();
+    return exit_code;
+}
+
+#else /* DSH98_HEADLESS_TEST */
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line,
+                   int show_command)
+{
+    WSADATA wsa;
+    int startup;
+    int exit_code;
+
+    (void)previous;
+    (void)command_line;
+    startup = WSAStartup(MAKEWORD(1, 1), &wsa);
+    if (startup != 0) {
+        MessageBoxA(NULL, "Winsock 1.1 初始化失败，无法启动 DSH-98 客户端。",
+                    "DSH-98 Bridge", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    exit_code = gui_run(instance, show_command);
+    WSACleanup();
+    return exit_code;
+}
+
+#endif /* DSH98_HEADLESS_TEST */

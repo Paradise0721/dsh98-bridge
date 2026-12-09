@@ -1,0 +1,1342 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Phase 3 Step 3.2 acceptance tests: Win98/XP C89+GBK client.
+
+Static checks
+    * client/main.c decodes as GBK (CP936) and holds GBK UI strings
+    * no `//`, no C99 constructs, declarations precede statements (pycparser
+      AST walk), no SetConsoleOutputCP/SetConsoleCP, no CreatePipe
+    * CreateThread is called with a valid thread-id address, WSAStartup uses
+      MAKEWORD(1, 1), COMSPEC output uses temp-file redirection
+    * client/dsh98.exe is a 32-bit PE GUI image importing wsock32.dll and
+      carrying the icon + version resources
+
+Runtime checks (real daemon on ephemeral ports, chat backend "echo")
+    * build.bat client -> client\\dsh98.exe with 0 warnings / 0 errors
+    * build.bat clienttest -> build\\dsh98_clienttest.exe, a console harness
+      compiled from the very same main.c
+    * pairing, registration, heartbeat, polling, ACK/result state machine
+    * sys.info, diag.snapshot, fs.list, fs.read, chat, file.download tasks
+    * persisted device token reuse, offline queueing and the cancel path
+    * UDP DISCOVER_DSH98_HOST auto discovery
+
+The production GUI binary is never launched (it would open a window and block
+a headless CLI); its protocol layer is exercised through the harness build.
+
+Run from the repository root:
+
+    python tools/test_phase3.py
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any, Optional
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from dsh98_plugin.core.daemon_manager import DaemonError, DaemonManager  # noqa: E402
+
+SOURCE = REPO / "client" / "main.c"
+RESOURCE = REPO / "client" / "dsh98.rc"
+ICON = REPO / "assets" / "dsh98.ico"
+EXE = REPO / "client" / "dsh98.exe"
+HARNESS = REPO / "build" / "dsh98_clienttest.exe"
+CLIENT_CONFIG = REPO / "build" / "dsh98_client.ini"
+CLIENT_SHARE = REPO / "build" / "share"
+CLIENT_INBOX = REPO / "build" / "inbox"
+
+CHECK_COUNT = 0
+FAIL = 0
+
+
+def check(condition: Any, message: str) -> None:
+    global CHECK_COUNT
+    if not condition:
+        raise AssertionError(message)
+    CHECK_COUNT += 1
+    print(f"  PASS {message}")
+
+
+def section(title: str) -> None:
+    print(f"\n=== {title} ===")
+
+
+def wait_until(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+def run_command(command: list[str], *, timeout: float = 240.0, cwd: Optional[Path] = None,
+                env: Optional[dict[str, str]] = None) -> tuple[int, str]:
+    completed = subprocess.run(
+        command,
+        cwd=str(cwd or REPO),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=timeout,
+    )
+    return completed.returncode, completed.stdout.decode("gbk", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# Source-level verification
+# ---------------------------------------------------------------------------
+def strip_c_comments(text: str) -> str:
+    """Remove comments while leaving string and character literals intact."""
+    output = []
+    index = 0
+    length = len(text)
+    state = "code"
+    while index < length:
+        char = text[index]
+        nxt = text[index + 1] if index + 1 < length else ""
+        if state == "code":
+            if char == "/" and nxt == "*":
+                state = "block"
+                index += 2
+                continue
+            if char == "/" and nxt == "/":
+                state = "line"
+                index += 2
+                continue
+            output.append(char)
+            if char == '"':
+                state = "string"
+            elif char == "'":
+                state = "char"
+            index += 1
+            continue
+        if state == "block":
+            if char == "*" and nxt == "/":
+                state = "code"
+                index += 2
+                continue
+            index += 1
+            continue
+        if state == "line":
+            if char == "\n":
+                state = "code"
+                output.append(char)
+            index += 1
+            continue
+        if state in ("string", "char"):
+            output.append(char)
+            if char == "\\":
+                if index + 1 < length:
+                    output.append(text[index + 1])
+                index += 2
+                continue
+            if (state == "string" and char == '"') or (state == "char" and char == "'"):
+                state = "code"
+            index += 1
+            continue
+    return "".join(output)
+
+
+C89_FORBIDDEN_PATTERNS = [
+    (r"\blong\s+long\b", "C99 long long"),
+    (r"\binline\b", "C99 inline"),
+    (r"\brestrict\b", "C99 restrict"),
+    (r"#include\s*<stdint\.h>", "C99 stdint.h"),
+    (r"#include\s*<stdbool\.h>", "C99 stdbool.h"),
+    (r"\b_Bool\b", "C99 _Bool"),
+    (r"\bsnprintf\s*\(", "C99 snprintf"),
+    (r"\bvsnprintf\s*\(", "C99 vsnprintf"),
+    (r"\bfor\s*\(\s*(?:int|char|long|short|unsigned|signed|double|float|size_t)\b",
+     "C99 declaration inside for"),
+]
+
+FAKE_PRELUDE = r"""
+typedef unsigned int size_t;
+typedef int ptrdiff_t;
+typedef unsigned long DWORD;
+typedef unsigned long ULONG;
+typedef unsigned int UINT;
+typedef unsigned short WORD;
+typedef unsigned short WCHAR;
+typedef unsigned short u_short;
+typedef unsigned long u_long;
+typedef unsigned char BYTE;
+typedef char CHAR;
+typedef int BOOL;
+typedef void *HANDLE;
+typedef void *HWND;
+typedef void *HINSTANCE;
+typedef void *HMODULE;
+typedef void *FARPROC;
+typedef void *HICON;
+typedef void *HCURSOR;
+typedef void *HBRUSH;
+typedef void *HFONT;
+typedef void *HMENU;
+typedef void *LPVOID;
+typedef char *LPSTR;
+typedef const char *LPCSTR;
+typedef long LPARAM;
+typedef unsigned int WPARAM;
+typedef long LRESULT;
+typedef unsigned int SOCKET;
+typedef char *va_list;
+typedef struct __stdio_file FILE;
+typedef struct _CRITICAL_SECTION { int spare; } CRITICAL_SECTION;
+typedef struct _SYSTEMTIME { WORD wYear; WORD wMonth; WORD wDayOfWeek; WORD wDay;
+    WORD wHour; WORD wMinute; WORD wSecond; WORD wMilliseconds; } SYSTEMTIME;
+typedef struct _MEMORYSTATUS { DWORD dwLength; DWORD dwMemoryLoad; DWORD dwTotalPhys;
+    DWORD dwAvailPhys; } MEMORYSTATUS;
+typedef struct _OSVERSIONINFOA { DWORD dwOSVersionInfoSize; DWORD dwMajorVersion;
+    DWORD dwMinorVersion; DWORD dwBuildNumber; DWORD dwPlatformId;
+    char szCSDVersion[128]; } OSVERSIONINFOA;
+typedef struct _WIN32_FIND_DATAA { DWORD dwFileAttributes; DWORD nFileSizeLow;
+    DWORD nFileSizeHigh; char cFileName[260]; } WIN32_FIND_DATAA;
+typedef struct _STARTUPINFOA { DWORD cb; DWORD dwFlags; WORD wShowWindow; } STARTUPINFOA;
+typedef struct _PROCESS_INFORMATION { HANDLE hProcess; HANDLE hThread; DWORD dwProcessId;
+    DWORD dwThreadId; } PROCESS_INFORMATION;
+typedef struct _WSADATA { WORD wVersion; WORD wHighVersion; char szDescription[257]; } WSADATA;
+struct in_addr { unsigned long s_addr; };
+struct sockaddr_in { short sin_family; u_short sin_port; struct in_addr sin_addr;
+    char sin_zero[8]; };
+struct hostent { char *h_name; char **h_addr_list; short h_length; };
+struct timeval { long tv_sec; long tv_usec; };
+typedef struct _fd_set { unsigned int fd_count; SOCKET fd_array[64]; } fd_set;
+typedef struct _RECT { long left; long top; long right; long bottom; } RECT;
+typedef struct _POINT { long x; long y; } POINT;
+typedef struct _MINMAXINFO { POINT ptReserved; POINT ptMaxSize; POINT ptMaxPosition;
+    POINT ptMinTrackSize; POINT ptMaxTrackSize; } MINMAXINFO;
+typedef struct _MSG { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam;
+    DWORD time; POINT pt; } MSG;
+typedef struct _WNDCLASSA { UINT style; LRESULT (*lpfnWndProc)(HWND, UINT, WPARAM, LPARAM);
+    int cbClsExtra; int cbWndExtra; HINSTANCE hInstance; HICON hIcon; HCURSOR hCursor;
+    HBRUSH hbrBackground; LPCSTR lpszMenuName; LPCSTR lpszClassName; } WNDCLASSA;
+"""
+
+
+def mini_preprocess(text: str, defined: set[str]) -> str:
+    """Resolve conditionals and expand simple object-like macros.
+
+    Function-like macros are left as calls because pycparser parses those
+    fine; object-like macros must be expanded because they appear in string
+    literal concatenation and array dimensions.
+    """
+    output: list[str] = []
+    stack: list[tuple[bool, bool]] = []  # (parent_active, active)
+    macros: dict[str, str] = {}
+
+    def active() -> bool:
+        return stack[-1][1] if stack else True
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            directive = stripped[1:].strip()
+            if directive.startswith("define "):
+                joined = directive[len("define "):]
+                while stripped.endswith("\\") and index + 1 < len(lines):
+                    index += 1
+                    stripped = lines[index].strip()
+                    joined = joined.rstrip("\\").rstrip() + " " + stripped
+                if "(" not in joined.split(" ")[0]:
+                    name, _, body = joined.partition(" ")
+                    macros[name] = body.strip()
+                index += 1
+                continue
+            # Skip remaining multi-line directives (continuation lines).
+            if directive.startswith(("include", "pragma", "undef", "error", "line")):
+                while stripped.endswith("\\") and index + 1 < len(lines):
+                    index += 1
+                    stripped = lines[index].strip()
+                index += 1
+                continue
+            if directive.startswith("ifdef "):
+                name = directive[6:].strip()
+                parent = active()
+                stack.append((parent, parent and name in defined))
+                index += 1
+                continue
+            if directive.startswith("ifndef "):
+                name = directive[7:].strip()
+                parent = active()
+                stack.append((parent, parent and name not in defined))
+                index += 1
+                continue
+            if directive.startswith("if "):
+                expression = directive[3:].strip()
+                match = re.fullmatch(r"defined\s*\(\s*(\w+)\s*\)", expression)
+                negated = re.fullmatch(r"!\s*defined\s*\(\s*(\w+)\s*\)", expression)
+                parent = active()
+                if match:
+                    stack.append((parent, parent and match.group(1) in defined))
+                elif negated:
+                    stack.append((parent, parent and negated.group(1) not in defined))
+                else:
+                    raise AssertionError(f"unsupported #if expression in client source: {expression}")
+                index += 1
+                continue
+            if directive.startswith("else"):
+                if not stack:
+                    raise AssertionError("#else without #if")
+                parent, previous = stack.pop()
+                stack.append((parent, parent and not previous))
+                index += 1
+                continue
+            if directive.startswith("endif"):
+                if not stack:
+                    raise AssertionError("#endif without #if")
+                stack.pop()
+                index += 1
+                continue
+            raise AssertionError(f"unsupported preprocessor directive: {directive}")
+        if active():
+            output.append(line)
+        index += 1
+    if stack:
+        raise AssertionError("unbalanced preprocessor conditionals in client source")
+    combined = "\n".join(output)
+    # Expand object-like macros (two passes cover one level of nesting).
+    for _ in range(2):
+        changed = False
+        for name in sorted(macros, key=len, reverse=True):
+            if not macros[name]:
+                continue
+            pattern = rf"\b{re.escape(name)}\b"
+            replaced = re.sub(pattern, macros[name].replace("\\", "\\\\"), combined)
+            if replaced != combined:
+                combined = replaced
+                changed = True
+        if not changed:
+            break
+    return combined
+
+
+def parse_client_variant(source_text: str, headless: bool) -> Any:
+    from pycparser import c_parser  # imported lazily so the rest still runs without it
+
+    defined = {"DSH98_HEADLESS_TEST"} if headless else set()
+    body = mini_preprocess(source_text, defined)
+    body = strip_c_comments(body)
+    # Calling-convention macros have no meaning for the parser.
+    for macro in ("WINAPI", "CALLBACK", "APIENTRY"):
+        body = re.sub(rf"\b{macro}\b", "", body)
+    combined = FAKE_PRELUDE + "\n" + body
+    parser = c_parser.CParser()
+    return parser.parse(combined, filename=str(SOURCE))
+
+
+def walk_ast(node: Any):
+    """Depth-first walk that tolerates pycparser's mixed list/single children."""
+    yield node
+    for _attribute, child in node.children():
+        if child is None:
+            continue
+        if isinstance(child, list):
+            for item in child:
+                yield from walk_ast(item)
+        elif hasattr(child, "children"):
+            yield from walk_ast(child)
+
+
+def declaration_order_violations(tree: Any) -> list[str]:
+    from pycparser import c_ast
+
+    class Checker(c_ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.violations: list[str] = []
+
+        def visit_Compound(self, node: Any) -> None:
+            seen_statement = False
+            for item in node.block_items or []:
+                if isinstance(item, c_ast.Decl):
+                    if seen_statement:
+                        self.violations.append(
+                            f"declaration after statement near line {item.coord.line}")
+                elif isinstance(item, c_ast.Label):
+                    continue
+                else:
+                    seen_statement = True
+            self.generic_visit(node)
+
+    checker = Checker()
+    checker.visit(tree)
+    return checker.violations
+
+
+def find_calls(tree: Any, name: str) -> list[Any]:
+    from pycparser import c_ast
+
+    calls: list[Any] = []
+    for node in walk_ast(tree):
+        if isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID):
+            if node.name.name == name:
+                calls.append(node)
+    return calls
+
+
+def identifiers(tree: Any) -> set[str]:
+    from pycparser import c_ast
+
+    names: set[str] = set()
+    for node in walk_ast(tree):
+        if isinstance(node, c_ast.ID):
+            names.add(node.name)
+    return names
+
+
+def pe_summary(path: Path) -> dict[str, Any]:
+    data = path.read_bytes()
+    if data[:2] != b"MZ":
+        raise AssertionError(f"{path.name} is not an MZ image")
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_offset:pe_offset + 4] != b"PE\0\0":
+        raise AssertionError(f"{path.name} has no PE signature")
+    machine, section_count = struct.unpack_from("<HH", data, pe_offset + 4)
+    optional_offset = pe_offset + 24
+    magic = struct.unpack_from("<H", data, optional_offset)[0]
+    subsystem = struct.unpack_from("<H", data, optional_offset + 68)[0]
+    size_of_optional = struct.unpack_from("<H", data, pe_offset + 20)[0]
+    section_offset = optional_offset + size_of_optional
+    sections = []
+    for index in range(section_count):
+        base = section_offset + index * 40
+        name = data[base:base + 8].rstrip(b"\0").decode("ascii", errors="replace")
+        virtual_size, virtual_address, raw_size, raw_pointer = struct.unpack_from("<IIII", data, base + 8)
+        sections.append({
+            "name": name, "vaddr": virtual_address, "vsize": virtual_size,
+            "raw": raw_pointer, "raw_size": raw_size,
+        })
+
+    def rva_to_offset(rva: int) -> Optional[int]:
+        for entry in sections:
+            start = entry["vaddr"]
+            end = start + max(entry["vsize"], entry["raw_size"])
+            if start <= rva < end:
+                return entry["raw"] + (rva - start)
+        return None
+
+    import_rva, import_size = struct.unpack_from("<II", data, optional_offset + 104)
+    imports: list[str] = []
+    functions: list[str] = []
+    if import_rva:
+        offset = rva_to_offset(import_rva)
+        while offset is not None and offset + 20 <= len(data):
+            description = struct.unpack_from("<IIIII", data, offset)
+            original_thunk, timestamp, forwarder, name_rva, first_thunk = description
+            if name_rva == 0 and original_thunk == 0 and first_thunk == 0:
+                break
+            name_offset = rva_to_offset(name_rva)
+            if name_offset is None:
+                break
+            end = data.index(b"\0", name_offset)
+            imports.append(data[name_offset:end].decode("ascii", errors="replace"))
+            thunk_rva = original_thunk or first_thunk
+            thunk_offset = rva_to_offset(thunk_rva) if thunk_rva else None
+            while thunk_offset is not None and thunk_offset + 4 <= len(data):
+                value = struct.unpack_from("<I", data, thunk_offset)[0]
+                if value == 0:
+                    break
+                if not (value & 0x80000000):
+                    hint_offset = rva_to_offset(value)
+                    if hint_offset is not None:
+                        function_end = data.index(b"\0", hint_offset + 2)
+                        functions.append(data[hint_offset + 2:function_end].decode("ascii", errors="replace"))
+                thunk_offset += 4
+            offset += 20
+    return {
+        "machine": machine,
+        "subsystem": subsystem,
+        "magic": magic,
+        "sections": sections,
+        "imports": imports,
+        "functions": functions,
+        "data": data,
+    }
+
+
+def resource_present(path: Path, resource_type: int, resource_id: int) -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.restype = ctypes.c_void_p
+    kernel32.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint]
+    kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+    kernel32.FindResourceW.restype = ctypes.c_void_p
+    kernel32.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    module = kernel32.LoadLibraryExW(str(path), None, 0x00000002)  # LOAD_LIBRARY_AS_DATAFILE
+    if not module:
+        return False
+    try:
+        found = kernel32.FindResourceW(ctypes.c_void_p(module), ctypes.c_void_p(resource_id),
+                                       ctypes.c_void_p(resource_type))
+        return bool(found)
+    finally:
+        kernel32.FreeLibrary(ctypes.c_void_p(module))
+
+
+def test_source_static() -> str:
+    section("client source: GBK encoding, C89, Win98 rules")
+    raw = SOURCE.read_bytes()
+    check(bool(raw), "client/main.c exists")
+    check(not raw.startswith(b"\xef\xbb\xbf"), "client/main.c has no UTF-8 BOM")
+    try:
+        text = raw.decode("gbk")
+    except UnicodeDecodeError as exc:
+        raise AssertionError(f"client/main.c is not valid GBK/CP936: {exc}") from exc
+    check(True, "client/main.c decodes strictly as GBK (CP936)")
+    check("任务" in text and "配对" in text and "客户端" in text,
+          "client/main.c carries Simplified Chinese UI strings")
+
+    code = strip_c_comments(text)
+    check("//" not in code, "no // comments (C89 only)")
+    for pattern, label in C89_FORBIDDEN_PATTERNS:
+        check(re.search(pattern, code) is None, f"no {label}")
+    check("SetConsoleOutputCP" not in code, "SetConsoleOutputCP is never called")
+    check("SetConsoleCP" not in code, "SetConsoleCP is never called")
+    check("CreatePipe" not in code, "no anonymous pipe based COMSPEC capture")
+    check('GetTempFileNameA' in code and '/c %s > \\"%s\\"' in code,
+          "COMSPEC output uses temp-file redirection")
+    check("DSH98_PROCESS_WAIT_MS" in code and "15000" in code,
+          "COMSPEC child process uses the 15000 ms reap timeout")
+    check(re.search(r"WSAStartup\s*\(\s*MAKEWORD\s*\(\s*1\s*,\s*1\s*\)", code) is not None,
+          "Winsock 1.1 WSAStartup(MAKEWORD(1, 1), ...)")
+    check("wsock32.lib" in (REPO / "build.bat").read_text(encoding="utf-8", errors="replace"),
+          "build.bat links wsock32.lib")
+
+    # Resource script + icon
+    resource_text = RESOURCE.read_text(encoding="utf-8")
+    check("ICON" in resource_text and "dsh98.ico" in resource_text,
+          "client/dsh98.rc declares the icon resource")
+    check(ICON.is_file(), "assets/dsh98.ico exists for the resource compiler")
+
+    # AST level verification (strict C89 declaration order, API usage shapes)
+    from pycparser import c_ast
+
+    gui_tree = parse_client_variant(text, headless=False)
+    headless_tree = parse_client_variant(text, headless=True)
+    check(True, "client/main.c parses as C89 in both build variants (pycparser)")
+    gui_violations = declaration_order_violations(gui_tree)
+    check(not gui_violations, f"GUI variant declares all locals at block top ({gui_violations[:3]})")
+    headless_violations = declaration_order_violations(headless_tree)
+    check(not headless_violations,
+          f"harness variant declares all locals at block top ({headless_violations[:3]})")
+
+    thread_calls = find_calls(gui_tree, "CreateThread")
+    check(len(thread_calls) >= 1, "GUI build creates the worker with CreateThread")
+
+    def call_arguments(call: Any) -> list[Any]:
+        if call.args is None:
+            return []
+        if isinstance(call.args, c_ast.ExprList):
+            return list(call.args.exprs)
+        return [call.args]
+
+    ok_thread_id = True
+    for call in thread_calls:
+        arguments = call_arguments(call)
+        if len(arguments) != 6 or not isinstance(arguments[5], c_ast.UnaryOp):
+            ok_thread_id = False
+        elif arguments[5].op != "&":
+            ok_thread_id = False
+    check(ok_thread_id, "every CreateThread passes &dwThreadId (never NULL)")
+
+    startup_calls = find_calls(gui_tree, "WSAStartup")
+    check(len(startup_calls) == 1, "one WSAStartup call in the GUI entry point")
+    startup_arguments = call_arguments(startup_calls[0])
+    first_argument = startup_arguments[0]
+    check(isinstance(first_argument, c_ast.FuncCall)
+          and isinstance(first_argument.name, c_ast.ID)
+          and first_argument.name.name == "MAKEWORD",
+          "WSAStartup receives MAKEWORD(...)")
+    numbers = [int(argument.value) for argument in call_arguments(first_argument)]
+    check(numbers == [1, 1], "WSAStartup requests Winsock 1.1 exactly")
+
+    gui_names = identifiers(gui_tree)
+    check("SetConsoleOutputCP" not in gui_names and "SetConsoleCP" not in gui_names,
+          "no console code page API is referenced in the AST")
+    check("MessageBoxA" in gui_names, "GUI uses native MessageBoxA for user feedback")
+    check("CreateWindowExA" in gui_names and "RegisterClassA" in gui_names,
+          "GUI is built on pure Win32 controls (no Tkinter/no extra runtime)")
+    check("客户端不支持该任务类型" in text,
+          "client explicitly rejects task kinds outside its capability set")
+    check("inbox 文件名校验失败" in text and "safe_inbox_name" in code,
+          "client re-validates inbox filenames before writing")
+
+    # --- data precision fixes (bytes vs MB, real build number, >2 GB disks) ---
+    check("LOWORD(info.dwBuildNumber)" in code,
+          "client extracts the real WIN_98_9X build from LOWORD(dwBuildNumber)")
+    check("memory_total_kb" not in code and "dwTotalPhys / 1024" not in code,
+          "client never mislabels GlobalMemoryStatus bytes as KB")
+    check("memory_total_bytes" in code and "memory_total_mb" in code
+          and "bytes_to_mb" in code and "1048576.0" in code,
+          "client stores physical memory in bytes and converts to MB with /1048576")
+    check("GetDiskFreeSpaceExA" in code and "GetProcAddress" in code
+          and "GetDiskFreeSpaceA" in code,
+          "client prefers dynamically loaded GetDiskFreeSpaceExA with a 9x fallback")
+
+    verify_source = (REPO / "tools" / "verify_win98.c").read_bytes().decode("gbk")
+    verify_code = strip_c_comments(verify_source)
+    check("LOWORD(osvi.dwBuildNumber)" in verify_code,
+          "verify_win98.c prints the real LOWORD build number")
+    check("total=%lu KB" not in verify_code and "1048576" in verify_code
+          and "MB" in verify_code,
+          "verify_win98.c reports memory as bytes plus MB, not bytes labelled KB")
+    check("GetDiskFreeSpaceExA" in verify_code and "GetProcAddress" in verify_code,
+          "verify_win98.c uses the dynamic 64-bit disk API")
+    return text
+
+
+def test_build() -> None:
+    section("build: client\\dsh98.exe and the automation harness")
+    exit_code, output = run_command(["cmd", "/c", "build.bat", "client"])
+    check(exit_code == 0, "build.bat client exits 0")
+    check("Warning!" not in output and "Error!" not in output,
+          "client compiles with 0 warnings / 0 errors at -w4")
+    check(EXE.is_file(), "client/dsh98.exe was produced")
+
+    exit_code, output = run_command(["cmd", "/c", "build.bat", "clienttest"])
+    check(exit_code == 0, "build.bat clienttest exits 0")
+    check("Warning!" not in output and "Error!" not in output,
+          "the headless harness compiles with 0 warnings / 0 errors")
+    check(HARNESS.is_file(), "build/dsh98_clienttest.exe was produced")
+
+    exit_code, output = run_command(["cmd", "/c", "build.bat", "verify"])
+    check(exit_code == 0, "build.bat verify exits 0")
+    check("Warning!" not in output and "Error!" not in output,
+          "tools/verify_win98.c still compiles with 0 warnings / 0 errors")
+
+
+def test_pe() -> None:
+    section("PE / resource verification")
+    summary = pe_summary(EXE)
+    check(summary["machine"] == 0x014C, "client/dsh98.exe is a 32-bit i386 PE (machine=0x014c)")
+    check(summary["magic"] == 0x10B, "client/dsh98.exe uses the PE32 optional header")
+    check(summary["subsystem"] == 2, "client/dsh98.exe is a GUI subsystem binary (subsystem=2)")
+    imports = [name.lower() for name in summary["imports"]]
+    check("wsock32.dll" in imports, "client/dsh98.exe imports wsock32.dll (Winsock 1.1)")
+    check("kernel32.dll" in imports and "user32.dll" in imports,
+          "client/dsh98.exe imports kernel32.dll and user32.dll")
+    data = summary["data"]
+    check(b"SetConsoleOutputCP" not in data and b"SetConsoleCP" not in data,
+          "the binary never imports SetConsoleOutputCP/SetConsoleCP")
+    check("配对并连接".encode("gbk") in data and "自动发现".encode("gbk") in data,
+          "the binary embeds the Chinese UI labels as GBK bytes")
+    check("WS2_32.dll" not in {name.upper() for name in summary["imports"]},
+          "no Winsock 2 (ws2_32) dependency")
+    check(resource_present(EXE, 3, 1), "RT_ICON id 1 is embedded in client/dsh98.exe")
+    check(resource_present(EXE, 14, 1), "RT_GROUP_ICON id 1 is embedded in client/dsh98.exe")
+    check(resource_present(EXE, 16, 1), "RT_VERSION id 1 is embedded in client/dsh98.exe")
+
+    harness = pe_summary(HARNESS)
+    check(harness["machine"] == 0x014C, "the harness is a 32-bit i386 PE")
+    check(harness["subsystem"] == 3, "the harness is a console binary (subsystem=3)")
+    check("wsock32.dll" in [name.lower() for name in harness["imports"]],
+          "the harness also imports wsock32.dll")
+
+
+def find_client_window(pid: int, title_prefix: str, timeout: float = 15.0) -> Optional[int]:
+    """Poll EnumWindows for a top-level window owned by *pid*."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+
+    found: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def callback(hwnd: int, _lparam: int) -> int:
+        window_pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(window_pid))
+        if window_pid.value != pid:
+            return 1
+        buffer = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(ctypes.c_void_p(hwnd), buffer, 512)
+        if buffer.value.startswith(title_prefix):
+            found.append(hwnd)
+            return 0
+        return 1
+
+    callback = callback_type(callback)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found.clear()
+        user32.EnumWindows(callback, None)
+        if found:
+            return found[0]
+        time.sleep(0.2)
+    return None
+
+
+def count_child_windows(hwnd: int) -> int:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.EnumChildWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    count = [0]
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def callback(child: int, _lparam: int) -> int:
+        count[0] += 1
+        return 1
+
+    user32.EnumChildWindows(ctypes.c_void_p(hwnd), callback_type(callback), None)
+    return count[0]
+
+
+def gui_child_control(hwnd: int, control_id: int) -> Optional[int]:
+    """Resolve a Win32 child control by its control id (GetDlgItem)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetDlgItem.restype = ctypes.c_void_p
+    user32.GetDlgItem.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    handle = user32.GetDlgItem(ctypes.c_void_p(hwnd), control_id)
+    return int(handle) if handle else None
+
+
+def gui_control_text(hwnd: int) -> str:
+    """Read a control's text cross-process (GetWindowText cannot do that)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    buffer = ctypes.create_unicode_buffer(512)
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000D, 512,  # WM_GETTEXT
+                        ctypes.cast(buffer, ctypes.c_void_p))
+    return buffer.value
+
+
+def gui_set_control_text(hwnd: int, text: str) -> None:
+    """Set a control's text cross-process (WM_SETTEXT is marshalled by USER32)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_wchar_p]
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000C, 0, ctypes.c_wchar_p(text))
+
+
+def gui_click(hwnd: int, control_id: int) -> None:
+    """Post the BN_CLICKED WM_COMMAND a button click would send."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0111, control_id, 0)  # WM_COMMAND, BN_CLICKED=0
+
+
+def test_gui_smoke() -> None:
+    section("GUI runtime smoke test (Win32 window, hard timeout, graceful close)")
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+    process = subprocess.Popen(
+        [str(EXE)],
+        cwd=str(REPO),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        hwnd = find_client_window(process.pid, "DSH-98 Bridge", timeout=20)
+        check(hwnd is not None, "client/dsh98.exe creates its Win32 main window")
+        check(count_child_windows(hwnd or 0) >= 12,
+              "the window instantiates the full control set (edits/buttons/lists)")
+        user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, None)  # WM_CLOSE
+        exit_code = process.wait(timeout=25)
+        check(exit_code == 0, "client exits 0 on WM_CLOSE (worker thread joined cleanly)")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        config = REPO / "client" / "dsh98_client.ini"
+        if config.exists():
+            config.unlink()
+
+
+def test_hash_vectors() -> None:
+    section("SHA-256 / CRC32 known-answer tests (client implementation)")
+    exit_code, output = run_command([str(HARNESS), "--hash-selftest"], timeout=60)
+    check(exit_code == 0, "hash self-test mode exits 0")
+    cases = {
+        "empty": b"",
+        "abc": b"abc",
+        "digits": b"123456789",
+        "binary": bytes(range(256)),
+    }
+    saw = {}
+    for line in output.splitlines():
+        if not line.startswith("TESTHASH "):
+            continue
+        fields = parse_test_line(line)
+        saw[fields.get("case", "")] = fields
+    for name, payload in cases.items():
+        fields = saw.get(name)
+        check(fields is not None, f"hash self-test covers the {name} vector")
+        check(fields.get("sha") == hashlib.sha256(payload).hexdigest(),
+              f"SHA-256 matches hashlib for the {name} vector (state/{len(payload)} bytes)")
+        check(fields.get("crc") == f"{zlib.crc32(payload) & 0xFFFFFFFF:08x}",
+              f"CRC32 matches zlib for the {name} vector")
+
+
+# ---------------------------------------------------------------------------
+# Client process helper
+# ---------------------------------------------------------------------------
+class ClientRun:
+    """Run build\\dsh98_clienttest.exe with a hard timeout and line capture."""
+
+    def __init__(self, arguments: list[str], *, timeout: float) -> None:
+        self.lines: list[str] = []
+        self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stopped = False
+        self.process = subprocess.Popen(
+            [str(HARNESS)] + arguments,
+            cwd=str(REPO),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="gbk",
+            errors="replace",
+            bufsize=1,
+        )
+        self.reader = threading.Thread(target=self._read_lines, name="client-reader", daemon=True)
+        self.reader.start()
+        self.deadline = time.monotonic() + timeout
+        self.timeout = timeout
+
+    def _read_lines(self) -> None:
+        assert self.process.stdout is not None
+        for line in self.process.stdout:
+            line = line.rstrip("\r\n")
+            self.lines.append(line)
+            self._queue.put(line)
+        self._queue.put(None)
+
+    def wait_for_line(self, prefix: str, timeout: float = 30.0) -> Optional[str]:
+        while True:
+            remaining = min(timeout, max(0.0, self.deadline - time.monotonic()))
+            if remaining <= 0:
+                return None
+            try:
+                line = self._queue.get(timeout=remaining)
+            except queue.Empty:
+                return None
+            if line is None:
+                return None
+            if line.startswith(prefix):
+                return line
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        budget = self.timeout if timeout is None else timeout
+        try:
+            return self.process.wait(timeout=max(1.0, budget))
+        except subprocess.TimeoutExpired:
+            self.stop()
+            raise AssertionError("client harness did not exit within its budget")
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        if self.process.poll() is None:
+            self.process.kill()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.process.stdout is not None:
+            try:
+                self.process.stdout.close()
+            except OSError:
+                pass
+
+
+def parse_test_line(line: str) -> dict[str, str]:
+    parts = line.split(" ")
+    result: dict[str, str] = {"kind": parts[0]}
+    for token in parts[1:]:
+        if "=" in token:
+            key, value = token.split("=", 1)
+            result[key] = value
+    return result
+
+
+def find_test_line(lines: list[str], kind: str) -> Optional[dict[str, str]]:
+    for line in lines:
+        if line.startswith(f"TEST{kind} "):
+            return parse_test_line(line)
+    return None
+
+
+def count_test_line(lines: list[str], kind: str) -> int:
+    return sum(1 for line in lines if line.startswith(f"TEST{kind} "))
+
+
+# ---------------------------------------------------------------------------
+# Daemon / IPC helpers
+# ---------------------------------------------------------------------------
+def issue_code(manager: DaemonManager, port: int) -> str:
+    payload = manager.ipc_request("POST", "/ipc/pairing/new", timeout=10, port=port)
+    return str(payload["code"])
+
+
+def list_devices(manager: DaemonManager, port: int) -> list[dict[str, Any]]:
+    payload = manager.ipc_request("GET", "/ipc/devices", timeout=10, port=port)
+    return list(payload.get("devices", []))
+
+
+def enqueue(manager: DaemonManager, port: int, device_id: str, kind: str,
+            payload: dict[str, Any], *, task_id: Optional[str] = None,
+            idempotency_key: Optional[str] = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"device_id": device_id, "kind": kind, "payload": payload}
+    if task_id is not None:
+        body["task_id"] = task_id
+    if idempotency_key is not None:
+        body["idempotency_key"] = idempotency_key
+    return manager.ipc_request("POST", "/ipc/tasks", payload=body, timeout=10, port=port)["task"]
+
+
+def get_task(manager: DaemonManager, port: int, task_id: str) -> dict[str, Any]:
+    return manager.ipc_request("GET", f"/ipc/tasks/{task_id}", timeout=10, port=port)["task"]
+
+
+def stage_share(manager: DaemonManager, port: int, name: str, data: bytes) -> dict[str, Any]:
+    return manager.ipc_request(
+        "POST", f"/ipc/share?name={name}&overwrite=1", raw_body=data,
+        content_type="application/octet-stream", timeout=15, port=port,
+    )
+
+
+def download(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=15) as response:
+            return int(response.status), {k.lower(): v for k, v in response.headers.items()}, response.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), {}, exc.read()
+
+
+def prepare_client_share() -> bytes:
+    shutil.rmtree(CLIENT_SHARE, ignore_errors=True)
+    shutil.rmtree(CLIENT_INBOX, ignore_errors=True)
+    CLIENT_SHARE.mkdir(parents=True, exist_ok=True)
+    content = "DSH98 暂存目录测试文件\n第二行 line two\n".encode("gbk")
+    (CLIENT_SHARE / "notes.txt").write_bytes(content)
+    (CLIENT_SHARE / "sub").mkdir(exist_ok=True)
+    (CLIENT_SHARE / "sub" / "nested.txt").write_text("nested", encoding="ascii")
+    return content
+
+
+def cleanup_client_artifacts() -> None:
+    CLIENT_CONFIG.unlink(missing_ok=True)
+    shutil.rmtree(CLIENT_SHARE, ignore_errors=True)
+    shutil.rmtree(CLIENT_INBOX, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end test
+# ---------------------------------------------------------------------------
+def test_end_to_end() -> None:
+    section("end-to-end: pairing, tasks, chat, download, retry, cancellation, discovery")
+    root = Path(tempfile.mkdtemp(prefix="dsh98-phase3-"))
+    manager = DaemonManager(
+        root,
+        http_port=0,
+        udp_port=0,
+        daemon_args=["--chat-backend", "echo", "--redeliver-after", "0.2"],
+        start_timeout=25,
+    )
+    runs: list[ClientRun] = []
+    try:
+        status = manager.ensure_running()
+        port = status.http_port or 0
+        udp_port = status.udp_port or 0
+        check(port > 0, "daemon HTTP port assigned")
+        check(udp_port > 0, "daemon UDP discovery port assigned")
+
+        cleanup_client_artifacts()
+        prepare_client_share()
+
+        # ---- GUI auto discovery must publish the endpoint into the edits ----
+        # The production binary lives in client\, so its dsh98_client.ini is
+        # read from that directory (the harness in build\ has its own).
+        gui_config = REPO / "client" / "dsh98_client.ini"
+        gui_config.unlink(missing_ok=True)
+        gui_config.write_text(
+            "version=1\r\n"
+            "host=10.255.255.1\r\n"
+            "port=8765\r\n"
+            f"udp_port={udp_port}\r\n"
+            "device_name=WIN98-GUI\r\n"
+            "os_name=Windows 98\r\n"
+            "device_id=\r\n"
+            "token=\r\n",
+            encoding="latin-1",
+        )
+        gui_process = subprocess.Popen(
+            [str(EXE)],
+            cwd=str(REPO),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                            ctypes.c_size_t, ctypes.c_size_t]
+            window = find_client_window(gui_process.pid, "DSH-98 Bridge", timeout=20)
+            check(window is not None, "GUI starts for the auto-discovery regression")
+            host_edit = gui_child_control(window or 0, 1002)
+            port_edit = gui_child_control(window or 0, 1004)
+            code_edit = gui_child_control(window or 0, 1009)
+            check(host_edit is not None and port_edit is not None and code_edit is not None,
+                  "GUI exposes the 服务器/端口/配对码 edit controls")
+            check(gui_control_text(host_edit or 0) == "10.255.255.1"
+                  and gui_control_text(port_edit or 0) == "8765",
+                  "GUI starts with the configured placeholder endpoint")
+            gui_click(window or 0, 1005)  # 自动发现
+            check(wait_until(lambda: gui_control_text(port_edit or 0) == str(port),
+                             timeout=25, interval=0.2),
+                  "auto discovery mirrors the daemon port into the 端口 edit box")
+            discovered_host = gui_control_text(host_edit or 0)
+            check(discovered_host != "10.255.255.1"
+                  and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", discovered_host) is not None,
+                  f"auto discovery mirrors the discovered host into the 服务器 edit box ({discovered_host})")
+
+            gui_code = issue_code(manager, port)
+            gui_set_control_text(code_edit or 0, gui_code)
+            gui_click(window or 0, 1010)  # 配对并连接
+            check(wait_until(lambda: any(d.get("name") == "WIN98-GUI"
+                                        for d in list_devices(manager, port)),
+                             timeout=25, interval=0.2),
+                  "点击 配对并连接 uses the discovered endpoint and pairs successfully")
+            gui_device = next((d for d in list_devices(manager, port)
+                               if d.get("name") == "WIN98-GUI"), None)
+            check(gui_device is not None and gui_device.get("generation") == "win98",
+                  "GUI pairing through the discovered endpoint registers a win98 device")
+            user32.PostMessageW(ctypes.c_void_p(window), 0x0010, 0, 0)  # WM_CLOSE
+            check(gui_process.wait(timeout=25) == 0, "GUI closes cleanly after discovery pairing")
+        finally:
+            if gui_process.poll() is None:
+                gui_process.kill()
+                try:
+                    gui_process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            gui_config.unlink(missing_ok=True)
+
+        # ---- run 1: pair, register, chat, execute tasks -------------------
+        code = issue_code(manager, port)
+        check(len(code) == 6 and code.isdigit(), "daemon issued a six-digit pairing code")
+        chat_text = "你好，DSH-98"
+        run = ClientRun([
+            "--host", "127.0.0.1", "--port", str(port), "--udp-port", str(udp_port),
+            "--pair-code", code, "--duration", "24", "--name", "WIN98-CLIENT",
+            "--os", "Windows 98", "--chat", chat_text,
+        ], timeout=60)
+        runs.append(run)
+        target = run.wait_for_line("TESTTARGET", timeout=15)
+        check(target is not None, "client harness starts and reports its target")
+        pair_line = run.wait_for_line("TESTPAIR", timeout=20)
+        check(pair_line is not None, "client POST /pair completes")
+        pair_info = parse_test_line(pair_line or "")
+        check(pair_info.get("ok") == "1", "client pairing returned ok")
+        check(pair_info.get("token_len") == "64", "client received a 64-hex device token")
+        device_id = pair_info.get("device_id", "")
+        check(device_id.startswith("dev-"), "client received a device_id")
+
+        ready = run.wait_for_line("TESTREADY", timeout=20)
+        check(ready is not None, "client registers and announces readiness")
+        chat_line = run.wait_for_line("TESTCHAT", timeout=20)
+        check(chat_line is not None and "ok=1" in chat_line,
+              "client POST /chat round-trips through the echo backend")
+
+        devices = list_devices(manager, port)
+        check(any(d["device_id"] == device_id for d in devices), "daemon registry holds the client device")
+        device = next(d for d in devices if d["device_id"] == device_id)
+        check(device["os"] == "Windows 98", "client reported its OS string as GBK")
+        check(device["generation"] == "win98", "daemon mapped the device to the win98 generation")
+        check(len(device["caps"]) == 6 and "fs.push" not in device["caps"],
+              "client negotiated its 6 implemented capabilities")
+        check("chat" in device["caps"] and "file.download" in device["caps"],
+              "capabilities include chat and file.download")
+
+        # baseline public endpoints untouched by the client
+        status_code, headers, body = download(port, "/ping")
+        check(status_code == 200 and b'"service":"DSH98"' in body,
+              "GET /ping still answers GBK JSON for the retro client")
+
+        # staged file for file.download
+        payload = "你好 DSH-98 文件下发测试\n".encode("gbk") * 3
+        staged = stage_share(manager, port, "hello.txt", payload)
+        check(staged["size"] == len(payload), "daemon staged the download file")
+
+        tasks: dict[str, str] = {}
+
+        def add(kind: str, body: dict[str, Any], *, key: str) -> str:
+            task = enqueue(manager, port, device_id, kind, body)
+            tasks[key] = task["task_id"]
+            return task["task_id"]
+
+        dedup_id = add("sys.info", {}, key="sys_info")
+        add("diag.snapshot", {}, key="diag")
+        add("fs.list", {"path": ""}, key="fs_list_root")
+        add("fs.list", {"path": "sub"}, key="fs_list_sub")
+        add("fs.read", {"path": "notes.txt"}, key="fs_read")
+        add("chat", {"text": "任务测试：你好"}, key="chat_task")
+        add("file.download", {"name": "hello.txt", "path": "inbox/hello.txt"}, key="download")
+
+        # fs.push is outside this client's negotiated capability set; the
+        # daemon must refuse to queue it rather than black-holing the task.
+        try:
+            enqueue(manager, port, device_id, "fs.push",
+                    {"path": "x.txt", "size": 1, "sha256": "0" * 64})
+            push_rejected = False
+        except DaemonError as exc:
+            push_rejected = exc.code == "OP_NOT_CAPABLE"
+        check(push_rejected, "daemon refuses fs.push for a client that did not negotiate it")
+
+        # idempotent re-enqueue must collapse onto the same task id
+        again = enqueue(manager, port, device_id, "sys.info", {}, idempotency_key="phase3-dedup")
+        again2 = enqueue(manager, port, device_id, "sys.info", {}, idempotency_key="phase3-dedup")
+        check(again["task_id"] == again2["task_id"], "idempotency_key collapses duplicate tasks")
+        tasks["dedup"] = again["task_id"]
+
+        exit_code = run.wait(timeout=55)
+        check(exit_code == 0, "client harness exits 0 after the task window")
+        done = find_test_line(run.lines, "DONE")
+        check(done is not None and done.get("ok") == "1",
+              "client reports a clean run (TESTDONE ok=1)")
+        check(int(done.get("tasks", "0")) >= 8 if done else False,
+              "client processed at least the eight queued tasks")
+
+        # task state machine outcomes
+        sys_task = get_task(manager, port, tasks["sys_info"])
+        check(sys_task["status"] == "COMPLETED", "sys.info reached COMPLETED")
+        sys_result = sys_task.get("result") or {}
+        check(sys_result.get("os") and sys_result.get("computer") is not None,
+              "sys.info result carries OS and computer name")
+        check(sys_result.get("proto") == 1, "sys.info result reports protocol version 1")
+        check(isinstance(sys_result.get("caps"), list) and len(sys_result["caps"]) == 6,
+              "sys.info result echoes the negotiated capability set")
+
+        # data precision: memory bytes -> MB, real build, >2 GB disk capacity
+        check(isinstance(sys_result.get("memory_total_bytes"), int)
+              and sys_result["memory_total_bytes"] > 0,
+              "sys.info stores physical memory in bytes")
+        check(sys_result.get("memory_total_mb") == sys_result["memory_total_bytes"] // 1048576,
+              "sys.info converts memory bytes to MB with /1048576")
+        check(sys_result.get("memory_total_bytes") != sys_result.get("memory_total_mb"),
+              "memory byte count is not silently relabelled as KB/MB")
+        check(isinstance(sys_result.get("memory_avail_bytes"), int)
+              and 0 < sys_result["memory_avail_bytes"] <= sys_result["memory_total_bytes"],
+              "sys.info keeps available memory in bytes within the total")
+        check("memory_total_kb" not in sys_result, "sys.info no longer exposes a KB field")
+        check(isinstance(sys_result.get("disk_total_mb"), int)
+              and sys_result["disk_total_mb"] >= sys_result.get("disk_free_mb", 0) > 0,
+              "sys.info reports free <= total disk capacity in MB")
+        expected_total_mb = shutil.disk_usage(REPO.drive + "\\").total // (1024 * 1024)
+        check(abs(sys_result["disk_total_mb"] - expected_total_mb) <= 1,
+              f"sys.info disk total matches the 64-bit OS view ({expected_total_mb} MB, no 2 GB cap)")
+
+        diag_task = get_task(manager, port, tasks["diag"])
+        check(diag_task["status"] == "COMPLETED", "diag.snapshot reached COMPLETED")
+        diag_result = diag_task.get("result") or {}
+        check(diag_result.get("command_output_present") == 1,
+              "diag.snapshot captured COMSPEC output via temp-file redirection")
+        check(str(diag_result.get("ver", "")).strip() != "",
+              "diag.snapshot includes the ver command output")
+        check("inbox" in str(diag_result.get("inbox", "")) or diag_result.get("inbox"),
+              "diag.snapshot reports the client inbox path")
+        check(diag_result.get("memory_total_bytes") == sys_result.get("memory_total_bytes"),
+              "diag.snapshot reports the same byte-accurate memory total")
+        check(diag_result.get("memory_total_mb") == diag_result["memory_total_bytes"] // 1048576,
+              "diag.snapshot converts memory bytes to MB with /1048576")
+        check("memory_total_kb" not in diag_result, "diag.snapshot no longer exposes a KB field")
+        check(isinstance(diag_result.get("disk_total_mb"), int)
+              and diag_result["disk_total_mb"] >= diag_result.get("disk_free_mb", 0) > 0,
+              "diag.snapshot reports free <= total disk capacity in MB")
+        check(re.fullmatch(r"\d+\.\d+\.\d+", str(diag_result.get("version", ""))) is not None,
+              f"version string is major.minor.build ({diag_result.get('version')})")
+        version_parts = str(diag_result.get("version", "")).split(".")
+        check(len(version_parts) == 3 and 0 <= int(version_parts[2]) < 65536,
+              "build component is the real LOWORD value (fits 16 bits)")
+
+        list_task = get_task(manager, port, tasks["fs_list_root"])
+        check(list_task["status"] == "COMPLETED", "fs.list on the staging root reached COMPLETED")
+        entries = (list_task.get("result") or {}).get("entries") or []
+        names = {entry.get("name") for entry in entries}
+        check("notes.txt" in names, "fs.list sees the staging file")
+        check("sub" in names and any(entry.get("dir") == 1 for entry in entries if entry.get("name") == "sub"),
+              "fs.list marks directories")
+
+        sub_task = get_task(manager, port, tasks["fs_list_sub"])
+        check(sub_task["status"] == "COMPLETED", "fs.list on a subdirectory reached COMPLETED")
+        sub_names = {entry.get("name") for entry in ((sub_task.get("result") or {}).get("entries") or [])}
+        check("nested.txt" in sub_names, "fs.list enumerates a nested directory")
+
+        read_task = get_task(manager, port, tasks["fs_read"])
+        check(read_task["status"] == "COMPLETED", "fs.read reached COMPLETED")
+        read_result = read_task.get("result") or {}
+        check(str(read_result.get("content", "")).startswith("DSH98 暂存目录测试文件"),
+              "fs.read returns GBK text intact across the bridge")
+        check(read_result.get("truncated") == 0, "fs.read reports the file was not truncated")
+
+        chat_task = get_task(manager, port, tasks["chat_task"])
+        check(chat_task["status"] == "COMPLETED", "chat task reached COMPLETED")
+        check("ECHO" in str((chat_task.get("result") or {}).get("reply", "")),
+              "chat task reply came from the daemon chat backend")
+
+        download_task = get_task(manager, port, tasks["download"])
+        check(download_task["status"] == "COMPLETED", "file.download reached COMPLETED")
+        download_result = download_task.get("result") or {}
+        check(download_result.get("verified") is True, "client verified SHA-256/CRC32 of the download")
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        check(download_result.get("sha256") == expected_sha, "download SHA-256 matches the staged file")
+        inbox_file = CLIENT_INBOX / "hello.txt"
+        check(inbox_file.is_file(), "download landed in the client inbox directory")
+        check(inbox_file.read_bytes() == payload, "downloaded bytes are byte-identical")
+        check(download_result.get("path") == "inbox/hello.txt", "download result records the inbox path")
+
+        push_task = get_task(manager, port, tasks.get("fs_push", "")) if "fs_push" in tasks else None
+        check(push_task is None, "no fs.push task exists for a non-negotiated capability")
+
+        dedup_task = get_task(manager, port, tasks["dedup"])
+        check(dedup_task["status"] == "COMPLETED", "idempotent task completed exactly once")
+        check(dedup_task.get("delivery_count") == 1,
+              f"the deduplicated task was delivered exactly once ({dedup_task.get('delivery_count')})")
+
+        # ---- run 2: persisted token + offline queue + cancel path --------
+        section("persisted token, offline queue and the cancel path")
+        check(CLIENT_CONFIG.is_file(), "client persisted its configuration next to the binary")
+        config_text = CLIENT_CONFIG.read_text(encoding="latin-1")
+        check("token=" in config_text and device_id in config_text,
+              "configuration stores the device id and token")
+
+        offline_task = enqueue(manager, port, device_id, "sys.info", {})
+        manager.ipc_request("POST", f"/ipc/tasks/{offline_task['task_id']}/cancel",
+                            payload={}, timeout=10, port=port)
+        cancelled = get_task(manager, port, offline_task["task_id"])
+        check(cancelled["status"] == "CANCEL_REQUESTED",
+              "queued task moved to CANCEL_REQUESTED while the client was offline")
+
+        run2 = ClientRun([
+            "--host", "127.0.0.1", "--port", str(port), "--udp-port", str(udp_port),
+            "--duration", "8", "--name", "WIN98-CLIENT", "--os", "Windows 98",
+        ], timeout=30)
+        runs.append(run2)
+        register2 = run2.wait_for_line("TESTREGISTER", timeout=20)
+        check(register2 is not None and "ok=1" in register2,
+              "client re-registers with the persisted token (no re-pairing)")
+        check(find_test_line(run2.lines, "PAIR") is None, "no pairing was attempted on the second run")
+        exit_code2 = run2.wait(timeout=25)
+        check(exit_code2 == 0, "second run exits cleanly")
+        cancelled = get_task(manager, port, offline_task["task_id"])
+        check(cancelled["status"] == "CANCELLED", "client honoured CANCEL_REQUESTED and reported CANCELLED")
+        check(cancelled.get("error") is not None, "cancelled task keeps a reason")
+
+        # ---- run 3: UDP auto discovery ----------------------------------
+        section("UDP DISCOVER_DSH98_HOST auto discovery")
+        run3 = ClientRun([
+            "--discover", "--udp-port", str(udp_port), "--duration", "8",
+            "--name", "WIN98-CLIENT", "--os", "Windows 98",
+        ], timeout=30)
+        runs.append(run3)
+        discover_line = run3.wait_for_line("TESTDISCOVER", timeout=20)
+        check(discover_line is not None and "ok=1" in discover_line,
+              "client discovered the daemon via UDP broadcast")
+        discover_info = parse_test_line(discover_line or "")
+        check(discover_info.get("port") == str(port),
+              "discovery response carried the daemon HTTP port")
+        target3_line = run3.wait_for_line("TESTTARGET", timeout=20)
+        check(target3_line is not None and "ok=1" in target3_line,
+              "client resolved a usable host address from discovery")
+        target3 = parse_test_line(target3_line or "")
+        check(target3.get("host", "") != "" and target3.get("port") == str(port),
+              "discovered target points at the daemon host and port")
+        exit_code3 = run3.wait(timeout=25)
+        if exit_code3 != 0:
+            # A broadcast can be answered from a virtual/VPN adapter that is
+            # momentarily unreachable; retry once before failing the check.
+            run3 = ClientRun([
+                "--discover", "--udp-port", str(udp_port), "--duration", "8",
+                "--name", "WIN98-CLIENT", "--os", "Windows 98",
+            ], timeout=30)
+            runs.append(run3)
+            run3.wait_for_line("TESTDISCOVER", timeout=20)
+            run3.wait_for_line("TESTTARGET", timeout=20)
+            exit_code3 = run3.wait(timeout=25)
+        check(exit_code3 == 0, "discovery run exits cleanly")
+
+        # ---- device revocation must force re-pairing --------------------
+        section("revocation handling")
+        manager.ipc_request("POST", f"/ipc/devices/{device_id}/revoke", payload={},
+                            timeout=10, port=port)
+        run4 = ClientRun([
+            "--host", "127.0.0.1", "--port", str(port), "--duration", "6",
+            "--name", "WIN98-CLIENT", "--os", "Windows 98",
+        ], timeout=25)
+        runs.append(run4)
+        register4 = run4.wait_for_line("TESTREGISTER", timeout=20)
+        check(register4 is not None and "ok=0" in register4,
+              "revoked device is rejected by /register")
+        exit_code4 = run4.wait(timeout=20)
+        check(exit_code4 != 0, "client reports failure after revocation")
+        config_text = CLIENT_CONFIG.read_text(encoding="latin-1")
+        check(f"device_id={device_id}" in config_text,
+              "config file keeps the pairing record (operator can re-pair)")
+    finally:
+        for run in runs:
+            run.stop()
+        try:
+            manager.stop()
+        except Exception:
+            pass
+        time.sleep(0.6)
+        cleanup_client_artifacts()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main() -> int:
+    global FAIL
+    started = time.time()
+    try:
+        test_source_static()
+        test_build()
+        test_pe()
+        test_hash_vectors()
+        test_gui_smoke()
+        test_end_to_end()
+    except Exception:
+        FAIL += 1
+        print("\nFAILED in Phase 3 acceptance:")
+        traceback.print_exc()
+    elapsed = time.time() - started
+    print("\n" + "=" * 64)
+    print(f"Phase 3 Step 3.2 acceptance: {CHECK_COUNT} checks, {FAIL} failed in {elapsed:.1f}s")
+    print("=" * 64)
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

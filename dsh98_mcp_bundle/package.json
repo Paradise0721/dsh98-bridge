@@ -1,0 +1,14 @@
+{
+  "name": "@local/dsh98-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
