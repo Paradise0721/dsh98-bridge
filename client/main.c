@@ -23,6 +23,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winsock.h>
+#include <commdlg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,7 @@
 /* ------------------------------------------------------------------ */
 /* Constants                                                          */
 /* ------------------------------------------------------------------ */
-#define DSH98_CLIENT_VERSION     "1.0.0-phase3"
+#define DSH98_CLIENT_VERSION     "1.1.0"
 #define DSH98_PROTO_VERSION      1
 #define DSH98_DEFAULT_PORT       8765
 #define DSH98_DEFAULT_UDP_PORT   8081
@@ -49,9 +50,15 @@
 
 #define DSH98_LOG_MAX            100
 #define DSH98_LOG_LINE           512
+#define DSH98_LOG_CHUNK          480
 #define DSH98_TASK_MAX           100
 #define DSH98_TASK_LINE          140
-#define DSH98_CHAT_MAX           1024
+#define DSH98_CHAT_MAX           32768
+#define DSH98_REPLY_SPILL_AT     3000
+#define DSH98_REPLY_PREVIEW      3000
+#define DSH98_VIEW_PAGE          16384
+#define DSH98_VIEW_MAX_PAGES     1024
+#define DSH98_VIEW_MAX_BYTES     (8L * 1024L * 1024L)
 
 #define DSH98_CONNECT_TIMEOUT_MS 5000
 #define DSH98_HTTP_TIMEOUT_MS    15000
@@ -61,7 +68,6 @@
 
 #define DSH98_MAX_RESPONSE       (17L * 1024L * 1024L)
 #define DSH98_MAX_TEXT_READ      (32L * 1024L)
-#define DSH98_MAX_CHAT_CHARS     4000
 #define DSH98_MAX_LIST_ENTRIES   100
 #define DSH98_MAX_CAPS           8
 
@@ -166,6 +172,10 @@ typedef struct client_state {
 
     unsigned long log_seq;
     char log_ring[DSH98_LOG_MAX][DSH98_LOG_LINE];
+    /* 1 when the ring entry ends a logical line (append CRLF after it); 0
+     * when it is one segment of a longer text that continues in the next
+     * entry (concatenate without a line break). */
+    unsigned char log_eol[DSH98_LOG_MAX];
 
     unsigned long task_seq;
     char task_ring[DSH98_TASK_MAX][DSH98_TASK_LINE];
@@ -192,6 +202,7 @@ static int sb_append(sbuf *buffer, const char *text, size_t length);
 static int sb_puts(sbuf *buffer, const char *text);
 static int sb_putc(sbuf *buffer, char value);
 static int sb_printf(sbuf *buffer, const char *format, ...);
+static int sb_normalize_crlf(sbuf *buffer, const char *text);
 
 static int jparse(const char *text, size_t length, jpool *pool, jval **result);
 static jval *jv_member(jval *object, const char *key);
@@ -231,15 +242,23 @@ static int safe_inbox_name(const char *name);
 static int url_encode_path(const char *text, char *out, size_t out_size);
 static int read_file_bytes(const char *path, sbuf *out, size_t max_bytes, int *truncated);
 static int write_file_bytes(const char *path, const char *data, size_t length, int overwrite);
+static int write_bytes_chunked(const char *path, const char *data, size_t length);
+static int write_reply_file(const char *data, size_t length, char *name_out, size_t name_size);
 static int file_sha256_crc32(const char *path, char *sha_out, char *crc_out);
 static long bytes_to_mb(unsigned long bytes);
 static int disk_space_mb(const char *root, long *free_mb, long *total_mb);
 
 static void state_init(void);
 static void state_close(void);
+static void state_log_push(const char *line, int end_of_line);
 static void state_logf(const char *format, ...);
 static void state_task_row(const char *format, ...);
+static size_t gbk_chunk_length(const char *text, size_t length, size_t limit);
+static void state_log_text(const char *prefix, const char *text);
+static void client_log_chat_reply(const char *prefix, const char *reply);
 #ifndef DSH98_HEADLESS_TEST
+static void client_log_user_text(const char *text);
+static int chat_inbox_latest(char *path_out, size_t path_size);
 static void state_set_status(const char *text);
 static void state_set_ui(int ui_state);
 static void state_clear_token(void);
@@ -409,6 +428,42 @@ static int sb_printf(sbuf *buffer, const char *format, ...)
     }
     temp[sizeof(temp) - 1] = '\0';
     return sb_append(buffer, temp, strlen(temp));
+}
+
+/* Normalise every line ending to CRLF.  Windows 95/98/XP multiline EDIT
+ * controls only break lines on \r\n; a bare \n is rendered as a control
+ * character, which is exactly why long model replies used to run together.
+ * Lone \r and lone \n both become \r\n; already-correct pairs are kept. */
+static int sb_normalize_crlf(sbuf *buffer, const char *text)
+{
+    size_t index;
+    char value;
+
+    if (text == NULL) {
+        return 1;
+    }
+    index = 0;
+    while (text[index] != '\0') {
+        value = text[index];
+        if (value == '\r') {
+            if (!sb_puts(buffer, "\r\n")) {
+                return 0;
+            }
+            if (text[index + 1] == '\n') {
+                index++;
+            }
+        } else if (value == '\n') {
+            if (!sb_puts(buffer, "\r\n")) {
+                return 0;
+            }
+        } else {
+            if (!sb_putc(buffer, value)) {
+                return 0;
+            }
+        }
+        index++;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2104,13 +2159,28 @@ static void state_close(void)
     DeleteCriticalSection(&g_state.lock);
 }
 
+static void state_log_push(const char *line, int end_of_line)
+{
+    unsigned long slot;
+
+    EnterCriticalSection(&g_state.lock);
+    slot = g_state.log_seq % DSH98_LOG_MAX;
+    str_copy(g_state.log_ring[slot], DSH98_LOG_LINE, line);
+    g_state.log_eol[slot] = (unsigned char)(end_of_line ? 1 : 0);
+    g_state.log_seq++;
+    LeaveCriticalSection(&g_state.lock);
+    OutputDebugStringA(line);
+    if (end_of_line) {
+        OutputDebugStringA("\r\n");
+    }
+}
+
 static void state_logf(const char *format, ...)
 {
     char buffer[1024];
     char line[DSH98_LOG_LINE];
     va_list args;
     SYSTEMTIME stamp;
-    unsigned long slot;
 
     va_start(args, format);
     _vsnprintf(buffer, (unsigned int)(sizeof(buffer) - 1), format, args);
@@ -2121,14 +2191,321 @@ static void state_logf(const char *format, ...)
     str_format(line, sizeof(line), "[%02d:%02d:%02d] %s",
                (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond, buffer);
     line[sizeof(line) - 1] = '\0';
-    EnterCriticalSection(&g_state.lock);
-    slot = g_state.log_seq % DSH98_LOG_MAX;
-    str_copy(g_state.log_ring[slot], DSH98_LOG_LINE, line);
-    g_state.log_seq++;
-    LeaveCriticalSection(&g_state.lock);
-    OutputDebugStringA(line);
-    OutputDebugStringA("\r\n");
+    state_log_push(line, 1);
 }
+
+/* Return a cut length <= limit that never ends between the two bytes of a
+ * GBK (CP936) double-byte character and never splits a CRLF pair.  The scan
+ * starts at a character boundary and walks whole pairs, so a trailing lead
+ * byte (or a lone \r of a \r\n pair) is moved into the next chunk instead of
+ * being rendered as half a character / a missing line break. */
+static size_t gbk_chunk_length(const char *text, size_t length, size_t limit)
+{
+    size_t take;
+    size_t index;
+    unsigned char lead;
+
+    if (length == 0 || limit == 0) {
+        return 0;
+    }
+    take = (length < limit) ? length : limit;
+    if (take == length) {
+        return take;
+    }
+    index = 0;
+    while (index < take) {
+        lead = (unsigned char)text[index];
+        if (lead == (unsigned char)'\r') {
+            if (index + 1U < length && text[index + 1] == '\n') {
+                if (index + 2U <= take) {
+                    index += 2U;
+                } else {
+                    take = index;
+                    break;
+                }
+            } else {
+                index++;
+            }
+        } else if (lead >= 0x81U && lead <= 0xFEU) {
+            if (index + 2U <= take) {
+                index += 2U;
+            } else {
+                take = index;
+                break;
+            }
+        } else {
+            index++;
+        }
+    }
+    return take;
+}
+
+/* Long-text log path used for chat replies and user messages.  The fixed
+ * 512-byte ring slot is not a truncation point any more: the body is cut on
+ * GBK character boundaries into DSH98_LOG_CHUNK pieces, every piece becomes
+ * one ring entry, and only the last piece terminates the line. */
+static void state_log_text(const char *prefix, const char *text)
+{
+    char line[DSH98_LOG_LINE];
+    char stamp_text[16];
+    SYSTEMTIME stamp;
+    size_t total;
+    size_t offset;
+    size_t head;
+    size_t take;
+    int ended;
+
+    if (text == NULL) {
+        text = "";
+    }
+    GetLocalTime(&stamp);
+    str_format(stamp_text, sizeof(stamp_text), "[%02d:%02d:%02d] ",
+               (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond);
+    total = strlen(text);
+    offset = 0;
+    ended = 0;
+    do {
+        head = 0;
+        line[0] = '\0';
+        if (offset == 0) {
+            str_copy(line, sizeof(line), stamp_text);
+            head = strlen(line);
+            if (prefix != NULL && prefix[0] != '\0' &&
+                head + strlen(prefix) < sizeof(line)) {
+                str_copy(line + head, sizeof(line) - head, prefix);
+                head = strlen(line);
+            }
+        }
+        if (head >= sizeof(line) - 1) {
+            break;
+        }
+        take = gbk_chunk_length(text + offset, total - offset, DSH98_LOG_CHUNK);
+        if (take > sizeof(line) - 1 - head) {
+            take = sizeof(line) - 1 - head;
+        }
+        if (take == 0) {
+            break;
+        }
+        memcpy(line + head, text + offset, take);
+        line[head + take] = '\0';
+        offset += take;
+        ended = (offset >= total) ? 1 : 0;
+        state_log_push(line, ended);
+    } while (offset < total);
+}
+
+/* Write bytes with CreateFile/WriteFile in 8 KB chunks (no giant temporary
+ * buffer) and remove the partial file when any write fails. */
+static int write_bytes_chunked(const char *path, const char *data, size_t length)
+{
+    HANDLE handle;
+    DWORD written;
+    size_t offset;
+    size_t chunk;
+
+    handle = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    offset = 0;
+    while (offset < length) {
+        chunk = length - offset;
+        if (chunk > 8192U) {
+            chunk = 8192U;
+        }
+        written = 0;
+        if (WriteFile(handle, data + offset, (DWORD)chunk, &written, NULL) == FALSE ||
+            written != (DWORD)chunk) {
+            CloseHandle(handle);
+            DeleteFileA(path);
+            return 0;
+        }
+        offset += chunk;
+    }
+    CloseHandle(handle);
+    return 1;
+}
+
+/* Persist one normalised long reply as <exe>\inbox\chat_YYYYMMDD_HHMMSS.txt
+ * (adding -2, -3... on a same-second collision).  Returns the plain file name. */
+static int write_reply_file(const char *data, size_t length, char *name_out, size_t name_size)
+{
+    char exe_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    char target[MAX_PATH * 2];
+    char part[MAX_PATH * 2];
+    char base[64];
+    char name[64];
+    SYSTEMTIME now;
+    int suffix;
+
+    if (name_out != NULL && name_size > 0) {
+        name_out[0] = '\0';
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    if (!dir_ensure(inbox)) {
+        return 0;
+    }
+    GetLocalTime(&now);
+    str_format(base, sizeof(base), "chat_%04d%02d%02d_%02d%02d%02d",
+               (int)now.wYear, (int)now.wMonth, (int)now.wDay,
+               (int)now.wHour, (int)now.wMinute, (int)now.wSecond);
+    str_format(name, sizeof(name), "%s.txt", base);
+    if (!path_join_checked(target, sizeof(target), inbox, name)) {
+        return 0;
+    }
+    suffix = 1;
+    while (file_exists(target) && suffix < 100) {
+        suffix++;
+        str_format(name, sizeof(name), "%s-%d.txt", base, suffix);
+        if (!path_join_checked(target, sizeof(target), inbox, name)) {
+            return 0;
+        }
+    }
+    if (!safe_inbox_name(name)) {
+        return 0;
+    }
+    str_format(part, sizeof(part), "%s.part", target);
+    if (!write_bytes_chunked(part, data, length)) {
+        return 0;
+    }
+    if (MoveFileA(part, target) == FALSE) {
+        DeleteFileA(part);
+        return 0;
+    }
+    if (name_out != NULL && name_size > 0) {
+        str_copy(name_out, name_size, name);
+    }
+    return 1;
+}
+
+#ifndef DSH98_HEADLESS_TEST
+/* Newest inbox\chat_*.txt file (timestamped names sort lexicographically). */
+static int chat_inbox_latest(char *path_out, size_t path_size)
+{
+    char exe_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    char pattern[MAX_PATH * 2];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+    char best[64];
+    int found;
+
+    if (path_out == NULL || path_size == 0) {
+        return 0;
+    }
+    path_out[0] = '\0';
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    path_join(pattern, sizeof(pattern), inbox, "chat_*.txt");
+    best[0] = '\0';
+    found = 0;
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle != INVALID_HANDLE_VALUE) {
+        do {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                continue;
+            }
+            if (best[0] == '\0' || strcmp(entry.cFileName, best) > 0) {
+                str_copy(best, sizeof(best), entry.cFileName);
+                found = 1;
+            }
+        } while (FindNextFileA(find_handle, &entry) != FALSE);
+        FindClose(find_handle);
+    }
+    if (!found) {
+        return 0;
+    }
+    return path_join_checked(path_out, path_size, inbox, best);
+}
+#endif /* !DSH98_HEADLESS_TEST */
+
+/* Chat replies keep their paragraph structure and are never silently cut:
+ * line endings are normalised to CRLF, short replies are written to the run
+ * log in GBK-safe chunks, and replies above DSH98_REPLY_SPILL_AT bytes are
+ * saved to inbox\chat_*.txt with only a 3,000-byte preview in the main log.
+ * The main EDIT therefore never receives multi-megabyte text. */
+static void client_log_chat_reply(const char *prefix, const char *reply)
+{
+    sbuf normalized;
+    char name[64];
+    char suffix[256];
+    char preview[DSH98_REPLY_PREVIEW + 1];
+    size_t cut;
+
+    if (reply == NULL) {
+        reply = "";
+    }
+    if (!sb_init(&normalized, 512)) {
+        state_log_text(prefix, reply);
+        return;
+    }
+    if (!sb_normalize_crlf(&normalized, reply)) {
+        sb_free(&normalized);
+        state_log_text(prefix, reply);
+        return;
+    }
+    if (normalized.len > (size_t)DSH98_REPLY_SPILL_AT &&
+        write_reply_file(normalized.data, normalized.len, name, sizeof(name))) {
+        cut = gbk_chunk_length(normalized.data, normalized.len, DSH98_REPLY_PREVIEW);
+        if (cut > sizeof(preview) - 1) {
+            cut = sizeof(preview) - 1;
+        }
+        memcpy(preview, normalized.data, cut);
+        preview[cut] = '\0';
+        state_log_text(prefix, preview);
+        str_format(suffix, sizeof(suffix),
+                   "（全文共 %lu 字节，已保存至 inbox\\%s，可点“查看全文”分页阅读）",
+                   (unsigned long)normalized.len, name);
+        state_logf("%s", suffix);
+    } else {
+        state_log_text(prefix, normalized.data);
+    }
+    sb_free(&normalized);
+}
+
+#ifndef DSH98_HEADLESS_TEST
+/* A 32 KB pasted question must not bloat the main log either: the full text
+ * goes to the request, the log shows up to 3,000 GBK bytes plus a note. */
+static void client_log_user_text(const char *text)
+{
+    sbuf normalized;
+    char preview[DSH98_REPLY_PREVIEW + 1];
+    char note[128];
+    size_t cut;
+
+    if (text == NULL) {
+        text = "";
+    }
+    if (!sb_init(&normalized, 512)) {
+        state_log_text("我：", text);
+        return;
+    }
+    if (!sb_normalize_crlf(&normalized, text)) {
+        sb_free(&normalized);
+        state_log_text("我：", text);
+        return;
+    }
+    if (normalized.len > (size_t)DSH98_REPLY_PREVIEW) {
+        cut = gbk_chunk_length(normalized.data, normalized.len, DSH98_REPLY_PREVIEW);
+        if (cut > sizeof(preview) - 1) {
+            cut = sizeof(preview) - 1;
+        }
+        memcpy(preview, normalized.data, cut);
+        preview[cut] = '\0';
+        state_log_text("我：", preview);
+        str_format(note, sizeof(note), "（输入共 %lu 字节，仅显示前 %lu 字节）",
+                   (unsigned long)normalized.len, (unsigned long)cut);
+        state_logf("%s", note);
+    } else {
+        state_log_text("我：", normalized.data);
+    }
+    sb_free(&normalized);
+}
+#endif /* !DSH98_HEADLESS_TEST */
+
 
 static void state_task_row(const char *format, ...)
 {
@@ -3552,6 +3929,9 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
                 sb_puts(&result, "{\"reply\":");
                 sb_json_string_len(&result, reply.data, reply.len);
                 sb_puts(&result, ",\"kind\":\"chat\"}");
+                /* Show queued chat replies on the device too; the long-text
+                 * path keeps multi-KB answers complete and GBK-safe. */
+                client_log_chat_reply("DSH：", reply.data);
             }
             sb_free(&reply);
         } else {
@@ -3889,6 +4269,7 @@ static void client_serve_tick(client_conn *conn)
 #define IDC_LOG              1016
 #define IDC_CHAT             1017
 #define IDC_SEND             1018
+#define IDC_VIEW             1019
 
 typedef struct gui_view {
     HWND hwnd;
@@ -3910,6 +4291,7 @@ typedef struct gui_view {
     HWND log;
     HWND chat;
     HWND send;
+    HWND view;
     HFONT font;
     unsigned long seen_log;
     unsigned long seen_task;
@@ -3948,6 +4330,7 @@ static void gui_log_rebuild(unsigned long log_seq)
     unsigned long index;
     size_t used;
     size_t length;
+    int end_of_line;
 
     start = (log_seq > DSH98_LOG_MAX) ? (log_seq - DSH98_LOG_MAX) : 0;
     used = 0;
@@ -3956,9 +4339,13 @@ static void gui_log_rebuild(unsigned long log_seq)
         EnterCriticalSection(&g_state.lock);
         str_copy(g_log_buffer + used, sizeof(g_log_buffer) - used,
                  g_state.log_ring[index % DSH98_LOG_MAX]);
+        end_of_line = (int)g_state.log_eol[index % DSH98_LOG_MAX];
         LeaveCriticalSection(&g_state.lock);
         length = strlen(g_log_buffer + used);
         used += length;
+        if (!end_of_line) {
+            continue;
+        }
         if (used + 3 > sizeof(g_log_buffer)) {
             break;
         }
@@ -3971,15 +4358,106 @@ static void gui_log_rebuild(unsigned long log_seq)
     SendMessageA(g_view.log, EM_SCROLLCARET, 0, 0);
 }
 
-static void gui_log_append(const char *line)
+static void gui_log_append(const char *line, int end_of_line)
 {
     int length;
 
     length = GetWindowTextLengthA(g_view.log);
     SendMessageA(g_view.log, EM_SETSEL, (WPARAM)length, (LPARAM)length);
     SendMessageA(g_view.log, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)line);
-    SendMessageA(g_view.log, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)"\r\n");
+    if (end_of_line) {
+        SendMessageA(g_view.log, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)"\r\n");
+    }
     SendMessageA(g_view.log, EM_SCROLLCARET, 0, 0);
+}
+
+/* Desktop work area (screen minus taskbar).  Windows 95/98 expose it through
+ * SystemParametersInfo, so a 640x480 desktop gets a window that actually fits
+ * instead of one whose bottom row lives below the screen edge. */
+static void gui_work_area(RECT *work)
+{
+    int screen_width;
+    int screen_height;
+
+    screen_width = GetSystemMetrics(SM_CXSCREEN);
+    screen_height = GetSystemMetrics(SM_CYSCREEN);
+    work->left = 0;
+    work->top = 0;
+    work->right = screen_width;
+    work->bottom = screen_height;
+    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, work, 0) == FALSE) {
+        work->left = 0;
+        work->top = 0;
+        work->right = screen_width;
+        work->bottom = screen_height;
+    }
+    if (work->right <= work->left || work->bottom <= work->top) {
+        work->left = 0;
+        work->top = 0;
+        work->right = screen_width;
+        work->bottom = screen_height;
+    }
+}
+
+/* Default window size, shrunk to the work area and centred on it. */
+static void gui_initial_bounds(int *x, int *y, int *width, int *height)
+{
+    RECT work;
+    int work_width;
+    int work_height;
+
+    gui_work_area(&work);
+    work_width = (int)(work.right - work.left);
+    work_height = (int)(work.bottom - work.top);
+    *width = 720;
+    *height = 560;
+    if (work_width > 0 && *width > work_width - 8) {
+        *width = work_width - 8;
+    }
+    if (work_height > 0 && *height > work_height - 8) {
+        *height = work_height - 8;
+    }
+    if (*width < 480) {
+        *width = 480;
+    }
+    if (*height < 320) {
+        *height = 320;
+    }
+    *x = work.left + (work_width - *width) / 2;
+    *y = work.top + (work_height - *height) / 2;
+    if (*x < work.left) {
+        *x = work.left;
+    }
+    if (*y < work.top) {
+        *y = work.top;
+    }
+}
+
+/* Minimum tracking size for WM_GETMINMAXINFO, clamped to the work area so a
+ * 640x480 desktop can still shrink the window until the send row is visible. */
+static void gui_min_track_size(int *width, int *height)
+{
+    RECT work;
+    int work_width;
+    int work_height;
+
+    gui_work_area(&work);
+    work_width = (int)(work.right - work.left);
+    work_height = (int)(work.bottom - work.top);
+    *width = 640;
+    *height = 460;
+    if (work_width > 0 && *width > work_width - 8) {
+        *width = work_width - 8;
+    }
+    if (work_height > 0 && *height > work_height - 8) {
+        *height = work_height - 8;
+    }
+    if (*width < 480) {
+        *width = 480;
+    }
+    if (*height < 320) {
+        *height = 320;
+    }
 }
 
 static void gui_layout(HWND hwnd)
@@ -4055,20 +4533,37 @@ static void gui_layout(HWND hwnd)
     }
     tasks_top = list_top + label_height + 2;
     tasks_height = (available * 45) / 100;
-    if (tasks_height < 48) {
-        tasks_height = 48;
+    {
+        int max_tasks;
+
+        /* Keep a usable log area on low-resolution desktops: the task list
+         * absorbs the squeeze first so the log and the bottom input row stay
+         * visible.  90 = log label (18) + gap (6) + minimum log (48) +
+         * layout slack (18). */
+        max_tasks = available - 90;
+        if (max_tasks < 24) {
+            max_tasks = 24;
+        }
+        if (tasks_height > max_tasks) {
+            tasks_height = max_tasks;
+        }
+    }
+    if (tasks_height < 32) {
+        tasks_height = 32;
     }
     log_label_top = tasks_top + tasks_height + gap;
     log_top = log_label_top + label_height + 2;
     log_height = chat_top - gap - log_top;
-    if (log_height < 48) {
-        log_height = 48;
+    if (log_height < 24) {
+        log_height = 24;
     }
     MoveWindow(g_view.label_tasks, margin, list_top, width - margin * 2, label_height, TRUE);
     MoveWindow(g_view.tasks, margin, tasks_top, width - margin * 2, tasks_height, TRUE);
     MoveWindow(g_view.label_log, margin, log_label_top, width - margin * 2, label_height, TRUE);
     MoveWindow(g_view.log, margin, log_top, width - margin * 2, log_height, TRUE);
-    MoveWindow(g_view.chat, margin, chat_top, width - margin * 2 - 92, row_height, TRUE);
+    MoveWindow(g_view.chat, margin, chat_top,
+               width - margin * 2 - 84 - gap - 84 - gap, row_height, TRUE);
+    MoveWindow(g_view.view, width - margin - 84 - gap - 84, chat_top, 84, row_height, TRUE);
     MoveWindow(g_view.send, width - margin - 84, chat_top, 84, row_height, TRUE);
 }
 
@@ -4117,7 +4612,14 @@ static void gui_create_controls(HWND hwnd)
         SendMessageA(g_view.log, EM_SETLIMITTEXT, (WPARAM)0x0000FFFF, 0);
     }
     g_view.chat = gui_create_control(hwnd, "EDIT", "", edit_style, IDC_CHAT);
+    if (g_view.chat != NULL) {
+        /* Long Chinese input must survive the round trip: the edit control
+         * accepts up to DSH98_CHAT_MAX - 1 bytes and the send handler reads
+         * the same amount, instead of the old 1024-byte silent cut. */
+        SendMessageA(g_view.chat, EM_SETLIMITTEXT, (WPARAM)(DSH98_CHAT_MAX - 1), 0);
+    }
     g_view.send = gui_create_control(hwnd, "BUTTON", "发送", button_style, IDC_SEND);
+    g_view.view = gui_create_control(hwnd, "BUTTON", "查看全文", button_style, IDC_VIEW);
 
     SetWindowTextA(g_view.port, "8765");
     if (g_state.host[0] != '\0') {
@@ -4147,6 +4649,7 @@ static void gui_refresh(void)
     unsigned long endpoint_seq;
     int endpoint_port;
     int count;
+    int log_eol;
 
     if (g_view.hwnd == NULL) {
         return;
@@ -4180,6 +4683,10 @@ static void gui_refresh(void)
         g_view.seen_log = 0;
     }
     if (log_seq > g_view.seen_log) {
+        /* Batch appends with redraw disabled: a long reply is several ring
+         * entries, and repainting the EDIT after every entry is what made
+         * Win98 stutter.  One repaint at the end is enough. */
+        SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)FALSE, 0);
         while (g_view.seen_log < log_seq) {
             if (GetWindowTextLengthA(g_view.log) > DSH98_LOG_COMPACT_AT) {
                 gui_log_rebuild(log_seq);
@@ -4188,10 +4695,13 @@ static void gui_refresh(void)
             }
             EnterCriticalSection(&g_state.lock);
             str_copy(line, sizeof(line), g_state.log_ring[g_view.seen_log % DSH98_LOG_MAX]);
+            log_eol = (int)g_state.log_eol[g_view.seen_log % DSH98_LOG_MAX];
             LeaveCriticalSection(&g_state.lock);
-            gui_log_append(line);
+            gui_log_append(line, log_eol);
             g_view.seen_log++;
         }
+        SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)TRUE, 0);
+        InvalidateRect(g_view.log, NULL, TRUE);
     }
 
     if (task_seq < g_view.seen_task) {
@@ -4235,6 +4745,349 @@ static void gui_apply_host_port(void)
     }
     LeaveCriticalSection(&g_state.lock);
     config_save();
+}
+
+/* ------------------------------------------------------------------ */
+/* 16 KB paged full-text reader (Win32, read-only)                     */
+/* ------------------------------------------------------------------ */
+#define DSH98_VIEWER_CLASS   "DSH98ViewerWnd"
+#define IDC_VIEWER_EDIT      2001
+#define IDC_VIEWER_PREV      2002
+#define IDC_VIEWER_NEXT      2003
+#define IDC_VIEWER_OPEN      2004
+#define IDC_VIEWER_STATUS    2005
+
+typedef struct viewer_state {
+    HWND hwnd;
+    HWND edit;
+    HWND status;
+    HWND prev;
+    HWND next;
+    HWND open;
+    sbuf data;
+    int loaded;
+    size_t page_start[DSH98_VIEW_MAX_PAGES];
+    unsigned long page_count;
+    unsigned long page;
+} viewer_state;
+
+static viewer_state g_viewer;
+static char g_viewer_page[DSH98_VIEW_PAGE + 2];
+static int g_viewer_class = 0;
+
+static void viewer_layout(HWND hwnd)
+{
+    RECT client;
+    int width;
+    int height;
+    int margin;
+    int button_height;
+    int status_height;
+    int buttons_top;
+    int status_top;
+    int edit_height;
+
+    if (g_viewer.edit == NULL || GetClientRect(hwnd, &client) == FALSE) {
+        return;
+    }
+    width = (int)(client.right - client.left);
+    height = (int)(client.bottom - client.top);
+    if (width < 200 || height < 160) {
+        return;
+    }
+    margin = 8;
+    button_height = 26;
+    status_height = 18;
+    buttons_top = height - margin - button_height;
+    status_top = buttons_top - status_height - 4;
+    edit_height = status_top - margin - 4;
+    if (edit_height < 40) {
+        edit_height = 40;
+    }
+    MoveWindow(g_viewer.edit, margin, margin, width - margin * 2, edit_height, TRUE);
+    MoveWindow(g_viewer.status, margin, status_top, width - margin * 2, status_height, TRUE);
+    MoveWindow(g_viewer.prev, margin, buttons_top, 84, button_height, TRUE);
+    MoveWindow(g_viewer.next, margin + 90, buttons_top, 84, button_height, TRUE);
+    MoveWindow(g_viewer.open, margin + 180, buttons_top, 96, button_height, TRUE);
+}
+
+/* Render exactly one page (<= 16 KB) into the read-only EDIT.  Page
+ * boundaries were aligned to GBK and CRLF while splitting, so the control
+ * never sees a partial character or a bare LF and never holds more than
+ * 16 KB of text (the primary defence against Win9x EDIT stalls). */
+static void viewer_render(void)
+{
+    size_t start;
+    size_t end;
+    size_t length;
+    char status[200];
+
+    if (g_viewer.edit == NULL) {
+        return;
+    }
+    if (!g_viewer.loaded || g_viewer.page_count == 0) {
+        SetWindowTextA(g_viewer.edit, "");
+        SetWindowTextA(g_viewer.status,
+                       "未加载聊天记录；点击“打开文件”选择 inbox\\chat_*.txt。");
+        return;
+    }
+    if (g_viewer.page >= g_viewer.page_count) {
+        g_viewer.page = g_viewer.page_count - 1;
+    }
+    start = g_viewer.page_start[g_viewer.page];
+    if (g_viewer.page + 1 < g_viewer.page_count) {
+        end = g_viewer.page_start[g_viewer.page + 1];
+    } else {
+        end = g_viewer.data.len;
+    }
+    length = end - start;
+    if (length > DSH98_VIEW_PAGE) {
+        length = DSH98_VIEW_PAGE;
+    }
+    memcpy(g_viewer_page, g_viewer.data.data + start, length);
+    g_viewer_page[length] = '\0';
+    SetWindowTextA(g_viewer.edit, g_viewer_page);
+    SendMessageA(g_viewer.edit, EM_SETSEL, 0, 0);
+    SendMessageA(g_viewer.edit, EM_SCROLLCARET, 0, 0);
+    str_format(status, sizeof(status), "第 %lu / %lu 页 · 共 %lu 字节",
+               g_viewer.page + 1, g_viewer.page_count, (unsigned long)g_viewer.data.len);
+    SetWindowTextA(g_viewer.status, status);
+}
+
+static int viewer_load(const char *path)
+{
+    sbuf fresh;
+    size_t start;
+    size_t cut;
+    int truncated;
+
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    if (!sb_init(&fresh, 4096)) {
+        return 0;
+    }
+    truncated = 0;
+    if (!read_file_bytes(path, &fresh, (size_t)DSH98_VIEW_MAX_BYTES, &truncated)) {
+        sb_free(&fresh);
+        return 0;
+    }
+    if (g_viewer.loaded) {
+        sb_free(&g_viewer.data);
+    }
+    g_viewer.data = fresh;
+    g_viewer.loaded = 1;
+    g_viewer.page = 0;
+    g_viewer.page_count = 0;
+    start = 0;
+    while (start < g_viewer.data.len && g_viewer.page_count < DSH98_VIEW_MAX_PAGES) {
+        cut = gbk_chunk_length(g_viewer.data.data + start,
+                               g_viewer.data.len - start, DSH98_VIEW_PAGE);
+        if (cut == 0) {
+            break;
+        }
+        g_viewer.page_start[g_viewer.page_count] = start;
+        g_viewer.page_count++;
+        start += cut;
+    }
+    viewer_render();
+    return 1;
+}
+
+static void viewer_open_dialog(HWND owner)
+{
+    static const char filter[] =
+        "聊天记录 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0";
+    OPENFILENAMEA dialog;
+    char file[MAX_PATH];
+    char exe_dir[MAX_PATH];
+    char initial[MAX_PATH * 2];
+
+    file[0] = '\0';
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(initial, sizeof(initial), exe_dir, DSH98_INBOX_DIR);
+    ZeroMemory(&dialog, sizeof(dialog));
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter;
+    dialog.lpstrFile = file;
+    dialog.nMaxFile = (DWORD)sizeof(file);
+    dialog.lpstrInitialDir = initial;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameA(&dialog) != FALSE) {
+        viewer_load(file);
+    }
+}
+
+static LRESULT CALLBACK viewer_window_proc(HWND hwnd, UINT message,
+                                           WPARAM wparam, LPARAM lparam)
+{
+    HFONT font;
+
+    switch (message) {
+    case WM_CREATE:
+        g_viewer.hwnd = hwnd;
+        font = (HFONT)GetStockObject(ANSI_VAR_FONT);
+        g_viewer.edit = CreateWindowExA(0, "EDIT", "",
+                                        WS_CHILD | WS_VISIBLE | WS_BORDER |
+                                        WS_VSCROLL | ES_MULTILINE | ES_READONLY |
+                                        ES_AUTOVSCROLL,
+                                        0, 0, 10, 10, hwnd,
+                                        (HMENU)IDC_VIEWER_EDIT, g_instance, NULL);
+        g_viewer.status = CreateWindowExA(0, "STATIC", "",
+                                          WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                          0, 0, 10, 10, hwnd,
+                                          (HMENU)IDC_VIEWER_STATUS, g_instance, NULL);
+        g_viewer.prev = CreateWindowExA(0, "BUTTON", "上一页",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 10, 10, hwnd,
+                                        (HMENU)IDC_VIEWER_PREV, g_instance, NULL);
+        g_viewer.next = CreateWindowExA(0, "BUTTON", "下一页",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 10, 10, hwnd,
+                                        (HMENU)IDC_VIEWER_NEXT, g_instance, NULL);
+        g_viewer.open = CreateWindowExA(0, "BUTTON", "打开文件",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 10, 10, hwnd,
+                                        (HMENU)IDC_VIEWER_OPEN, g_instance, NULL);
+        if (g_viewer.edit != NULL && font != NULL) {
+            SendMessageA(g_viewer.edit, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+            SendMessageA(g_viewer.edit, EM_SETLIMITTEXT, (WPARAM)0x0000FFFF, 0);
+        }
+        if (g_viewer.status != NULL && font != NULL) {
+            SendMessageA(g_viewer.status, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+        }
+        if (g_viewer.prev != NULL && font != NULL) {
+            SendMessageA(g_viewer.prev, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+        }
+        if (g_viewer.next != NULL && font != NULL) {
+            SendMessageA(g_viewer.next, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+        }
+        if (g_viewer.open != NULL && font != NULL) {
+            SendMessageA(g_viewer.open, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+        }
+        viewer_layout(hwnd);
+        return 0;
+    case WM_SIZE:
+        viewer_layout(hwnd);
+        return 0;
+    case WM_COMMAND:
+        switch ((int)LOWORD(wparam)) {
+        case IDC_VIEWER_PREV:
+            if (g_viewer.page > 0) {
+                g_viewer.page--;
+                viewer_render();
+            }
+            return 0;
+        case IDC_VIEWER_NEXT:
+            if (g_viewer.page + 1 < g_viewer.page_count) {
+                g_viewer.page++;
+                viewer_render();
+            }
+            return 0;
+        case IDC_VIEWER_OPEN:
+            viewer_open_dialog(hwnd);
+            return 0;
+        default:
+            break;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_viewer.loaded) {
+            sb_free(&g_viewer.data);
+            g_viewer.loaded = 0;
+        }
+        g_viewer.hwnd = NULL;
+        g_viewer.edit = NULL;
+        g_viewer.status = NULL;
+        g_viewer.prev = NULL;
+        g_viewer.next = NULL;
+        g_viewer.open = NULL;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+static void viewer_create(HWND owner, const char *path)
+{
+    WNDCLASSA window_class;
+    RECT work;
+    int width;
+    int height;
+    int x;
+    int y;
+
+    if (!g_viewer_class) {
+        ZeroMemory(&window_class, sizeof(window_class));
+        window_class.lpfnWndProc = viewer_window_proc;
+        window_class.hInstance = g_instance;
+        window_class.hIcon = LoadIconA(g_instance, MAKEINTRESOURCEA(DSH98_ICON_ID));
+        if (window_class.hIcon == NULL) {
+            window_class.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+        }
+        window_class.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        window_class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        window_class.lpszClassName = DSH98_VIEWER_CLASS;
+        if (RegisterClassA(&window_class) == 0) {
+            return;
+        }
+        g_viewer_class = 1;
+    }
+    gui_work_area(&work);
+    width = 640;
+    height = 520;
+    if (work.right - work.left > 0 && width > (int)(work.right - work.left) - 8) {
+        width = (int)(work.right - work.left) - 8;
+    }
+    if (work.bottom - work.top > 0 && height > (int)(work.bottom - work.top) - 8) {
+        height = (int)(work.bottom - work.top) - 8;
+    }
+    if (width < 400) {
+        width = 400;
+    }
+    if (height < 300) {
+        height = 300;
+    }
+    x = (int)work.left + ((int)(work.right - work.left) - width) / 2;
+    y = (int)work.top + ((int)(work.bottom - work.top) - height) / 2;
+    if (x < (int)work.left) {
+        x = (int)work.left;
+    }
+    if (y < (int)work.top) {
+        y = (int)work.top;
+    }
+    g_viewer.hwnd = CreateWindowExA(0, DSH98_VIEWER_CLASS, "DSH-98 查看全文",
+                                    WS_OVERLAPPEDWINDOW, x, y, width, height,
+                                    owner, NULL, g_instance, NULL);
+    if (g_viewer.hwnd == NULL) {
+        return;
+    }
+    ShowWindow(g_viewer.hwnd, SW_SHOW);
+    UpdateWindow(g_viewer.hwnd);
+    if (path != NULL && path[0] != '\0') {
+        viewer_load(path);
+    } else {
+        viewer_render();
+    }
+}
+
+static void open_viewer(HWND owner)
+{
+    char latest[MAX_PATH * 2];
+
+    if (g_viewer.hwnd != NULL) {
+        ShowWindow(g_viewer.hwnd, SW_RESTORE);
+        SetForegroundWindow(g_viewer.hwnd);
+        return;
+    }
+    latest[0] = '\0';
+    chat_inbox_latest(latest, sizeof(latest));
+    viewer_create(owner, latest[0] != '\0' ? latest : NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4360,10 +5213,10 @@ static DWORD WINAPI client_worker(LPVOID parameter)
                 state_logf("尚未连接主机，无法发送对话");
             } else if (sb_init(&reply, 512)) {
                 error[0] = '\0';
-                state_logf("我：%s", chat_text);
+                client_log_user_text(chat_text);
                 result = client_chat(&conn, chat_text, &reply, error, sizeof(error));
                 if (result == DSH98_RESULT_OK) {
-                    state_logf("DSH：%s", reply.data);
+                    client_log_chat_reply("DSH：", reply.data);
                 } else if (result == DSH98_RESULT_AUTH) {
                     state_logf("对话被拒绝：%s", error);
                     state_clear_token();
@@ -4388,7 +5241,9 @@ static DWORD WINAPI client_worker(LPVOID parameter)
 static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
     char code[16];
-    char text[DSH98_CHAT_MAX];
+    static char text[DSH98_CHAT_MAX];
+    int min_width;
+    int min_height;
 
     switch (message) {
     case WM_CREATE:
@@ -4401,8 +5256,9 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
         gui_layout(hwnd);
         return 0;
     case WM_GETMINMAXINFO:
-        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = 640;
-        ((MINMAXINFO *)lparam)->ptMinTrackSize.y = 460;
+        gui_min_track_size(&min_width, &min_height);
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = min_width;
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.y = min_height;
         return 0;
     case WM_TIMER:
         if (wparam == DSH98_TIMER_ID) {
@@ -4463,6 +5319,9 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
             LeaveCriticalSection(&g_state.lock);
             SetWindowTextA(g_view.chat, "");
             return 0;
+        case IDC_VIEW:
+            open_viewer(hwnd);
+            return 0;
         default:
             break;
         }
@@ -4491,6 +5350,10 @@ static int gui_run(HINSTANCE instance, int show_command)
     char family[16];
     char computer[64];
     DWORD computer_size;
+    int window_x;
+    int window_y;
+    int window_width;
+    int window_height;
 
     g_instance = instance;
     state_init();
@@ -4524,8 +5387,10 @@ static int gui_run(HINSTANCE instance, int show_command)
         state_close();
         return 1;
     }
+    gui_initial_bounds(&window_x, &window_y, &window_width, &window_height);
     hwnd = CreateWindowExA(0, DSH98_WINDOW_CLASS, "DSH-98 Bridge 客户端 (Win98/XP)",
-                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 720, 560,
+                           WS_OVERLAPPEDWINDOW, window_x, window_y,
+                           window_width, window_height,
                            NULL, NULL, instance, NULL);
     if (hwnd == NULL) {
         MessageBoxA(NULL, "主窗口创建失败。", "DSH-98 Bridge", MB_OK | MB_ICONERROR);

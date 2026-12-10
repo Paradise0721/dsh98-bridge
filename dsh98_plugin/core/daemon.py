@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover - Windows
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-DAEMON_VERSION = "1.0.0-phase2"
+DAEMON_VERSION = "1.1.0"
 PROTO_VERSION = 1
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 8081
@@ -652,7 +652,7 @@ class DaemonConfig:
     udp_port: int = DEFAULT_UDP_PORT
     advertise_ip: str = ""
     chat_backend: str = "dsh"
-    chat_timeout: float = 90.0
+    chat_timeout: float = 110.0
     task_ttl: float = 300.0
     redeliver_after: float = 5.0
     pair_window: float = sec.PAIRING_RATE_WINDOW
@@ -1605,7 +1605,7 @@ def parse_args(argv: Optional[list[str]] = None) -> DaemonConfig:
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     parser.add_argument("--advertise-ip", default="")
     parser.add_argument("--chat-backend", choices=("dsh", "echo", "native"), default="dsh")
-    parser.add_argument("--chat-timeout", type=float, default=90.0)
+    parser.add_argument("--chat-timeout", type=float, default=110.0)
     parser.add_argument("--task-ttl", type=float, default=300.0)
     parser.add_argument("--redeliver-after", type=float, default=5.0)
     parser.add_argument("--pair-window", type=float, default=sec.PAIRING_RATE_WINDOW)

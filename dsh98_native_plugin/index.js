@@ -665,7 +665,8 @@ function buildChatSystemPrompt(deviceId, deviceSnapshot) {
     '3. 文件只能进入 inbox\\，严禁写入桌面、系统目录或覆盖系统文件；严禁在设备上静默运行安装程序或脚本，必须让用户自行确认后运行。',
     '4. 不得泄露 device token、IPC secret 或台式机上的敏感路径。',
     '5. 用简体中文回答，简洁直接；设备聊天窗口较窄，避免 Markdown 表格和超长代码块。',
-    '6. 工具结果里的 verified/queued/timed_out 是权威状态：只有 verified=true 才能说“已送达”；queued=true 表示已排队到本条回复之后执行，让用户稍后检查 inbox。',
+    '6. 目标设备是 Windows 98/XP 纯文本终端：请用空行分段，需要列举时用“1.”“2.”数字序号或“- ”短横线；避免 Markdown 表格、代码围栏和密集的星号/反引号标记，换行会原样保留。',
+    '7. 工具结果里的 verified/queued/timed_out 是权威状态：只有 verified=true 才能说“已送达”；queued=true 表示已排队到本条回复之后执行，让用户稍后检查 inbox。',
     '',
     snapshot
       ? '设备随本条聊天请求附带的即时快照（权威数据，直接用于回答系统信息问题）：\n' + snapshot
@@ -720,7 +721,7 @@ async function streamChatTurn(llm, { provider, model, reasoningEffort, system, m
     system,
     messages: [...messages],
     tools,
-    maxTokens: 1200,
+    maxTokens: 4096,
     signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
   }
   if (reasoningEffort) callOptions.reasoningEffort = reasoningEffort
@@ -775,7 +776,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) 
     source: { kind: 'user' },
     content: textBlocks(text),
   }]
-  const deadline = Date.now() + 80000
+  const deadline = Date.now() + 100000
   let reply = ''
   let executedTools = false
   for (let round = 0; round < 4; round += 1) {
@@ -788,7 +789,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) 
       system,
       messages,
       tools,
-      timeoutMs: Math.min(45000, remaining),
+      timeoutMs: Math.min(80000, remaining),
     })
     if (turn.text.trim()) {
       reply = reply ? `${reply}\n${turn.text.trim()}` : turn.text.trim()

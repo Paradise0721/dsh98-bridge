@@ -24,6 +24,7 @@
    - 构建产物路径冻结：`build.bat client` → **`client\dsh98.exe`**；`build.bat clienttest` → `build\dsh98_clienttest.exe`（同一 `main.c` + `-DDSH98_HEADLESS_TEST`，仅用于自动化）。
    - `client/main.c` 是 **GBK 单一源**：编辑必须先转 UTF-8、改完再严格转回 GBK；禁止用 PowerShell 5.1 的 `Set-Content` / 重定向直接改写。
    - 客户端“运行日志”必须是**只读多行 EDIT**：`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL`，**禁止 `ES_AUTOHSCROLL` / `WS_HSCROLL`**（保证长段落按窗口宽度折行），并用 `EM_SETLIMITTEXT` 解除 32 KB 默认上限。
+   - **长文本 / 分页契约（v1.1.0）**：聊天输入上限 32768 字节；回复中的孤立 `\n` / `\r` 必须归一化为 `\r\n` 并保留空行段落；正文超过 3,000 字节时必须 100% 落盘到客户端 `inbox\chat_*.txt`（GBK+CRLF，`.part` + `MoveFileA`），主日志只显示 3,000 字节预览与文件名提示；“查看全文”窗口按 **16 KB/页** 只读渲染，分页边界必须对齐 GBK 双字节与 `\r\n`，禁止把整段长文塞进单个 EDIT。批量追加日志必须用 `WM_SETREDRAW(FALSE/TRUE)` 包裹。
    - `POST /chat` 负载必须包含 `text` 与 `device_snapshot`（客户端 `sys.info` 即时快照）。设备在等待聊天回复时无法 `/poll` 任务，桌面端必须用该快照回答系统信息，禁止在聊天阻塞期间等待同一设备的 `sys.info` 任务。
 
 8. **纯视图铁律（Phase 4）**：
@@ -69,7 +70,7 @@ DSH98/
 │   ├── fake_win98_device.py   # Phase 2 模拟设备
 │   ├── test_phase1.py         # 112 项核心测试
 │   ├── test_phase2.py         # 51 项 MCP 测试
-│   ├── test_phase3.py         # 167 项客户端验收（含 GUI 冒烟、发现回填与精度断言）
+│   ├── test_phase3.py         # 214 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页与精度断言）
 │   └── test_phase4.py         # 75 项纯视图验收
 ├── assets/
 │   └── dsh98.ico              # 32x32 + 16x16 Win98 兼容复古图标

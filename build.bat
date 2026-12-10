@@ -102,7 +102,7 @@ echo [build] compiling client\dsh98.rc ...
 wrc -q -r -i=%WATCOM%\h\win -i=%WATCOM%\h\nt -fo=dsh98.res "%ROOT%client\dsh98.rc"
 if errorlevel 1 goto :fail
 echo [build] linking client\dsh98.exe (nt_win GUI) ...
-wlink system nt_win option quiet resource dsh98.res name ..\client\dsh98.exe file main.obj library wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib
+wlink system nt_win option quiet resource dsh98.res name ..\client\dsh98.exe file main.obj library wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib,comdlg32.lib
 if errorlevel 1 goto :fail
 popd >nul
 if not exist "%ROOT%client\dsh98.exe" goto :fail
@@ -111,7 +111,7 @@ exit /b 0
 
 :client_link_nores
 echo [build] WARNING: client\dsh98.rc is missing; linking without icon/version resource
-wlink system nt_win option quiet name ..\client\dsh98.exe file main.obj library wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib
+wlink system nt_win option quiet name ..\client\dsh98.exe file main.obj library wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib,comdlg32.lib
 if errorlevel 1 goto :fail
 popd >nul
 if not exist "%ROOT%client\dsh98.exe" goto :fail

@@ -2,6 +2,10 @@
 
 [中文](#中文) | [English](#english)
 
+![DSH-98 Bridge 在 Windows 98 SE 桌面上运行（IP 与设备 ID 已遮挡）](assets/win98-vm.png)
+
+*Windows 98 SE 桌面实机：Win98/XP 客户端、带工具的聊天与 16 KB 分页阅读（敏感信息已遮挡）。*
+
 Native **DeepSeek Harness (DSH)** bridge for **Windows 98 SE / Windows XP** retro
 devices. The plugin exposes audited device tools, manages a local daemon, and lets
 the Win98/XP chat box reuse your DSH account model with real tool calling.
@@ -53,6 +57,10 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   配对码、文件下发）。
 - **自动发现与配对**：UDP 广播发现台式机；六位一次性配对码换取 32 字节设备 Token。
 - **跨代际编码隔离**：DSH/外网 UTF-8，Bridge ↔ 老设备严格 GBK（`errors="replace"`）。
+- **长文本完整显示**：聊天输入上限 32768 字节；回复保留原有换行（LF→CRLF），超过
+  3,000 字节自动落盘 `inbox\chat_*.txt`，主日志只显示 3,000 字节预览；底部
+  **查看全文** 按钮以 16 KB 分页阅读，5,000 字或 10 万字都不会撑爆 EDIT 控件。
+  窗口尺寸跟随桌面工作区，640×480 也能完整露出输入行。
 - **可审计**：操作只接受能力名，不接受自由拼接 Shell；所有任务有状态机与终态。
 
 ### 环境要求
@@ -100,7 +108,7 @@ cd dsh98-bridge
 
 #### Win98 / XP 客户端
 
-从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.0.0.zip`，解压得到：
+从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.1.0.zip`，解压得到：
 
 ```text
 dsh98.exe
@@ -163,7 +171,7 @@ cmd /c build.bat clienttest    # build\dsh98_clienttest.exe（自动化 harness�
 cmd /c build.bat verify        # tools\verify_win98.exe
 python tools/test_phase1.py    # daemon/security/core   112 checks
 python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         167 checks
+python tools/test_phase3.py    # C89/GBK client         214 checks
 python tools/test_phase4.py    # Tkinter pure view       75 checks
 ```
 
@@ -224,6 +232,12 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   exchanges a 32-byte device token.
 - **Encoding boundary**: UTF-8 inside DSH; strict GBK between the bridge and the
   retro device (`errors="replace"`).
+- **Long-text fidelity**: the chat input accepts 32 KB; replies keep their line
+  breaks (LF normalised to CRLF), replies above 3,000 bytes are spilled to
+  `inbox\chat_*.txt` with only a 3,000-byte preview in the run log, and the
+  **查看全文** reader pages through the complete file 16 KB at a time so even a
+  100,000-character answer cannot overload the Win9x EDIT control. The window
+  follows the desktop work area, so a 640×480 display still shows the send row.
 - **Auditable**: only capability names, never free-form shell; every task has a
   state machine and a terminal state.
 
@@ -272,7 +286,7 @@ Optional environment variables:
 
 #### Windows 98 / XP client
 
-Download `dsh98-client-win98-xp-v1.0.0.zip` from GitHub Releases. It contains:
+Download `dsh98-client-win98-xp-v1.1.0.zip` from GitHub Releases. It contains:
 
 ```text
 dsh98.exe
@@ -345,7 +359,7 @@ cmd /c build.bat clienttest    # build\dsh98_clienttest.exe (automation harness)
 cmd /c build.bat verify        # tools\verify_win98.exe
 python tools/test_phase1.py    # daemon/security/core   112 checks
 python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         167 checks
+python tools/test_phase3.py    # C89/GBK client         214 checks
 python tools/test_phase4.py    # Tkinter pure view       75 checks
 ```
 

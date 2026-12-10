@@ -9,7 +9,7 @@
 - Phase 1 已通过（112 项自动化检查）。
 - Phase 2 已通过（51 项自动化检查）。
 - Phase 3 **Step 3.1** 已通过，并在真实 **Windows 98 SE 4.10.2222** 虚拟机中实机验证 **0 失败**。
-- Phase 3 **Step 3.2** 已通过：`client/main.c`（GBK/C89）+ `client/dsh98.rc` + `client/dsh98.exe` 完成，**167 项自动化检查 0 失败**（含真实 GUI 窗口创建/关闭冒烟、UDP 发现回填界面、协议端到端与数据精度断言）。
+- Phase 3 **Step 3.2** 已通过：`client/main.c`（GBK/C89）+ `client/dsh98.rc` + `client/dsh98.exe` 完成，**214 项自动化检查 0 失败**（含真实 GUI 窗口创建/关闭冒烟、UDP 发现回填界面、协议端到端、数据精度、v1.0.1 长文本与 v1.1.0 落盘/分页断言）。
 - Phase 4（Tkinter 纯视图）已通过：`dsh98_plugin/plugin_gui.py`，**75 项自动化检查 0 失败**（含真实 Tk 窗口、daemon/MCP 存活验证）。
 - **原生插件化交付已完成并通过结项验收**：`dsh98_native_plugin/` 安装到本机 Desktop profile（`application: applied`），三个原生工具在本会话直接可用；真实 Win98 设备（`4.10.2222` / Build 2222 / 535,719,936 字节内存 / inbox SHA-256+CRC32）实测通过；`POST /chat` 走 DSH 桌面账号模型（`deepseek-account` / `deepseek-flash`），**不再需要 `DEEPSEEK_API_KEY`**。Phase 5 的 headless 方案已被原生桥取代。
 - 完整验收细节：[ACCEPTANCE_PLUGIN_FINAL.md](ACCEPTANCE_PLUGIN_FINAL.md)、[ACCEPTANCE_PHASE3_4.md](ACCEPTANCE_PHASE3_4.md)。
@@ -55,6 +55,31 @@
     路径、私网 IP、设备 ID 或密钥。Phase 1/2/3/4 全绿（112/51/167/75）。
     本机当前会话为兼容 Junction（DSH 缓存旧 packageDir），重启 DSH 后按
     README 安装仓库根目录即可切换到根 manifest。
+  - **v1.0.1 客户端显示修复（2026-12-10）**：`client/main.c` 新增
+    `state_log_text(prefix, text)` 长文本日志路径，`DSH：` 回复与 `我：` 发言
+    不再经过 1024/512 字节定长缓冲，而是按 GBK 双字节边界（0x81–0xFE 前导字节
+    回退）切成 ≤480 字节的段写入日志环形区；段之间不插入换行，界面仍是连续
+    段落。聊天输入上限由 1024 提升到 4096 字节（EDIT 限制 + 读取缓冲）；
+    `WM_GETMINMAXINFO` 与初始窗口尺寸改为读取 `SPI_GETWORKAREA`，640×480 等
+    低分辨率下自动收紧最小尺寸、压缩任务/日志区，保证底部输入行可见。
+    版本号升至 **1.0.1**（根/兼容 manifest、`DAEMON_VERSION`、客户端常量）。
+    `tools/test_phase3.py` 新增超长 GBK 回复（>1500 字节）完整显示与输入
+    1200 字节不截断的真实窗口断言。回归：Phase 1/2/3/4 = **112/51/186/75，
+    0 失败**；`build.bat client` 与 `clienttest` 均 0 warnings / 0 errors。
+  - **v1.1.0 无上限长文本 + 分页阅读（2026-12-10）**：桥接模型 `maxTokens`
+    1200→4096，系统提示增加纯文本终端排版引导；daemon `MAX_CHAT_CHARS`
+    4000→32768、`chat_timeout` 90→110s；客户端聊天输入 4096→32768 字节。
+    回复保留换行并统一归一化为 CRLF（孤立 `\n`/`\r` 均转 `\r\n`），
+    `gbk_chunk_length()` 同时保护 GBK 双字节与 `\r\n` 对；>3,000 字节回复
+    按 8 KB 分块写入 `inbox\chat_YYYYMMDD_HHMMSS.txt`（`.part`+`MoveFileA`），
+    主日志仅显示 3,000 字节预览与文件名提示，批量追加用 `WM_SETREDRAW`
+    包裹；新增“查看全文”按钮与 1.6 万字节/页的只读阅读窗口（上一页/下一页/
+    打开文件）。版本升 **1.1.0**（manifest/`DAEMON_VERSION`/客户端/rc
+    1.1.0.0）。Phase 3 新增 28 项断言（段落 CRLF、落盘完整性、分页边界），
+    回归 **112/51/214/75，0 失败**。
+    **部署**：把 v1.1.0 的 `dsh98.exe` 覆盖到设备（保留 `dsh98_client.ini` 与
+    `inbox\`）；重启 daemon 使 `MAX_CHAT_CHARS=32768` / `chat_timeout=110s` 生效；
+    重载插件或重启 DSH 使 `maxTokens=4096` 与纯文本排版提示生效。
 
 ---
 
@@ -277,7 +302,7 @@
     ├── fake_win98_device.py           # Phase 2 测试用模拟设备
     ├── test_phase1.py                 # 112 项核心测试
     ├── test_phase2.py                 # 51 项 MCP 测试
-    ├── test_phase3.py                 # 167 项客户端验收（含 GUI 冒烟、发现回填与精度断言）
+    ├── test_phase3.py                 # 214 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页与精度断言）
     ├── test_phase4.py                 # 75 项纯视图验收
     └── watcom/                        # Open Watcom v2 便携工具链
 ```
@@ -498,7 +523,7 @@ mcp__dsh98__retro_push_file
 - 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
   `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
   插入行 `id: dsh98-bridge`。
-- 版本：`1.0.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
+- 版本：`1.1.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
 - 环境变量（均可选）：
   - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
   - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
@@ -598,7 +623,7 @@ dsh --profile headless --json --permission-mode read-only --approval-policy neve
 ```powershell
 python tools/test_phase1.py    # 112 checks, 0 failed
 python tools/test_phase2.py    #  51 checks, 0 failed
-python tools/test_phase3.py    # 167 checks, 0 failed
+python tools/test_phase3.py    # 214 checks, 0 failed
 python tools/test_phase4.py    #  75 checks, 0 failed
 cmd /c build.bat verify        # tools/verify_win98.exe
 cmd /c build.bat selftest      # toolchain probe

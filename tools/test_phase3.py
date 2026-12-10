@@ -63,6 +63,7 @@ HARNESS = REPO / "build" / "dsh98_clienttest.exe"
 CLIENT_CONFIG = REPO / "build" / "dsh98_client.ini"
 CLIENT_SHARE = REPO / "build" / "share"
 CLIENT_INBOX = REPO / "build" / "inbox"
+GUI_INBOX = REPO / "client" / "inbox"
 
 CHECK_COUNT = 0
 FAIL = 0
@@ -232,6 +233,8 @@ typedef struct _MSG { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam;
 typedef struct _WNDCLASSA { UINT style; LRESULT (*lpfnWndProc)(HWND, UINT, WPARAM, LPARAM);
     int cbClsExtra; int cbWndExtra; HINSTANCE hInstance; HICON hIcon; HCURSOR hCursor;
     HBRUSH hbrBackground; LPCSTR lpszMenuName; LPCSTR lpszClassName; } WNDCLASSA;
+typedef struct _OPENFILENAMEA { DWORD lStructSize; HWND hwndOwner; LPCSTR lpstrFilter;
+    LPSTR lpstrFile; DWORD nMaxFile; LPCSTR lpstrInitialDir; DWORD Flags; } OPENFILENAMEA;
 """
 
 
@@ -596,6 +599,37 @@ def test_source_static() -> str:
           and "GetDiskFreeSpaceA" in code,
           "client prefers dynamically loaded GetDiskFreeSpaceExA with a 9x fallback")
 
+    # --- v1.0.1: long chat text, GBK-safe chunking, low-resolution layout ---
+    check("state_log_text" in code and "gbk_chunk_length" in code,
+          "client has a dedicated long-text log path instead of fixed 512-byte lines")
+    check("DSH98_LOG_CHUNK" in code and "0x81" in code and "0xFE" in code,
+          "long-text chunks are cut on GBK double-byte boundaries (0x81..0xFE)")
+    check(re.search(r"#define\s+DSH98_CHAT_MAX\s+32768", code) is not None,
+          "chat input buffer/limit raised to 32768 bytes")
+    check("EM_SETLIMITTEXT" in code and "(DSH98_CHAT_MAX - 1)" in code,
+          "chat EDIT control limit follows the 32 KB budget")
+    check("SPI_GETWORKAREA" in code and "SystemParametersInfoA" in code
+          and "gui_min_track_size" in code,
+          "window bounds and minimum size follow the desktop work area")
+
+    # --- v1.1.0: CRLF preservation, spill-to-file, 16 KB pager -------------
+    check("sb_normalize_crlf" in code and '"\\r\\n"' in code,
+          "client normalises lone LF/CR to CRLF before display")
+    check("client_log_chat_reply" in code and "write_reply_file" in code,
+          "long replies are spilled to inbox via the spill-aware logger")
+    check(re.search(r"#define\s+DSH98_REPLY_SPILL_AT\s+3000", code) is not None,
+          "spill threshold is 3,000 bytes")
+    check(re.search(r"#define\s+DSH98_VIEW_PAGE\s+16384", code) is not None
+          and "viewer_render" in code and "page_start" in code,
+          "16 KB paged reader is implemented")
+    check("GetOpenFileNameA" in code and "comdlg32.lib" in
+          (REPO / "build.bat").read_text(encoding="utf-8", errors="replace"),
+          "paged reader can open a chat file through the common dialog")
+    check("WM_SETREDRAW" in code,
+          "batch log appends suspend repainting")
+    check("DSH98_VIEWER_CLASS" in code and "IDC_VIEWER_NEXT" in code,
+          "the reader window exposes prev/next controls")
+
     verify_source = (REPO / "tools" / "verify_win98.c").read_bytes().decode("gbk")
     verify_code = strip_c_comments(verify_source)
     check("LOWORD(osvi.dwBuildNumber)" in verify_code,
@@ -713,16 +747,25 @@ def gui_child_control(hwnd: int, control_id: int) -> Optional[int]:
     return int(handle) if handle else None
 
 
-def gui_control_text(hwnd: int) -> str:
+def gui_control_text(hwnd: int, max_chars: int = 512) -> str:
     """Read a control's text cross-process (GetWindowText cannot do that)."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SendMessageW.restype = ctypes.c_size_t
     user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
                                     ctypes.c_size_t, ctypes.c_void_p]
-    buffer = ctypes.create_unicode_buffer(512)
-    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000D, 512,  # WM_GETTEXT
+    buffer = ctypes.create_unicode_buffer(max(1, max_chars))
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000D, max_chars,  # WM_GETTEXT
                         ctypes.cast(buffer, ctypes.c_void_p))
     return buffer.value
+
+
+def gui_control_limit(hwnd: int) -> int:
+    """EM_GETLIMITTEXT for an EDIT control (bytes/chars accepted on send)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    return int(user32.SendMessageW(ctypes.c_void_p(hwnd), 0x00D5, 0, None))
 
 
 def gui_set_control_text(hwnd: int, text: str) -> None:
@@ -993,6 +1036,7 @@ def test_end_to_end() -> None:
             "token=\r\n",
             encoding="latin-1",
         )
+        gui_inbox_before = {p.name for p in GUI_INBOX.glob("chat_*.txt")} if GUI_INBOX.exists() else set()
         gui_process = subprocess.Popen(
             [str(EXE)],
             cwd=str(REPO),
@@ -1034,6 +1078,191 @@ def test_end_to_end() -> None:
                                if d.get("name") == "WIN98-GUI"), None)
             check(gui_device is not None and gui_device.get("generation") == "win98",
                   "GUI pairing through the discovered endpoint registers a win98 device")
+
+            # ---- v1.0.1: long GBK chat text must survive intact ----------
+            section("long GBK chat reply: 512-byte log lines must no longer truncate")
+            log_edit = gui_child_control(window or 0, 1016)
+            chat_edit = gui_child_control(window or 0, 1017)
+            send_button = gui_child_control(window or 0, 1018)
+            check(log_edit is not None and chat_edit is not None and send_button is not None,
+                  "GUI exposes the 运行日志 / 聊天 / 发送 controls by id")
+            check(gui_control_limit(chat_edit or 0) == 32767,
+                  f"聊天输入框 limit is 32767 bytes (got {gui_control_limit(chat_edit or 0)})")
+
+            long_text = ("长回复完整性验证：甲乙丙丁戊己庚辛壬癸。" * 60)[:1000]
+            expected_reply = "ECHO: " + long_text
+            expected_bytes = len(expected_reply.encode("gbk"))
+            check(expected_bytes > 1500,
+                  f"the long reply is {expected_bytes} GBK bytes (>1500)")
+            long_task = enqueue(manager, port, gui_device["device_id"], "chat",
+                                {"text": long_text})
+            check(wait_until(lambda: get_task(manager, port, long_task["task_id"])["status"] == "COMPLETED",
+                             timeout=60, interval=0.3),
+                  "the GUI client completed the long chat task")
+            stored = get_task(manager, port, long_task["task_id"]).get("result") or {}
+            check(stored.get("reply") == expected_reply,
+                  "daemon stored the complete long reply (transport is lossless)")
+
+            log_complete = wait_until(
+                lambda: expected_reply in gui_control_text(log_edit or 0, 65536),
+                timeout=30, interval=0.3,
+            )
+            log_text = gui_control_text(log_edit or 0, 65536)
+            check(log_complete,
+                  "超长 GBK 回复 (>1500 bytes) is displayed in full in 运行日志")
+            start = log_text.find(expected_reply)
+            check(start >= 0, "运行日志 contains the exact reply text")
+            segment = log_text[start:start + len(expected_reply)] if start >= 0 else ""
+            check(segment == expected_reply and "\ufffd" not in segment,
+                  "displayed reply has no replacement characters (no half a GBK character)")
+            check(segment.encode("gbk", "strict") == expected_reply.encode("gbk"),
+                  "displayed reply round-trips to identical GBK bytes")
+            check("\r\n" not in segment and "\n" not in segment,
+                  "the long reply is continuous (chunks add no artificial line breaks)")
+
+            typed = "A" * 1200
+            gui_set_control_text(chat_edit or 0, typed)
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: ("我：" + typed) in gui_control_text(log_edit or 0, 65536),
+                             timeout=30, interval=0.3),
+                  "1200-byte input reaches 运行日志 in full (no silent 1024-byte cut)")
+
+            # ---- v1.1.0: newlines, spill-to-file, 16 KB pager ---------------
+            section("v1.1.0: CRLF paragraphs, chat_*.txt spill and the 16 KB pager")
+            para_text = "第一段内容\n\n第二段内容\n- 项目一\n- 项目二"
+            para_task = enqueue(manager, port, gui_device["device_id"], "chat",
+                                {"text": para_text})
+            check(wait_until(lambda: get_task(manager, port, para_task["task_id"])["status"] == "COMPLETED",
+                             timeout=45, interval=0.3),
+                  "multi-line chat task completed")
+            normalized_para = "ECHO: " + para_text.replace("\n", "\r\n")
+            check(wait_until(lambda: normalized_para in gui_control_text(log_edit or 0, 65536),
+                             timeout=30, interval=0.3),
+                  "bare \\n paragraphs are normalised to \\r\\n and blank lines survive")
+
+            tail = "尾部标记TAILMARK"
+            body_lines = [f"第{i}行：长回复分页验证内容甲乙丙丁戊己庚辛壬癸。" for i in range(1, 420)]
+            long_body = "\n".join(body_lines) + "\n" + tail
+            expected_long = "ECHO: " + long_body
+            expected_text = expected_long.replace("\n", "\r\n")
+            expected_bytes = expected_text.encode("gbk")
+            check(len(expected_bytes) > 16384,
+                  f"the spill reply is {len(expected_bytes)} bytes (> 16 KB)")
+            before_files = gui_inbox_before
+
+            def new_chat_file() -> Optional[Path]:
+                fresh = [p for p in GUI_INBOX.glob("chat_*.txt") if p.name not in before_files]
+                return fresh[0] if fresh else None
+
+            spill_task = enqueue(manager, port, gui_device["device_id"], "chat",
+                                 {"text": long_body})
+            check(wait_until(lambda: get_task(manager, port, spill_task["task_id"])["status"] == "COMPLETED",
+                             timeout=60, interval=0.3),
+                  "long chat task completed")
+            check(wait_until(lambda: new_chat_file() is not None, timeout=30, interval=0.3),
+                  "replies above 3 KB are spilled to inbox\\chat_*.txt")
+            chat_file = new_chat_file()
+            check(chat_file is not None, "chat spill file exists")
+            file_bytes = chat_file.read_bytes() if chat_file else b""
+            check(file_bytes.decode("gbk", "strict") == expected_text,
+                  "the spill file stores the complete GBK reply (no truncation)")
+            check(file_bytes.count(b"\r\n") > 0
+                  and file_bytes.replace(b"\r\n", b"").count(b"\n") == 0
+                  and file_bytes.replace(b"\r\n", b"").count(b"\r") == 0,
+                  "the spill file uses CRLF only")
+            log_after_spill = gui_control_text(log_edit or 0, 65536)
+            check(wait_until(lambda: "已保存至 inbox\\chat_" in gui_control_text(log_edit or 0, 65536),
+                             timeout=20, interval=0.3),
+                  "the main log carries the spill notice")
+            log_after_spill = gui_control_text(log_edit or 0, 65536)
+            check("查看全文" in log_after_spill,
+                  "the main log hints at the 查看全文 pager")
+            check(f"全文共 {len(expected_bytes)} 字节" in log_after_spill,
+                  "the notice reports the exact byte count")
+            check(tail not in log_after_spill,
+                  "only the 3 KB preview is in the main log (tail marker absent)")
+            check(chat_file is not None and chat_file.name in log_after_spill,
+                  "the notice names the saved file")
+
+            # ---- paged reader: 16 KB per page, GBK/CRLF aligned -----------
+            gui_click(window or 0, 1019)  # 查看全文
+            viewer = find_client_window(gui_process.pid, "DSH-98 查看全文", timeout=20)
+            check(viewer is not None, "查看全文 opens the paged reader window")
+            viewer_edit = gui_child_control(viewer or 0, 2001)
+            check(viewer_edit is not None, "the reader exposes its text control")
+            pages: list[bytes] = []
+            page_bytes = gui_control_text(viewer_edit or 0, 20000).encode("gbk")
+            pages.append(page_bytes)
+            check(len(page_bytes) > 0, "the reader renders the first page")
+            for _ in range(1, 12):
+                if sum(len(part) for part in pages) >= len(file_bytes):
+                    break
+                gui_click(viewer or 0, 2003)  # 下一页
+                time.sleep(0.3)
+                pages.append(gui_control_text(viewer_edit or 0, 20000).encode("gbk"))
+            check(len(pages) > 1, "the reply really spans multiple 16 KB pages")
+            check(all(len(part) <= 16384 for part in pages),
+                  "every page is at most 16 KB")
+
+            def ends_on_complete_char(page: bytes) -> bool:
+                """Walk whole GBK pairs from an aligned page start."""
+                position = 0
+                while position < len(page):
+                    byte = page[position]
+                    if 0x81 <= byte <= 0xFE:
+                        if position + 1 >= len(page):
+                            return False
+                        position += 2
+                    else:
+                        position += 1
+                return True
+
+            for left, right in zip(pages, pages[1:]):
+                check(ends_on_complete_char(left),
+                      "a page boundary never splits a GBK double-byte character")
+                check(not (left.endswith(b"\r") and right.startswith(b"\n")),
+                      "a page boundary never splits a CRLF pair")
+            check(b"".join(pages) == file_bytes,
+                  "all pages concatenate back to the complete spilled reply")
+            user32.PostMessageW(ctypes.c_void_p(viewer), 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.3)
+
+            # ---- low-resolution layout: the send row stays inside 640x460 ----
+            class _Rect(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            class _Point(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Rect)]
+            user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Rect)]
+            user32.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Point)]
+            user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            user32.SetWindowPos(ctypes.c_void_p(window), None, 0, 0, 640, 460,
+                                0x0002 | 0x0004)  # SWP_NOMOVE | SWP_NOZORDER
+            time.sleep(0.5)
+            client_rect = _Rect()
+            user32.GetClientRect(ctypes.c_void_p(window), ctypes.byref(client_rect))
+
+            def control_box(control: int) -> tuple[int, int, int, int]:
+                rect = _Rect()
+                user32.GetWindowRect(ctypes.c_void_p(control), ctypes.byref(rect))
+                point = _Point(rect.left, rect.top)
+                user32.ScreenToClient(ctypes.c_void_p(window), ctypes.byref(point))
+                return point.x, point.y, rect.right - rect.left, rect.bottom - rect.top
+
+            chat_box = control_box(chat_edit or 0)
+            send_box = control_box(send_button or 0)
+            log_box = control_box(log_edit or 0)
+            check(chat_box[1] >= 0 and chat_box[1] + chat_box[3] <= client_rect.bottom,
+                  f"640x460 下聊天输入框完整位于窗口内 ({chat_box}, client={client_rect.bottom})")
+            check(send_box[1] >= 0 and send_box[1] + send_box[3] <= client_rect.bottom,
+                  f"640x460 下发送按钮完整位于窗口内 ({send_box})")
+            check(log_box[1] + log_box[3] <= chat_box[1],
+                  f"640x460 下运行日志不与输入行重叠 (log_bottom={log_box[1] + log_box[3]}, chat_top={chat_box[1]})")
+
             user32.PostMessageW(ctypes.c_void_p(window), 0x0010, 0, 0)  # WM_CLOSE
             check(gui_process.wait(timeout=25) == 0, "GUI closes cleanly after discovery pairing")
         finally:
@@ -1044,6 +1273,10 @@ def test_end_to_end() -> None:
                 except subprocess.TimeoutExpired:
                     pass
             gui_config.unlink(missing_ok=True)
+            if GUI_INBOX.exists():
+                for leftover in GUI_INBOX.glob("chat_*.txt"):
+                    if leftover.name not in gui_inbox_before:
+                        leftover.unlink(missing_ok=True)
 
         # ---- run 1: pair, register, chat, execute tasks -------------------
         code = issue_code(manager, port)

@@ -2,6 +2,12 @@
 
 > 仓库：`<repo>`　验收时间：2026-12-09　验收主机：Windows（开发机），Open Watcom v2（`tools/watcom`），Python 3.14.10 + Tk 9.0
 > 规范依据：[AGENTS.MD](AGENTS.MD)（架构冻结版）与 [HANDOFF.md](HANDOFF.md) 第 5 节 Next Action。
+>
+> **v1.1.0 更新（2026-12-10）**：Phase 3 现为 **214 项，0 失败**（新增长文本落盘、
+> CRLF 段落保留、16 KB 分页边界断言）；下表为 v1.0.0 时的原始 167 项记录。
+>
+> **v1.0.1 更新（2026-12-10）**：Phase 3 当时为 **186 项，0 失败**（新增超长 GBK 回复完整显示、
+> 1200 字节输入不截断、运行日志控件与 4096 上限断言）。
 
 ## 0. 结论
 
@@ -180,7 +186,7 @@ cmd /c build.bat client        # -> client\dsh98.exe (GUI, 0 warnings)
 cmd /c build.bat clienttest    # -> build\dsh98_clienttest.exe (自动化 harness)
 
 # 验收
-python tools/test_phase3.py    # 167 checks
+python tools/test_phase3.py    # 214 checks (v1.1.0)
 python tools/test_phase4.py    # 75  checks
 
 # 回归

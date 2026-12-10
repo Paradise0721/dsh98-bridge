@@ -1,6 +1,6 @@
 {
   "name": "dsh98-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Native DeepSeek Harness bridge for Windows 98 SE / XP retro devices: audited tools, daemon management, chat with tool calling, and inbox-only file delivery.",
   "license": "MIT",
   "repository": {
@@ -28,6 +28,7 @@
     "dsh98_native_plugin/icon.svg",
     "dsh98_native_plugin/locale/*.json",
     "dsh98_native_plugin/docs/DETAIL.md",
+    "assets/win98-vm.png",
     "dsh98_plugin/plugin_gui.py",
     "dsh98_plugin/core/*.py"
   ],
