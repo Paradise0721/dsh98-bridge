@@ -16,6 +16,12 @@ Runtime checks (real daemon, ephemeral ports, chat backend "echo")
     * a device paired with that code appears in the view with daemon truth
     * --selftest --action push-and-snapshot stages a file and creates a
       file.download task, then cancels it; /dl serves byte-identical content
+    * v1.2.0 对话工作区: sessions come only from /ipc/sessions, new/rename
+      actions are visible on the next refresh, and the Markdown projection is
+      produced from daemon data
+    * v1.2.0 隐藏敏感信息: the toolbar checkbox redacts device ids/names, IPs,
+      pairing codes, 64-hex tokens and user paths from the snapshot and from
+      the exported Markdown file; unchecking restores the raw values
     * the daemon survives after the GUI process exits (same pid, instance, uptime)
     * a revoked device is reflected by a later refresh (no cached state)
 
@@ -107,6 +113,22 @@ def pair_device(port: int, code: str, name: str, os_name: str,
     with opener.open(request, timeout=20) as response:
         payload = json.loads(response.read().decode("gbk"))
     return str(payload["device_token"]), str(payload["device"]["device_id"])
+
+
+def chat_device(port: int, token: str, text: str,
+                snapshot: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"text": text}
+    if snapshot is not None:
+        payload["device_snapshot"] = snapshot
+    body = json.dumps(payload, ensure_ascii=False).encode("gbk")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/chat", data=body, method="POST",
+        headers={"Content-Type": "application/json; charset=gbk",
+                 "Connection": "close", "Authorization": "Bearer " + token},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=30) as response:
+        return json.loads(response.read().decode("gbk", errors="replace"))
 
 
 def download(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
@@ -205,6 +227,62 @@ def test_source_static() -> None:
         check(label in source, f"Chinese management label present: {label}")
     check("ipc_secret" not in source and "secret_file" not in source,
           "plugin_gui never handles the IPC secret directly")
+
+    # --- v1.2.0 conversation workspace --------------------------------
+    check('ttk.Notebook' in source and '"设备与任务"' in source and '"对话工作区"' in source,
+          "the GUI uses a two-tab top-level Notebook: 设备与任务 + 对话工作区")
+    for label in ("新建对话", "设为活跃", "重命名", "删除归档", "导出为 Markdown"):
+        check(label in source, f"conversation workspace label present: {label}")
+    for path in ('"/ipc/sessions"', 'f"/ipc/sessions/{session_id}"',
+                 'f"/ipc/sessions/{session.get('):
+        check(path in source, f"workspace calls the session IPC surface: {path}")
+    check(".ipc(\"POST\", \"/ipc/sessions\"" in source
+          or ".ipc('POST', '/ipc/sessions'" in source,
+          "new-chat / activate go through POST /ipc/sessions")
+    check("filedialog.asksaveasfilename" in source and '".md"' in source,
+          "export uses filedialog.asksaveasfilename with a .md target")
+    check('"/ipc/devices"' in source, "the device filter is populated from /ipc/devices")
+
+    # --- v1.2.0 demo/redaction mode ----------------------------------
+    check("隐藏敏感信息" in source and "ttk.Checkbutton" in source,
+          "the toolbar exposes a 隐藏敏感信息 checkbutton")
+    for token in ("hide_active", "def redact", "_redact_obj", "SENSITIVE_KEY_TOKEN_PATTERN",
+                  "IPV4_PATTERN", "USER_PATH_PATTERN", "PAIR_CODE_PATTERN",
+                  "write_session_markdown", "_known_secrets"):
+        check(token in source, f"redaction implementation present: {token}")
+    check("HEX64_PATTERN" not in source,
+          "there is no context-free 64-hex substitution (SHA-256 survives)")
+    check("self.hide_active()" in source and "redact=self.hide_active()" in source,
+          "rendering and Markdown export consult the live hide flag")
+    check("--hide-sensitive" in source and "--markdown-out" in source,
+          "automation can enable redaction and request an exported Markdown file")
+    check("IPV4_EXEMPT" in source and "0.0.0.0" in source
+          and "255.255.255.255" in source,
+          "127.0.0.1, 0.0.0.0 and 255.255.255.255 are explicitly exempt from IP masking")
+    # No session JSON may ever be read directly: the daemon owns sessions/.
+    session_literals = [
+        node.value for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and "ipc" not in node.value.lower()
+        and ("sessions/" in node.value or "sessions\\" in node.value
+             or (node.value.endswith(".json") and "session" in node.value))
+    ]
+    check(not session_literals,
+          f"the view never references a sessions/ JSON path directly ({session_literals[:3]})")
+    open_session_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = ""
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            if name in ("open", "read_text", "read_bytes"):
+                rendered = ast.dump(node)
+                if "session" in rendered.lower() and "ipc" not in rendered.lower():
+                    open_session_calls.append(node.lineno)
+    check(not open_session_calls,
+          f"no direct filesystem read of session data ({open_session_calls[:3]})")
 
     daemon_source = DAEMON.read_text(encoding="utf-8")
     mcp_source = MCP.read_text(encoding="utf-8")
@@ -346,6 +424,161 @@ def test_runtime() -> None:
         check(snapshot["rendered"]["device_rows"] == len(devices),
               "rendered device row count matches the live registry")
 
+        # ---- v1.2.0 conversation workspace ----------------------------
+        section("v1.2.0 conversation workspace: IPC-only sessions, new/rename linkage")
+        first_chat = chat_device(port, token, "GUI 工作区第一条。继续", {"os": "Windows 98"})
+        second_chat = chat_device(port, token, "第二条消息", {"os": "Windows 98"})
+        session_id = str(first_chat["session_id"])
+        check(bool(session_id) and second_chat["session_id"] == session_id,
+              "two device chats land in the same active session")
+        exit_code, payload = run_gui(root, "--action", "sessions", "--device-id", device_id)
+        workspace = (payload.get("snapshot") or {}).get("workspace") or {}
+        check(exit_code == 0 and payload.get("ok") is True, "workspace self-test succeeds")
+        check(workspace.get("device") == device_id, "the device filter resolves the requested device")
+        check(any(value.startswith(device_id + " · ") for value in workspace.get("device_values", [])),
+              "the device filter values come from /ipc/devices")
+        shown = next((row for row in workspace.get("sessions", [])
+                      if row.get("session_id") == session_id), None)
+        check(shown is not None and shown.get("is_active") is True,
+              "the workspace lists the daemon's active session")
+        check(workspace.get("selected_session_id") == session_id,
+              "the workspace selects the active session")
+        transcript = str(workspace.get("transcript_text") or "")
+        check("标题：" in transcript and "会话 ID：" in transcript
+              and "GUI 工作区第一条" in transcript
+              and "我" in transcript and "DSH" in transcript,
+              "the read-only transcript renders user/model turns with headers")
+        markdown = str(workspace.get("markdown") or "")
+        check(markdown.startswith("# DSH-98 对话记录")
+              and "## 我" in markdown and "## DSH" in markdown
+              and "GUI 工作区第一条" in markdown,
+              "the Markdown export projection contains headers and both roles")
+        daemon_rows = daemon_ipc(manager, port, "GET",
+                                 f"/ipc/sessions?device_id={device_id}").get("sessions", [])
+        check(len(workspace.get("sessions", [])) == len(daemon_rows),
+              "workspace session rows equal daemon truth (no cached state)")
+
+        exit_code, payload = run_gui(root, "--action", "sessions-new", "--device-id", device_id)
+        created_id = str((payload.get("created") or {}).get("session_id") or "")
+        workspace = (payload.get("snapshot") or {}).get("workspace") or {}
+        check(exit_code == 0 and payload.get("ok") is True, "new-conversation self-test succeeds")
+        check(bool(created_id) and created_id != session_id,
+              "the view created a new session through POST /ipc/sessions")
+        new_row = next((row for row in workspace.get("sessions", [])
+                        if row.get("session_id") == created_id), None)
+        old_row = next((row for row in workspace.get("sessions", [])
+                        if row.get("session_id") == session_id), None)
+        check(new_row is not None and new_row.get("is_active") is True,
+              "the freshly created session is active")
+        check(old_row is not None and old_row.get("archived") is True,
+              "the previous session is archived in the daemon")
+        check(len(workspace.get("sessions", [])) >= 2,
+              "the workspace shows both the active and archived sessions")
+
+        daemon_ipc(manager, port, "PATCH", f"/ipc/sessions/{created_id}",
+                   {"title": "工作区改名"})
+        exit_code, payload = run_gui(root, "--action", "sessions", "--device-id", device_id)
+        workspace = (payload.get("snapshot") or {}).get("workspace") or {}
+        renamed = next((row for row in workspace.get("sessions", [])
+                        if row.get("session_id") == created_id), None)
+        check(renamed is not None and renamed.get("title") == "工作区改名",
+              "a daemon-side rename is visible in the workspace on the next refresh")
+        check("工作区改名" in str(workspace.get("transcript_text") or ""),
+              "the transcript header follows the renamed title")
+
+        # ---- v1.2.0 demo/redaction mode -------------------------------
+        section("v1.2.0 隐藏敏感信息: UI text and Markdown export are redacted")
+        secret_ip = "192.168.1.77"
+        secret_user = "alice"
+        secret_path = "C:\\Users\\alice\\secret.txt"
+        secret_token = "b" * 64
+        secret_sha = "c" * 64
+        secret_code = "654321"
+        secret_text = (
+            f"内网 {secret_ip} 通配 0.0.0.0 广播 255.255.255.255 本机 127.0.0.1 "
+            f"设备 {device_id} 名称 WIN98-GUI-TEST "
+            f"路径 {secret_path} token={secret_token} sha256={secret_sha} 配对码 {secret_code}"
+        )
+        chat_device(port, token, secret_text, {"os": "Windows 98"})
+        daemon_ipc(manager, port, "PATCH", f"/ipc/sessions/{created_id}",
+                   {"title": f"敏感 {secret_ip} C:\\Users\\alice\\x"})
+        export_dir = root / "markdown-export"
+        export_dir.mkdir()
+        markdown_file = export_dir / "redacted.md"
+        exit_code, payload = run_gui(
+            root, "--action", "sessions", "--device-id", device_id,
+            "--hide-sensitive", "--markdown-out", str(markdown_file),
+        )
+        check(exit_code == 0 and payload.get("ok") is True,
+              "redacted sessions self-test succeeds")
+        check(payload.get("hide_sensitive") is True
+              and (payload.get("snapshot") or {}).get("hide_sensitive") is True,
+              "the view reports that 隐藏敏感信息 is active")
+        dumped = json.dumps(payload, ensure_ascii=False)
+        for secret, label in (
+            (secret_ip, "IPv4 address"),
+            (device_id, "device id"),
+            ("WIN98-GUI-TEST", "device name"),
+            (secret_user, "host user name"),
+            (secret_token, "64-hex token"),
+            (secret_code, "pairing code"),
+        ):
+            check(secret not in dumped,
+                  f"redacted view/snapshot output contains no {label}")
+        workspace = (payload.get("snapshot") or {}).get("workspace") or {}
+        transcript = str(workspace.get("transcript_text") or "")
+        markdown = str(workspace.get("markdown") or "")
+        for blob, label in ((transcript, "transcript"), (markdown, "Markdown projection")):
+            check(all(secret not in blob for secret in
+                      (secret_ip, device_id, "WIN98-GUI-TEST", secret_user,
+                       secret_token, secret_code)),
+                  f"the {label} contains no sensitive value")
+            check("***.***.***.***" in blob and "dev-****" in blob
+                  and "[设备名已隐藏]" in blob and "C:\\Users\\***\\" in blob
+                  and "****[TOKEN已隐藏]****" in blob and "******" in blob,
+                  f"the {label} shows every redaction marker")
+            check("0.0.0.0" in blob and "255.255.255.255" in blob
+                  and "127.0.0.1" in blob,
+                  f"the {label} keeps the exempt wildcard/broadcast/loopback IPs")
+            check(secret_sha in blob,
+                  f"the {label} keeps a normal SHA-256 checksum unmasked")
+        exported = markdown_file.read_text(encoding="utf-8")
+        check(all(secret not in exported for secret in
+                  (secret_ip, device_id, "WIN98-GUI-TEST", secret_user,
+                   secret_token, secret_code)),
+              "the exported .md file contains no sensitive value")
+        check("***.***.***.***" in exported and "dev-****" in exported
+              and "C:\\Users\\***\\" in exported,
+              "the exported .md file carries the redaction masks")
+        check("0.0.0.0" in exported and "255.255.255.255" in exported
+              and "127.0.0.1" in exported,
+              "the exported .md file keeps the exempt IPs")
+        check(secret_sha in exported,
+              "the exported .md file keeps a normal SHA-256 checksum")
+        check("[设备名已隐藏]" in str(workspace.get("device_values")),
+              "the device filter shows the masked device name while hidden")
+        session_titles = [str(row.get("title") or "") for row in workspace.get("sessions", [])]
+        check(all(secret_ip not in title and "alice" not in title for title in session_titles),
+              "the session list titles are redacted while hidden")
+        check(any("***.***.***.***" in title for title in session_titles),
+              "the redacted session title keeps a visible IP mask")
+
+        exit_code, payload = run_gui(root, "--action", "sessions", "--device-id", device_id)
+        workspace = (payload.get("snapshot") or {}).get("workspace") or {}
+        transcript = str(workspace.get("transcript_text") or "")
+        check(exit_code == 0 and payload.get("hide_sensitive") is False,
+              "unchecking 隐藏敏感信息 is reflected by the self-test")
+        check(secret_ip in transcript and device_id in transcript
+              and "WIN98-GUI-TEST" in transcript and secret_user in transcript
+              and secret_token in transcript,
+              "unchecking restores the real values in the transcript")
+
+        exit_code, payload = run_gui(root, "--action", "pair-code", "--hide-sensitive")
+        check(exit_code == 0 and payload.get("ok") is True,
+              "pair-code self-test succeeds in redaction mode")
+        check(str((payload.get("pairing_code") or {}).get("code")) == "******",
+              "a generated six-digit pairing code is masked in hidden mode")
+
         # ---- push file + cancel ---------------------------------------
         content = ("DSH-98 GUI 下发测试\n第二行 binary: " + bytes(range(16)).hex() + "\n").encode("gbk")
         payload_file.write_bytes(content)
@@ -412,11 +645,64 @@ def test_runtime() -> None:
         shutil.rmtree(payload_file.parent, ignore_errors=True)
 
 
+def test_redaction_unit() -> None:
+    section("v1.2.0 redaction rules: precise tokens, exemptions and idempotency")
+    from dsh98_plugin.plugin_gui import ManagementView
+
+    class _Var:
+        def __init__(self, value: bool) -> None:
+            self.value = value
+
+        def get(self) -> bool:
+            return self.value
+
+    view = object.__new__(ManagementView)
+    view._hide_sensitive = _Var(True)
+    view._known_device_names = ["PRIVATE-PC"]
+    view._known_secrets = set()
+    token_a = "a" * 64
+    token_b = "b" * 64
+    token_c = "c" * 64
+    token_d = "d" * 64
+    token_e = "e" * 64
+    sha_value = "f" * 64
+    bare_secret = "1" * 64
+    sample = (
+        "IP 192.168.1.77 wildcard 0.0.0.0 broadcast 255.255.255.255 loopback 127.0.0.1 "
+        "other-loopback 127.0.0.2 "
+        f"token={token_a} device_token=\"{token_b}\" Bearer {token_c} "
+        f"X-Bridge-Token: {token_d} secret='{token_e}' sha256={sha_value} "
+        "name PRIVATE-PC path C:\\Users\\alice\\x code 654321 dev-abc123"
+    )
+    once = view.redact(sample)
+    check("192.168.1.77" not in once, "a normal IPv4 address is masked")
+    check("0.0.0.0" in once and "255.255.255.255" in once and "127.0.0.1" in once,
+          "0.0.0.0, 255.255.255.255 and 127.0.0.1 are exempt")
+    check("127.0.0.2" not in once,
+          "other 127.* addresses are not blanket-exempt")
+    for token in (token_a, token_b, token_c, token_d, token_e):
+        check(token not in once, "a 64-hex value after a sensitive key is masked")
+    check(once.count("****[TOKEN已隐藏]****") == 5,
+          "each sensitive-key token is replaced exactly once")
+    check(sha_value in once, "a normal SHA-256 value is left untouched")
+    check("PRIVATE-PC" not in once and "[设备名已隐藏]" in once,
+          "known device names are masked")
+    check("C:\\Users\\alice\\x" not in once and "C:\\Users\\***\\x" in once,
+          "host user paths are masked")
+    check("654321" not in once and "dev-abc123" not in once and "dev-****" in once,
+          "pairing codes and device ids are masked")
+    check(view.redact(once) == once, "redaction is idempotent (no nested masks)")
+    view._known_secrets = {bare_secret}
+    check(bare_secret not in view.redact(f"bare {bare_secret}"),
+          "a known real credential is masked even without a key name")
+
+
 def main() -> int:
     global FAIL
     started = time.time()
     try:
         test_source_static()
+        test_redaction_unit()
         test_runtime()
     except Exception:
         FAIL += 1

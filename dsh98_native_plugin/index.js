@@ -483,7 +483,8 @@ function generateReply(ctx, text, options = {}) {
     && !Array.isArray(options.deviceSnapshot)
     ? options.deviceSnapshot
     : undefined
-  return runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot)
+  const history = Array.isArray(options.history) ? options.history : []
+  return runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history)
 }
 
 /** Private bridge-only tool: download on the desktop, then push into inbox\. */
@@ -598,7 +599,7 @@ async function downloadBuffer(url, signal) {
     response = await fetch(current, {
       redirect: 'manual',
       signal: combined,
-      headers: { 'User-Agent': 'DSH98-Bridge/1.1' },
+      headers: { 'User-Agent': 'DSH98-Bridge/1.2' },
     })
     if (response.status < 300 || response.status >= 400) break
     const location = response.headers.get('location')
@@ -763,14 +764,72 @@ async function streamChatTurn(llm, { provider, model, reasoningEffort, system, m
   }
 }
 
-async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) {
+export function historyMessages(history, selection) {
+  const source = Array.isArray(history) ? history : []
+  const items = []
+  for (const item of source) {
+    if (!item || typeof item !== 'object') continue
+    const role = item.role === 'assistant' ? 'assistant' : (item.role === 'user' ? 'user' : '')
+    if (!role) continue
+    const text = String(item.text || '').trim()
+    if (!text) continue
+    items.push({ role, text })
+  }
+  // Build complete (user, assistant) pairs.  An orphaned assistant message or
+  // a user message without a reply is dropped, so the window can only ever
+  // start with `user` and strictly alternate.
+  const turns = []
+  let index = 0
+  while (index < items.length) {
+    if (items[index].role === 'user'
+      && index + 1 < items.length && items[index + 1].role === 'assistant') {
+      turns.push([items[index], items[index + 1]])
+      index += 2
+      continue
+    }
+    index += 1
+  }
+  const selected = []
+  let chars = 0
+  for (let turnIndex = turns.length - 1; turnIndex >= 0 && selected.length < 10; turnIndex -= 1) {
+    const [user, assistant] = turns[turnIndex]
+    const pairChars = user.text.length + assistant.text.length
+    if (chars + pairChars > 16000) break
+    selected.push([user, assistant])
+    chars += pairChars
+  }
+  selected.reverse()
+  const messages = []
+  for (const [user, assistant] of selected) {
+    messages.push({
+      id: crypto.randomUUID(),
+      role: 'user',
+      source: { kind: 'user' },
+      content: textBlocks(user.text),
+    })
+    messages.push({
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      source: { kind: 'model', provider: selection.provider, model: selection.model },
+      content: textBlocks(assistant.text),
+    })
+  }
+  return messages
+}
+
+async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history) {
   const system = buildChatSystemPrompt(deviceId, deviceSnapshot)
   const tools = BRIDGE_TOOLS.map((tool) => ({
     name: tool.name,
     description: tool.description,
     parameters: tool.parameters,
   }))
-  const messages = [{
+  // Previous turns are plain user/assistant text supplied by the daemon.  They
+  // deliberately carry no device snapshot: only the newest request gets the
+  // live snapshot (through the system prompt), so old snapshots cannot mislead
+  // the model or inflate the request.
+  const previous = historyMessages(history, selection)
+  const messages = [...previous, {
     id: crypto.randomUUID(),
     role: 'user',
     source: { kind: 'user' },
@@ -779,6 +838,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) 
   const deadline = Date.now() + 100000
   let reply = ''
   let executedTools = false
+  const usedTools = new Set()
   for (let round = 0; round < 4; round += 1) {
     const remaining = deadline - Date.now()
     if (remaining < 2000) break
@@ -808,6 +868,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) 
     })
     for (const call of turn.toolCalls) {
       executedTools = true
+      usedTools.add(call.name)
       let resultText
       let isError = false
       try {
@@ -849,7 +910,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot) 
     if (!executedTools) throw Object.assign(new Error('model returned an empty reply'), { code: 'EMPTY_REPLY' })
     reply = '工具操作已执行，但模型未返回文字说明；请查看设备任务记录。'
   }
-  return { reply, provider: selection.provider, model: selection.model }
+  return { reply, provider: selection.provider, model: selection.model, tools: [...usedTools] }
 }
 
 function startChatBridge(ctx) {
@@ -877,14 +938,14 @@ function startChatBridge(ctx) {
     let size = 0
     request.on('data', (chunk) => {
       size += chunk.length
-      if (size > 65536) {
+      if (size > 262144) {
         request.destroy()
         return
       }
       chunks.push(chunk)
     })
     request.on('end', () => {
-      if (size > 65536) {
+      if (size > 262144) {
         reply(413, { ok: false, error: 'TEXT_TOO_LARGE' })
         return
       }
@@ -905,8 +966,15 @@ function startChatBridge(ctx) {
         && !Array.isArray(payload.device_snapshot)
         ? payload.device_snapshot
         : undefined
-      generateReply(ctx, text, { deviceId, deviceSnapshot }).then(
-        (result) => reply(200, { ok: true, reply: result.reply, provider: result.provider, model: result.model }),
+      const history = Array.isArray(payload?.history) ? payload.history : []
+      generateReply(ctx, text, { deviceId, deviceSnapshot, history }).then(
+        (result) => reply(200, {
+          ok: true,
+          reply: result.reply,
+          provider: result.provider,
+          model: result.model,
+          tools: result.tools || [],
+        }),
         (error) => {
           logError(ctx, `chat bridge failed: ${error.code || ''} ${error.message}`)
           reply(503, { ok: false, error: error.code || 'LLM_FAILED', message: String(error.message || error) })
@@ -1085,6 +1153,48 @@ async function commandStatusText() {
   ].join('\n')
 }
 
+async function resolveDeviceId(raw) {
+  const explicit = String(raw || '').trim()
+  if (explicit) return explicit
+  const devices = (await ipc('GET', '/ipc/devices')).devices || []
+  const alive = devices.filter((device) => !device.revoked_at)
+  if (alive.length === 1) return alive[0].device_id
+  if (alive.length === 0) throw new Error('暂无已配对设备，请先用 /dsh98 code 生成配对码')
+  throw new Error(`存在多台设备，请指定 device_id：${alive.map((device) => device.device_id).join(', ')}`)
+}
+
+async function commandNewSession(raw) {
+  await ensureDaemon()
+  const deviceId = await resolveDeviceId(raw)
+  const created = await ipc('POST', '/ipc/sessions', {
+    json: { device_id: deviceId, action: 'new' },
+  })
+  const title = created?.session?.title || '新对话'
+  return `已为设备 ${deviceId} 开启新对话：${created.session_id}（标题：${title}）。`
+}
+
+async function commandSessions(raw) {
+  await ensureDaemon()
+  const explicit = String(raw || '').trim()
+  const query = explicit ? `?device_id=${encodeURIComponent(explicit)}` : ''
+  const payload = await ipc('GET', `/ipc/sessions${query}`)
+  const sessions = payload.sessions || []
+  if (!sessions.length) {
+    return explicit ? `设备 ${explicit} 暂无会话归档。` : '暂无会话归档。'
+  }
+  const lines = sessions.slice(0, 15).map((session) => {
+    const active = session.is_active ? '[活跃] ' : ''
+    const archived = session.archived ? ' [归档]' : ''
+    return `- ${active}${session.title} (${session.session_id}) 轮数=${session.turn_count} 更新=${session.updated_at}${archived}`
+  })
+  const scope = explicit ? `设备 ${explicit}` : '全部设备'
+  return [
+    `${scope} 近期会话（${sessions.length} 条，最多显示 15 条）：`,
+    ...lines,
+    '使用 /dsh98 new <device_id> 开启新对话；管理界面「对话工作区」可切换、重命名、导出。',
+  ].join('\n')
+}
+
 export function apply(ctx) {
   log(ctx, `loaded (repo=${REPO_ROOT}, data=${DATA_DIR})`)
   ensureDaemon(ctx).catch((error) => logError(ctx, `autostart failed: ${error.message}`))
@@ -1095,19 +1205,22 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.commands.register({
     name: 'dsh98',
-    description: '管理 DSH-98 复古桥：status 查看状态，code 生成配对码，gui 打开 Tkinter 管理界面。',
-    input: { hint: 'status | code | gui' },
+    description: '管理 DSH-98 复古桥：status 查看状态，code 生成配对码，gui 打开管理界面，new 开启新对话，sessions 查看会话归档。',
+    input: { hint: 'status | code | gui | new [device_id] | sessions [device_id]' },
     async handler(invocation) {
-      const argument = String(invocation.rawInput || '').trim().toLowerCase()
+      const raw = String(invocation.rawInput || '').trim()
+      const tokens = raw.split(/\s+/)
+      const verb = (tokens[0] || '').toLowerCase()
+      const rest = tokens.slice(1).join(' ').trim()
       try {
-        if (argument === '' || argument === 'gui' || argument === 'ui') {
+        if (verb === '' || verb === 'gui' || verb === 'ui') {
           spawnGui(ctx)
           return { kind: 'success', text: '已启动 DSH-98 管理界面。' }
         }
-        if (argument === 'status') {
+        if (verb === 'status') {
           return { kind: 'success', text: await commandStatusText() }
         }
-        if (argument === 'code') {
+        if (verb === 'code') {
           await ensureDaemon(ctx)
           const pairing = await ipc('POST', '/ipc/pairing/new', { json: {} })
           return {
@@ -1115,7 +1228,16 @@ export function apply(ctx) {
             text: `配对码：${pairing.code}（有效至 ${pairing.expires_at}）。请在 Win98/XP 客户端输入。`,
           }
         }
-        return { kind: 'error', text: '用法：/dsh98 [status|code|gui]' }
+        if (verb === 'new') {
+          return { kind: 'success', text: await commandNewSession(rest) }
+        }
+        if (verb === 'sessions' || verb === 'list') {
+          return { kind: 'success', text: await commandSessions(rest) }
+        }
+        return {
+          kind: 'error',
+          text: '用法：/dsh98 [status|code|gui|new [device_id]|sessions [device_id]]',
+        }
       } catch (error) {
         return { kind: 'error', text: `DSH-98 操作失败：${error.message}` }
       }

@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover - Windows
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-DAEMON_VERSION = "1.1.0"
+DAEMON_VERSION = "1.2.0"
 PROTO_VERSION = 1
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 8081
@@ -91,6 +91,16 @@ TASK_ACTIVE = {
 }
 TASK_TERMINAL = {TASK_COMPLETED, TASK_FAILED, TASK_CANCELLED, TASK_EXPIRED}
 TASK_STATUSES = TASK_ACTIVE | TASK_TERMINAL
+
+# v1.2.0 conversation sessions.  The daemon owns every session: the GUI and the
+# native plugin only ever read them through loopback IPC.
+SESSION_ID_RE = re.compile(r"^sess-[A-Za-z0-9_-]{4,48}$")
+SESSION_HISTORY_TURNS = 10          # last 10 user/assistant pairs ...
+SESSION_HISTORY_MESSAGES = 20       # ... i.e. at most 20 messages ...
+SESSION_HISTORY_CHARS = 16000       # ... and at most 16,000 characters
+SESSION_LIST_LIMIT = 30
+SESSION_TITLE_CHARS = 24
+SESSION_TITLE_MAX = 80
 
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -151,11 +161,17 @@ class RuntimePaths:
     def share_dir(self) -> Path:
         return self.data_dir / "share"
 
+    @property
+    def sessions_dir(self) -> Path:
+        return self.data_dir / "sessions"
+
     def ensure(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.share_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
-            for path, mode in ((self.data_dir, 0o700), (self.share_dir, 0o700)):
+            for path, mode in ((self.data_dir, 0o700), (self.share_dir, 0o700),
+                               (self.sessions_dir, 0o700)):
                 try:
                     os.chmod(path, mode)
                 except OSError:
@@ -185,7 +201,9 @@ def read_json(path: Path) -> Optional[dict[str, Any]]:
     try:
         with path.open("r", encoding="utf-8") as handle:
             value = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError; a corrupt
+        # session/index file must never escape as an uncaught exception.
         return None
     return value if isinstance(value, dict) else None
 
@@ -643,6 +661,431 @@ class TaskStore:
 
 
 # ---------------------------------------------------------------------------
+# Conversation sessions (v1.2.0)
+# ---------------------------------------------------------------------------
+class SessionError(Exception):
+    def __init__(self, code: str, message: str, *, http_status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+
+
+def valid_session_id(value: Any) -> bool:
+    """Strict ``sess-...`` check; stops path traversal before any file access."""
+    return isinstance(value, str) and SESSION_ID_RE.fullmatch(value) is not None
+
+
+def session_title_from_text(text: str) -> str:
+    """First sentence after whitespace folding, truncated to 24 characters."""
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not normalized:
+        return "新对话"
+    for index, char in enumerate(normalized):
+        if char in "。！？!?.;；":
+            normalized = normalized[:index]
+            break
+    normalized = normalized.strip()
+    if not normalized:
+        return "新对话"
+    return normalized[:SESSION_TITLE_CHARS]
+
+
+def _clean_title(value: Any) -> str:
+    if not isinstance(value, str):
+        raise SessionError("SESSION_TITLE_INVALID", "title must be a string")
+    title = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+    if not title:
+        raise SessionError("SESSION_TITLE_INVALID", "title must not be empty")
+    return title[:SESSION_TITLE_MAX]
+
+
+def _normalize_crlf(text: str) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+
+
+def encode_gbk_segments(text: str, *, segment_bytes: int = 4096) -> list[bytes]:
+    """Encode UTF-8 text to GBK in safe segments.
+
+    Every segment boundary falls on a whole character, and a ``\\r\\n`` pair is
+    kept inside one segment, so a downstream chunked writer can never emit half
+    a GBK double-byte character or a bare CR.  Unencodable characters (emoji,
+    rare CJK) become ``?`` instead of raising.
+    """
+    if not text:
+        return []
+    limit = max(64, int(segment_bytes))
+    segments: list[bytes] = []
+    current = bytearray()
+    pending_cr = False
+    for char in text:
+        if pending_cr:
+            piece = "\r" + char
+            pending_cr = False
+        elif char == "\r":
+            pending_cr = True
+            continue
+        else:
+            piece = char
+        encoded = piece.encode("gbk", errors="replace")
+        if current and len(current) + len(encoded) > limit:
+            segments.append(bytes(current))
+            current = bytearray()
+        current.extend(encoded)
+    if pending_cr:
+        current.extend(b"\r")
+    if current:
+        segments.append(bytes(current))
+    return segments
+
+
+class SessionStore:
+    """Persistent multi-turn conversations; the daemon is the only writer.
+
+    Layout::
+
+        <data_dir>/sessions/index.json          # device -> active session + metadata
+        <data_dir>/sessions/<session_id>.json   # full message list for one session
+
+    Only plain ``user``/``assistant`` text is kept.  Per-request device
+    snapshots are never persisted, so history cannot mislead the model with a
+    stale snapshot.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        now: Callable[[], float] = time.time,
+        history_turns: int = SESSION_HISTORY_TURNS,
+        history_messages: int = SESSION_HISTORY_MESSAGES,
+        history_chars: int = SESSION_HISTORY_CHARS,
+    ) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.index_file = self.root / "index.json"
+        self._now = now
+        self._history_turns = max(1, int(history_turns))
+        self._history_messages = max(2, int(history_messages))
+        self._history_chars = max(1, int(history_chars))
+        self._lock = threading.RLock()
+        self._index: dict[str, Any] = {"version": 1, "devices": {}, "sessions": {}}
+        self._load_index()
+
+    # -- persistence -------------------------------------------------------
+    def _iso(self, ts: Optional[float] = None) -> str:
+        return sec.utc_iso(self._now() if ts is None else ts)
+
+    def _load_index(self) -> None:
+        state = read_json(self.index_file)
+        if not state:
+            return
+        devices = state.get("devices")
+        sessions = state.get("sessions")
+        if isinstance(devices, dict):
+            self._index["devices"] = {str(k): v for k, v in devices.items() if isinstance(v, dict)}
+        if isinstance(sessions, dict):
+            self._index["sessions"] = {str(k): v for k, v in sessions.items() if isinstance(v, dict)}
+
+    def _save_index(self) -> None:
+        write_json_atomic(self.index_file, self._index, mode=0o600)
+
+    def _session_path(self, session_id: str) -> Path:
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        return self.root / f"{session_id}.json"
+
+    def _load_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        if not valid_session_id(session_id):
+            return None
+        data = read_json(self._session_path(session_id))
+        if not data or data.get("session_id") != session_id:
+            return None
+        if not isinstance(data.get("messages"), list):
+            data["messages"] = []
+        return data
+
+    def _save_session(self, session: Mapping[str, Any]) -> None:
+        write_json_atomic(self._session_path(str(session["session_id"])), dict(session), mode=0o600)
+
+    # -- index helpers -----------------------------------------------------
+    def _entry(self, session_id: str) -> Optional[dict[str, Any]]:
+        value = self._index["sessions"].get(session_id)
+        return value if isinstance(value, dict) else None
+
+    def _active_id(self, device_id: str) -> str:
+        device = self._index["devices"].get(device_id)
+        if isinstance(device, dict):
+            value = device.get("active_session_id")
+            if isinstance(value, str) and valid_session_id(value):
+                return value
+        return ""
+
+    def _set_active(self, device_id: str, session_id: str) -> None:
+        self._index["devices"][device_id] = {
+            "active_session_id": session_id,
+            "updated_at": self._iso(),
+        }
+
+    def _touch_entry(self, session: Mapping[str, Any], *, archived: Optional[bool] = None) -> None:
+        entry = dict(self._entry(str(session["session_id"])) or {})
+        entry.update({
+            "session_id": session["session_id"],
+            "device_id": session["device_id"],
+            "title": session.get("title") or "新对话",
+            "created_at": session.get("created_at"),
+            "updated_at": session.get("updated_at"),
+            "turn_count": int(session.get("turn_count") or 0),
+            "archived": bool(session.get("archived")) if archived is None else bool(archived),
+        })
+        self._index["sessions"][str(session["session_id"])] = entry
+
+    # -- public API --------------------------------------------------------
+    def create(self, device_id: str, *, title: Optional[str] = None,
+               activate: bool = True) -> dict[str, Any]:
+        with self._lock:
+            old_id = self._active_id(device_id)
+            if old_id:
+                old = self._load_session(old_id)
+                if old is not None:
+                    old["archived"] = True
+                    self._save_session(old)
+                    self._touch_entry(old, archived=True)
+            session_id = "sess-" + uuid.uuid4().hex[:16]
+            now = self._now()
+            session: dict[str, Any] = {
+                "version": 1,
+                "session_id": session_id,
+                "device_id": device_id,
+                "title": _clean_title(title) if title else "新对话",
+                "created_at": self._iso(now),
+                "updated_at": self._iso(now),
+                "archived": False,
+                "turn_count": 0,
+                "messages": [],
+            }
+            self._save_session(session)
+            self._touch_entry(session)
+            if activate:
+                self._set_active(device_id, session_id)
+            self._save_index()
+            return session
+
+    def ensure_active(self, device_id: str, *, first_text: str = "") -> dict[str, Any]:
+        """Return the device's active session, creating one on first chat.
+
+        A missing/corrupt session file is a safe downgrade: drop the stale
+        binding/index entry and create a fresh active session.  The corrupt
+        file itself is left on disk for forensics; it is never exposed again.
+        """
+        with self._lock:
+            active = self._active_id(device_id)
+            if active:
+                session = self._load_session(active)
+                if session is not None and session.get("device_id") == device_id:
+                    return session
+                self._index["devices"].pop(device_id, None)
+                if self._index["sessions"].pop(active, None) is not None:
+                    self._save_index()
+            title = session_title_from_text(first_text) if first_text else "新对话"
+            return self.create(device_id, title=title, activate=True)
+
+    def activate(self, device_id: str, session_id: str) -> dict[str, Any]:
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        with self._lock:
+            session = self._load_session(session_id)
+            if session is None:
+                raise SessionError("SESSION_NOT_FOUND", "session not found", http_status=404)
+            if session.get("device_id") != device_id:
+                raise SessionError("SESSION_NOT_OWNED", "session belongs to another device", http_status=403)
+            session["archived"] = False
+            self._save_session(session)
+            self._touch_entry(session, archived=False)
+            self._set_active(device_id, session_id)
+            self._save_index()
+            return session
+
+    def append_turn(
+        self,
+        device_id: str,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        *,
+        tools: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Atomically persist one user/assistant pair plus the tool summary."""
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        with self._lock:
+            session = self._load_session(session_id)
+            if session is None:
+                raise SessionError("SESSION_NOT_FOUND", "session not found", http_status=404)
+            if session.get("device_id") != device_id:
+                raise SessionError("SESSION_NOT_OWNED", "session belongs to another device", http_status=403)
+            now = self._now()
+            stamp = self._iso(now)
+            tool_names = [str(name) for name in (tools or []) if isinstance(name, str) and name]
+            session["messages"].append({"role": "user", "text": user_text, "at": stamp, "tools": []})
+            session["messages"].append({
+                "role": "assistant", "text": assistant_text, "at": self._iso(now), "tools": tool_names,
+            })
+            session["turn_count"] = int(session.get("turn_count") or 0) + 1
+            session["updated_at"] = stamp
+            session["archived"] = False
+            if session.get("title") in ("", "新对话"):
+                session["title"] = session_title_from_text(user_text)
+            self._save_session(session)
+            self._touch_entry(session, archived=False)
+            self._set_active(device_id, session_id)
+            self._save_index()
+            return session
+
+    def history(self, session_id: str, *, device_id: Optional[str] = None) -> list[dict[str, str]]:
+        """Newest complete (user, assistant) pairs, <=10 turns / 20 msgs / 16k chars.
+
+        The window is always cut on pair boundaries: an assistant reply is
+        never sent without its user message, so the model sees a history that
+        starts with ``user`` and strictly alternates.
+        """
+        with self._lock:
+            session = self._load_session(session_id)
+            if session is None:
+                return []
+            if device_id is not None and session.get("device_id") != device_id:
+                return []
+            messages = [
+                item for item in session.get("messages", [])
+                if isinstance(item, dict)
+                and item.get("role") in ("user", "assistant")
+                and isinstance(item.get("text"), str)
+                and item.get("text").strip()
+            ]
+            turns: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            index = 0
+            while index < len(messages):
+                if messages[index]["role"] == "user":
+                    if index + 1 < len(messages) and messages[index + 1]["role"] == "assistant":
+                        turns.append((messages[index], messages[index + 1]))
+                        index += 2
+                        continue
+                index += 1
+            selected: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            used = 0
+            max_turns = max(1, min(self._history_turns, self._history_messages // 2))
+            for user, assistant in reversed(turns):
+                if len(selected) >= max_turns:
+                    break
+                pair_size = len(str(user["text"])) + len(str(assistant["text"]))
+                if used + pair_size > self._history_chars:
+                    break
+                selected.append((user, assistant))
+                used += pair_size
+            selected.reverse()
+            result: list[dict[str, str]] = []
+            for user, assistant in selected:
+                result.append({"role": "user", "text": str(user["text"])})
+                result.append({"role": "assistant", "text": str(assistant["text"])})
+            return result
+
+    def list_sessions(self, device_id: Optional[str] = None,
+                      *, limit: int = SESSION_LIST_LIMIT) -> list[dict[str, Any]]:
+        with self._lock:
+            active = self._active_id(device_id) if device_id else ""
+            rows: list[dict[str, Any]] = []
+            for session_id, entry in self._index["sessions"].items():
+                if not isinstance(entry, dict) or entry.get("device_id") is None:
+                    continue
+                if device_id is not None and entry.get("device_id") != device_id:
+                    continue
+                rows.append({
+                    "session_id": session_id,
+                    "device_id": entry.get("device_id"),
+                    "title": str(entry.get("title") or "新对话"),
+                    "created_at": entry.get("created_at"),
+                    "updated_at": entry.get("updated_at"),
+                    "turn_count": int(entry.get("turn_count") or 0),
+                    "archived": bool(entry.get("archived")),
+                    "is_active": bool(device_id) and session_id == active,
+                })
+            rows.sort(key=lambda item: (str(item.get("updated_at") or ""), item["session_id"]), reverse=True)
+            return rows[:max(1, min(int(limit), SESSION_LIST_LIMIT))]
+
+    def get(self, session_id: str, *, device_id: Optional[str] = None) -> dict[str, Any]:
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        with self._lock:
+            session = self._load_session(session_id)
+            if session is None:
+                raise SessionError("SESSION_NOT_FOUND", "session not found", http_status=404)
+            if device_id is not None and session.get("device_id") != device_id:
+                raise SessionError("SESSION_NOT_OWNED", "session belongs to another device", http_status=403)
+            return session
+
+    def rename(self, session_id: str, title: Any) -> dict[str, Any]:
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        with self._lock:
+            session = self._load_session(session_id)
+            if session is None:
+                raise SessionError("SESSION_NOT_FOUND", "session not found", http_status=404)
+            session["title"] = _clean_title(title)
+            session["updated_at"] = self._iso()
+            self._save_session(session)
+            self._touch_entry(session)
+            self._save_index()
+            return session
+
+    def delete(self, session_id: str) -> bool:
+        if not valid_session_id(session_id):
+            raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
+        with self._lock:
+            if self._entry(session_id) is None and not self._session_path(session_id).exists():
+                raise SessionError("SESSION_NOT_FOUND", "session not found", http_status=404)
+            for device_id, device in list(self._index["devices"].items()):
+                if isinstance(device, dict) and device.get("active_session_id") == session_id:
+                    self._index["devices"].pop(device_id, None)
+            self._index["sessions"].pop(session_id, None)
+            try:
+                self._session_path(session_id).unlink()
+            except OSError:
+                pass
+            self._save_index()
+            return True
+
+    def transcript(self, session_id: str, *, device_id: Optional[str] = None) -> str:
+        """Assemble the full conversation as GBK-friendly CRLF plain text."""
+        session = self.get(session_id, device_id=device_id)
+        lines = [
+            "===== DSH-98 对话记录 =====",
+            f"会话：{session.get('title') or '新对话'}",
+            f"会话 ID：{session.get('session_id')}",
+            f"设备：{session.get('device_id')}",
+            f"轮数：{int(session.get('turn_count') or 0)}",
+            f"更新时间：{session.get('updated_at')}",
+            "",
+        ]
+        for item in session.get("messages", []):
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            label = "我" if role == "user" else "DSH"
+            lines.append("----------------------------------------")
+            lines.append(f"[{item.get('at')}] {label}")
+            lines.append(str(item.get("text") or ""))
+            tools = item.get("tools")
+            if role == "assistant" and isinstance(tools, list) and tools:
+                lines.append("工具调用：" + ", ".join(str(name) for name in tools))
+            lines.append("")
+        return _normalize_crlf("\n".join(lines))
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._index["sessions"])
+
+
+# ---------------------------------------------------------------------------
 # Daemon configuration / runtime
 # ---------------------------------------------------------------------------
 @dataclass
@@ -698,6 +1141,7 @@ class Dsh98Daemon:
             default_ttl=config.task_ttl,
             redeliver_after=config.redeliver_after,
         )
+        self.sessions = SessionStore(self.paths.sessions_dir)
         self.ipc_secret = ""
         self._http_thread: Optional[threading.Thread] = None
         self._udp_thread: Optional[threading.Thread] = None
@@ -944,8 +1388,14 @@ class Dsh98Daemon:
 
     def _bridge_chat(self, text: str, *, session_id: Optional[str] = None,
                      device_id: Optional[str] = None,
-                     device_snapshot: Optional[dict[str, Any]] = None) -> Optional[str]:
-        """Ask the native DSH plugin bridge; returns None when no bridge exists."""
+                     device_snapshot: Optional[dict[str, Any]] = None,
+                     history: Optional[list[dict[str, str]]] = None) -> Optional[dict[str, Any]]:
+        """Ask the native DSH plugin bridge; returns None when no bridge exists.
+
+        The reply payload is ``{"reply": str, "tools": [str, ...]}``.  History
+        carries previous turns as plain text only; the device snapshot is sent
+        separately so it is attached to the newest request exclusively.
+        """
         descriptor = self._bridge_descriptor()
         if descriptor is None:
             return None
@@ -959,6 +1409,8 @@ class Dsh98Daemon:
             # poll a sys.info task.  Forward the snapshot the client attached
             # to this request; the bridge can answer from it directly.
             request_body["device_snapshot"] = device_snapshot
+        if history:
+            request_body["history"] = history
         payload = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             descriptor["url"],
@@ -993,22 +1445,26 @@ class Dsh98Daemon:
         if not isinstance(reply, str) or not reply.strip():
             raise HttpError("DSH_BRIDGE_EMPTY", "native DSH chat bridge returned an empty reply",
                             http_status=502)
-        return reply
+        tools_raw = value.get("tools")
+        tools = [str(name) for name in tools_raw if isinstance(name, str) and name] \
+            if isinstance(tools_raw, list) else []
+        return {"reply": reply, "tools": tools}
 
     def chat_reply(self, text: str, *, session_id: Optional[str] = None,
                    device_id: Optional[str] = None,
-                   device_snapshot: Optional[dict[str, Any]] = None) -> tuple[str, str]:
+                   device_snapshot: Optional[dict[str, Any]] = None,
+                   history: Optional[list[dict[str, str]]] = None) -> tuple[str, str, list[str]]:
         backend = self.config.chat_backend.lower()
         if backend == "echo":
-            return f"ECHO: {text}", "echo"
+            return f"ECHO: {text}", "echo", []
         if backend not in ("dsh", "native"):
             raise HttpError("CHAT_BACKEND_INVALID", f"unknown chat backend {backend!r}", http_status=500)
         # Native DSH plugin bridge first: it reuses the running Desktop account
         # and model selection, so no external DEEPSEEK_API_KEY is required.
         bridged = self._bridge_chat(text, session_id=session_id, device_id=device_id,
-                                    device_snapshot=device_snapshot)
+                                    device_snapshot=device_snapshot, history=history)
         if bridged is not None:
-            return bridged, "dsh-native"
+            return str(bridged["reply"]), "dsh-native", list(bridged.get("tools") or [])
         if backend == "native":
             raise HttpError(
                 "DSH_BRIDGE_UNAVAILABLE",
@@ -1027,7 +1483,7 @@ class Dsh98Daemon:
                 f"{exc.code}: {exc.message}",
                 http_status=504 if exc.code == "DSH_TIMEOUT" else 503,
             ) from exc
-        return answer.text, "dsh"
+        return answer.text, "dsh", []
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1544,12 @@ def _make_handler(daemon: Dsh98Daemon):
         def _html(self, status: int, text: str) -> None:
             body = text.encode("gbk", errors="replace")
             self._send_bytes(status, body, "text/html; charset=gbk")
+
+        def _text_gbk(self, status: int, text: str,
+                      *, headers: Optional[Mapping[str, str]] = None) -> None:
+            """Send GBK plain text assembled from safe character-boundary segments."""
+            body = b"".join(encode_gbk_segments(text))
+            self._send_bytes(status, body, "text/plain; charset=gbk", headers=headers)
 
         def _error(self, status: int, code: str, message: str, *, retry_after: Optional[int] = None,
                    encoding: Optional[str] = None, headers: Optional[Mapping[str, str]] = None) -> None:
@@ -1176,6 +1638,12 @@ def _make_handler(daemon: Dsh98Daemon):
         def do_HEAD(self) -> None:  # noqa: N802 - stdlib
             self._dispatch("HEAD")
 
+        def do_PATCH(self) -> None:  # noqa: N802 - stdlib
+            self._dispatch("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802 - stdlib
+            self._dispatch("DELETE")
+
         def _dispatch(self, method: str) -> None:
             path = urlsplit(self.path).path
             try:
@@ -1194,6 +1662,14 @@ def _make_handler(daemon: Dsh98Daemon):
                     self._handle_root()
                 elif method in ("GET", "HEAD") and (path == "/dl" or path.startswith("/dl/")):
                     self._handle_download(method)
+                elif method == "POST" and path == "/chat/new":
+                    self._handle_chat_new()
+                elif method in ("GET", "HEAD") and path == "/chat/sessions":
+                    self._handle_session_list()
+                elif method == "POST" and re.fullmatch(r"/chat/sessions/[^/]+/activate", path):
+                    self._handle_session_activate(path)
+                elif method in ("GET", "HEAD") and re.fullmatch(r"/chat/sessions/[^/]+", path):
+                    self._handle_session_transcript(method, path)
                 elif path.startswith("/ipc/"):
                     self._handle_ipc(method, path)
                 elif method == "POST" and path == "/pair":
@@ -1213,8 +1689,10 @@ def _make_handler(daemon: Dsh98Daemon):
                 elif method == "POST" and path == "/shutdown":
                     self._handle_shutdown()
                 elif path in ("/health", "/ping", "/", "/pair", "/register", "/heartbeat",
-                              "/poll", "/ack", "/result", "/chat", "/shutdown"):
-                    self._error(405, "METHOD_NOT_ALLOWED", f"{method} is not allowed for {path}", encoding=self._encoding())
+                              "/poll", "/ack", "/result", "/chat", "/shutdown", "/chat/new") \
+                        or path.startswith("/chat/sessions"):
+                    self._error(405, "METHOD_NOT_ALLOWED", f"{method} is not allowed for {path}",
+                                encoding=self._encoding())
                 else:
                     self._error(404, "NOT_FOUND", "endpoint not found", encoding=self._encoding())
             except HttpError as exc:
@@ -1224,6 +1702,8 @@ def _make_handler(daemon: Dsh98Daemon):
                 self._error(exc.http_status, exc.code, exc.message, retry_after=exc.retry_after,
                              encoding=self._encoding())
             except TaskError as exc:
+                self._error(exc.http_status, exc.code, exc.message, encoding=self._encoding())
+            except SessionError as exc:
                 self._error(exc.http_status, exc.code, exc.message, encoding=self._encoding())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1347,6 +1827,63 @@ def _make_handler(daemon: Dsh98Daemon):
             task = daemon.tasks.report(device["device_id"], task_id, status, result=result, error=error)
             self._json(200, {"ok": True, "task": task, "server_time": sec.utc_iso()})
 
+        # -- v1.2.0 conversation sessions (device side, GBK) ---------------
+        def _handle_chat_new(self) -> None:
+            device = self._device()
+            self._json_body()  # optional body
+            session = daemon.sessions.create(device["device_id"])
+            self._json(200, {
+                "ok": True,
+                "session_id": session["session_id"],
+                "title": session["title"],
+                "turn_count": 0,
+                "message": "已开启新对话",
+                "server_time": sec.utc_iso(),
+            })
+
+        def _handle_session_list(self) -> None:
+            device = self._device()
+            sessions = daemon.sessions.list_sessions(device["device_id"])
+            active = next((item["session_id"] for item in sessions if item["is_active"]), "")
+            self._json(200, {
+                "ok": True,
+                "device_id": device["device_id"],
+                "active_session_id": active,
+                "sessions": sessions,
+                "server_time": sec.utc_iso(),
+            })
+
+        def _handle_session_activate(self, path: str) -> None:
+            device = self._device()
+            self._json_body()  # optional body
+            match = re.fullmatch(r"/chat/sessions/([^/]+)/activate", path)
+            session_id = unquote(match.group(1)) if match else ""
+            if not valid_session_id(session_id):
+                raise HttpError("SESSION_ID_INVALID", "session_id has an illegal format", http_status=400)
+            session = daemon.sessions.activate(device["device_id"], session_id)
+            self._json(200, {
+                "ok": True,
+                "session_id": session["session_id"],
+                "title": session.get("title") or "新对话",
+                "turn_count": int(session.get("turn_count") or 0),
+                "message": "已切换会话",
+                "server_time": sec.utc_iso(),
+            })
+
+        def _handle_session_transcript(self, method: str, path: str) -> None:
+            device = self._device()
+            match = re.fullmatch(r"/chat/sessions/([^/]+)", path)
+            session_id = unquote(match.group(1)) if match else ""
+            if not valid_session_id(session_id):
+                raise HttpError("SESSION_ID_INVALID", "session_id has an illegal format", http_status=400)
+            session = daemon.sessions.get(session_id, device_id=device["device_id"])
+            text = daemon.sessions.transcript(session_id, device_id=device["device_id"])
+            self._text_gbk(200, text, headers={
+                "X-Session-Id": session_id,
+                "X-Session-Turns": str(int(session.get("turn_count") or 0)),
+                "X-Session-Updated-At": str(session.get("updated_at") or ""),
+            })
+
         def _handle_chat(self) -> None:
             device = self._device()
             body = self._json_body()
@@ -1355,21 +1892,40 @@ def _make_handler(daemon: Dsh98Daemon):
                 raise HttpError("TEXT_REQUIRED", "text is required", http_status=400)
             if len(text) > sec.MAX_CHAT_CHARS:
                 raise HttpError("TEXT_TOO_LONG", f"text exceeds {sec.MAX_CHAT_CHARS} characters", http_status=400)
-            session_id = body.get("session_id")
-            if session_id is not None and not isinstance(session_id, str):
-                raise HttpError("SESSION_INVALID", "session_id must be a string", http_status=400)
+            requested_session = body.get("session_id")
+            if requested_session is not None:
+                if not isinstance(requested_session, str) or not valid_session_id(requested_session):
+                    raise HttpError("SESSION_ID_INVALID", "session_id has an illegal format", http_status=400)
             device_snapshot = body.get("device_snapshot")
             if device_snapshot is not None and not isinstance(device_snapshot, dict):
                 raise HttpError("DEVICE_SNAPSHOT_INVALID", "device_snapshot must be an object",
                                 http_status=400)
-            reply, backend = daemon.chat_reply(text, session_id=session_id,
-                                              device_id=device["device_id"],
-                                              device_snapshot=device_snapshot)
+            device_id = device["device_id"]
+            if requested_session:
+                session = daemon.sessions.activate(device_id, requested_session)
+            else:
+                session = daemon.sessions.ensure_active(device_id, first_text=text)
+            session_id = session["session_id"]
+            # Only the latest user message gets the live snapshot: the bridge
+            # receives it separately, while history is plain text with no
+            # stale snapshots attached.
+            history = daemon.sessions.history(session_id, device_id=device_id)
+            reply, backend, tools = daemon.chat_reply(
+                text, session_id=session_id, device_id=device_id,
+                device_snapshot=device_snapshot, history=history,
+            )
+            session = daemon.sessions.append_turn(
+                device_id, session_id, text, reply, tools=tools,
+            )
             self._json(200, {
                 "ok": True,
                 "reply": reply,
                 "backend": backend,
-                "device_id": device["device_id"],
+                "device_id": device_id,
+                "session_id": session_id,
+                "title": session.get("title") or "新对话",
+                "turn_count": int(session.get("turn_count") or 0),
+                "tool_calls": tools,
                 "server_time": sec.utc_iso(),
             })
 
@@ -1393,6 +1949,7 @@ def _make_handler(daemon: Dsh98Daemon):
                     "uptime": round(time.time() - daemon.started_at, 3),
                     "devices": daemon.security.count(),
                     "tasks": daemon.tasks.counts(),
+                    "sessions": daemon.sessions.count(),
                     "pairing": daemon.security.pairing_status(),
                 }, encoding="utf-8")
                 return
@@ -1485,6 +2042,66 @@ def _make_handler(daemon: Dsh98Daemon):
                 task = daemon.tasks.cancel(m.group(1), reason="cancelled by IPC")
                 self._json(200, {"ok": True, "task": task}, encoding="utf-8")
                 return
+            if method == "GET" and path == "/ipc/sessions":
+                query = parse_qs(urlsplit(self.path).query)
+                device_id = query.get("device_id", [None])[0] or None
+                rows = daemon.sessions.list_sessions(device_id)
+                self._json(200, {
+                    "ok": True,
+                    "device_id": device_id,
+                    "sessions": rows,
+                    "count": len(rows),
+                }, encoding="utf-8")
+                return
+            if method == "POST" and path == "/ipc/sessions":
+                body = self._json_body(encoding="utf-8")
+                device_id = body.get("device_id")
+                if not isinstance(device_id, str) or not device_id:
+                    raise HttpError("DEVICE_ID_REQUIRED", "device_id is required", http_status=400)
+                device = daemon.security.get_device(device_id)
+                if not device or device.get("revoked_at"):
+                    raise HttpError("DEVICE_UNKNOWN", "device not found or revoked", http_status=404)
+                action = str(body.get("action") or "").strip().lower()
+                session_id = body.get("session_id")
+                if action and action not in ("new", "activate", "switch"):
+                    raise HttpError("SESSION_ACTION_INVALID", f"unknown session action {action!r}",
+                                    http_status=400)
+                if action in ("activate", "switch") or (not action and isinstance(session_id, str) and session_id):
+                    if not isinstance(session_id, str) or not valid_session_id(session_id):
+                        raise HttpError("SESSION_ID_INVALID", "session_id has an illegal format",
+                                        http_status=400)
+                    session = daemon.sessions.activate(device_id, session_id)
+                else:
+                    session = daemon.sessions.create(device_id, title=body.get("title"), activate=True)
+                self._json(200, {
+                    "ok": True,
+                    "session": session,
+                    "session_id": session["session_id"],
+                    "active_session_id": session["session_id"],
+                }, encoding="utf-8")
+                return
+            m = re.fullmatch(r"/ipc/sessions/([^/]+)", path)
+            if m:
+                session_id = unquote(m.group(1))
+                if not valid_session_id(session_id):
+                    raise HttpError("SESSION_ID_INVALID", "session_id has an illegal format", http_status=400)
+                if method == "GET":
+                    session = daemon.sessions.get(session_id)
+                    self._json(200, {
+                        "ok": True,
+                        "session": session,
+                        "text": daemon.sessions.transcript(session_id),
+                    }, encoding="utf-8")
+                    return
+                if method == "PATCH":
+                    body = self._json_body(encoding="utf-8")
+                    session = daemon.sessions.rename(session_id, body.get("title"))
+                    self._json(200, {"ok": True, "session": session}, encoding="utf-8")
+                    return
+                if method == "DELETE":
+                    daemon.sessions.delete(session_id)
+                    self._json(200, {"ok": True, "deleted": True, "session_id": session_id}, encoding="utf-8")
+                    return
             raise HttpError("IPC_NOT_FOUND", "IPC endpoint not found", http_status=404)
 
         # -- HTML / download ----------------------------------------------

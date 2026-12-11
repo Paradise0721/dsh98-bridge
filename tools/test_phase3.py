@@ -19,6 +19,9 @@ Runtime checks (real daemon on ephemeral ports, chat backend "echo")
     * sys.info, diag.snapshot, fs.list, fs.read, chat, file.download tasks
     * persisted device token reuse, offline queueing and the cancel path
     * UDP DISCOVER_DSH98_HOST auto discovery
+    * v1.2.0 隐藏敏感信息: the real GUI checkbox masks the host/pairing-code
+      controls, status, log, task list and both pagers (session + archive),
+      while the on-disk transcripts stay raw; unchecking restores everything
 
 The production GUI binary is never launched (it would open a window and block
 a headless CLI); its protocol layer is exercised through the harness build.
@@ -630,6 +633,53 @@ def test_source_static() -> str:
     check("DSH98_VIEWER_CLASS" in code and "IDC_VIEWER_NEXT" in code,
           "the reader window exposes prev/next controls")
 
+    # --- v1.2.0: new conversation, archive dialog, session transcript ----
+    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.2\.0"', code) is not None,
+          "client version constant is 1.2.0")
+    check("1.1.0" not in code and "1.1.0.0" not in resource_text,
+          "no stale 1.1.0 version string remains")
+    check("IDC_NEWCHAT" in code and "IDC_ARCHIVE" in code
+          and '"新建对话"' in text and '"历史归档"' in text,
+          "the bottom control area exposes 新建对话 and 历史归档 buttons")
+    check('"/chat/new"' in text and '"/chat/sessions"' in text
+          and "/chat/sessions/%s/activate" in text and "/chat/sessions/%s" in text,
+          "the client calls POST /chat/new, GET /chat/sessions and activate/transcript endpoints")
+    check("session_append_turn" in code and "session_" in text,
+          "completed turns are appended to inbox\\session_<id>.txt")
+    check('"archive_%s.txt"' in text and '"%s.part"' in text and "MoveFileA" in code,
+          "archives are written through .part + MoveFileA into inbox\\archive_<id>.txt")
+    check("archive_dialog_run" in code and "IDC_ARCHIVE_LIST" in code
+          and "IDC_ARCHIVE_VIEW" in code and "IDC_ARCHIVE_ACTIVATE" in code,
+          "历史归档 opens a native modal dialog with 查看归档/切换继续/关闭")
+    check("EnableWindow" in code, "the archive dialog disables its owner while modal")
+    check("DSH98_WM_ARCHIVE_LIST" in code and "DSH98_WM_ARCHIVE_OPEN" in code,
+          "worker results return to the UI thread through WM_APP messages")
+    check("open_viewer" in code and "session_" in code and "chat_inbox_latest" in code,
+          "查看全文 prefers the continuous session transcript with a chat_*.txt fallback")
+    check("1,2,0,0" in resource_text and "1.2.0.0" in resource_text,
+          "client/dsh98.rc carries version 1.2.0.0")
+
+    # --- v1.2.0 demo/redaction mode --------------------------------------
+    check("IDC_HIDE" in code and '"隐藏敏感信息"' in text and "BS_AUTOCHECKBOX" in code,
+          "the client exposes a native 隐藏敏感信息 auto-checkbox")
+    check("redact_sensitive_text" in code and "hide_sensitive" in code,
+          "client text redaction is implemented as redact_sensitive_text()")
+    for marker in ("[IP已隐藏]", "dev-****", "[设备名已隐藏]",
+                   "[TOKEN已隐藏]", "C:\\\\Users\\\\***\\\\", "******"):
+        check(marker in text, f"redaction replacement marker present: {marker}")
+    check("EM_SETPASSWORDCHAR" in code and "EM_SETREADONLY" in code,
+          "hidden mode masks the pairing code and makes the host edit read-only")
+    check("viewer_apply_hide_mode" in code and "display_hidden" in code,
+          "the pager keeps a redacted display buffer and can re-render on toggle")
+    check("redact_match_key_token" in code and "redact_match_known_token" in code
+          and "redact_match_token" not in code,
+          "tokens are masked only by known credential or sensitive-key context")
+    check("0.0.0.0" in text and "255.255.255.255" in text and "127.0.0.1" in text
+          and "redact_ipv4_exempt" in code,
+          "the client exempts 127.0.0.1, 0.0.0.0 and 255.255.255.255 from IP masking")
+    check('"hide_sensitive=%d"' in text or "hide_sensitive=%d" in text,
+          "hide_sensitive is persisted in dsh98_client.ini")
+
     verify_source = (REPO / "tools" / "verify_win98.c").read_bytes().decode("gbk")
     verify_code = strip_c_comments(verify_source)
     check("LOWORD(osvi.dwBuildNumber)" in verify_code,
@@ -782,6 +832,77 @@ def gui_click(hwnd: int, control_id: int) -> None:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
     user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0111, control_id, 0)  # WM_COMMAND, BN_CLICKED=0
+
+
+def gui_checkbox_state(hwnd: int) -> int:
+    """BM_GETCHECK for a Win32 checkbox."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    return int(user32.SendMessageW(ctypes.c_void_p(hwnd), 0x00F0, 0, None))
+
+
+def gui_checkbox_click(hwnd: int) -> None:
+    """BM_CLICK: toggle an auto-checkbox and notify its parent."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x00F5, 0, None)
+
+
+def gui_password_char(hwnd: int) -> int:
+    """EM_GETPASSWORDCHAR (0 when the edit shows plain text)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    return int(user32.SendMessageW(ctypes.c_void_p(hwnd), 0x00D2, 0, None))
+
+
+def gui_edit_readonly(hwnd: int) -> bool:
+    """Check ES_READONLY on an edit control across processes."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    style = int(user32.GetWindowLongW(ctypes.c_void_p(hwnd), -16))  # GWL_STYLE
+    return bool(style & 0x0800)  # ES_READONLY
+
+
+def gui_list_count(hwnd: int) -> int:
+    """LB_GETCOUNT for a Win32 LISTBOX."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    return int(user32.SendMessageW(ctypes.c_void_p(hwnd), 0x018B, 0, None))
+
+
+def gui_list_select(hwnd: int, index: int) -> None:
+    """LB_SETCURSEL for a Win32 LISTBOX."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0186, index, None)
+
+
+def gui_list_item(hwnd: int, index: int, max_chars: int = 512) -> str:
+    """LB_GETTEXT for a Win32 LISTBOX (marshalled across processes)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    buffer = ctypes.create_unicode_buffer(max(1, max_chars))
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0189, index,
+                        ctypes.cast(buffer, ctypes.c_void_p))
+    return buffer.value
+
+
+def daemon_ipc(manager: DaemonManager, port: int, method: str, path: str,
+               payload: Any = None) -> dict[str, Any]:
+    return manager.ipc_request(method, path, payload=payload, port=port, timeout=10)
 
 
 def test_gui_smoke() -> None:
@@ -1184,25 +1305,53 @@ def test_end_to_end() -> None:
             check(chat_file is not None and chat_file.name in log_after_spill,
                   "the notice names the saved file")
 
+            # ---- v1.2.0: the continuous session transcript ---------------
+            session_rows = daemon_ipc(
+                manager, port, "GET",
+                f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            active_row = next((row for row in session_rows if row.get("is_active")), None)
+            check(active_row is not None, "daemon reports an active session for the GUI device")
+            active_session_id = str((active_row or {}).get("session_id") or "")
+            check(re.fullmatch(r"sess-[A-Za-z0-9_-]{4,48}", active_session_id) is not None,
+                  "the active session id matches the strict sess- pattern")
+            session_file = GUI_INBOX / f"session_{active_session_id}.txt"
+            check(wait_until(lambda: session_file.is_file()
+                             and expected_bytes in session_file.read_bytes(),
+                             timeout=30, interval=0.3),
+                  "every processed chat turn is appended to inbox\\session_<id>.txt")
+            session_bytes = session_file.read_bytes() if session_file.is_file() else b""
+            check(b"\r\n" in session_bytes and b"DSH" in session_bytes
+                  and "我".encode("gbk") in session_bytes,
+                  "the session transcript is GBK + CRLF and labels 我/DSH")
+            check(session_bytes.replace(b"\r\n", b"").count(b"\n") == 0
+                  and session_bytes.replace(b"\r\n", b"").count(b"\r") == 0,
+                  "the session transcript contains no bare LF/CR")
+
             # ---- paged reader: 16 KB per page, GBK/CRLF aligned -----------
             gui_click(window or 0, 1019)  # 查看全文
             viewer = find_client_window(gui_process.pid, "DSH-98 查看全文", timeout=20)
             check(viewer is not None, "查看全文 opens the paged reader window")
             viewer_edit = gui_child_control(viewer or 0, 2001)
             check(viewer_edit is not None, "the reader exposes its text control")
+            viewer_status = gui_control_text(gui_child_control(viewer or 0, 2005) or 0, 256)
+            check(f"共 {len(session_bytes)} 字节" in viewer_status,
+                  "查看全文 loads the continuous session transcript (not only the last spill file)")
             pages: list[bytes] = []
             page_bytes = gui_control_text(viewer_edit or 0, 20000).encode("gbk")
             pages.append(page_bytes)
             check(len(page_bytes) > 0, "the reader renders the first page")
-            for _ in range(1, 12):
-                if sum(len(part) for part in pages) >= len(file_bytes):
+            for _ in range(1, 24):
+                if sum(len(part) for part in pages) >= len(session_bytes):
                     break
                 gui_click(viewer or 0, 2003)  # 下一页
                 time.sleep(0.3)
                 pages.append(gui_control_text(viewer_edit or 0, 20000).encode("gbk"))
-            check(len(pages) > 1, "the reply really spans multiple 16 KB pages")
+            check(len(pages) > 1, "the continuous session really spans multiple 16 KB pages")
             check(all(len(part) <= 16384 for part in pages),
                   "every page is at most 16 KB")
+            check(sum(len(part) for part in pages) >= len(session_bytes),
+                  "every byte of the continuous session is reachable through the pager")
 
             def ends_on_complete_char(page: bytes) -> bool:
                 """Walk whole GBK pairs from an aligned page start."""
@@ -1222,8 +1371,8 @@ def test_end_to_end() -> None:
                       "a page boundary never splits a GBK double-byte character")
                 check(not (left.endswith(b"\r") and right.startswith(b"\n")),
                       "a page boundary never splits a CRLF pair")
-            check(b"".join(pages) == file_bytes,
-                  "all pages concatenate back to the complete spilled reply")
+            check(b"".join(pages) == session_bytes,
+                  "all pages concatenate back to the complete session transcript")
             user32.PostMessageW(ctypes.c_void_p(viewer), 0x0010, 0, 0)  # WM_CLOSE
             time.sleep(0.3)
 
@@ -1256,12 +1405,301 @@ def test_end_to_end() -> None:
             chat_box = control_box(chat_edit or 0)
             send_box = control_box(send_button or 0)
             log_box = control_box(log_edit or 0)
+            newchat_button = gui_child_control(window or 0, 1020)
+            archive_button = gui_child_control(window or 0, 1021)
+            check(newchat_button is not None and archive_button is not None,
+                  "the 新建对话 / 历史归档 buttons exist in the main window")
+            newchat_box = control_box(newchat_button or 0)
+            archive_box = control_box(archive_button or 0)
             check(chat_box[1] >= 0 and chat_box[1] + chat_box[3] <= client_rect.bottom,
                   f"640x460 下聊天输入框完整位于窗口内 ({chat_box}, client={client_rect.bottom})")
             check(send_box[1] >= 0 and send_box[1] + send_box[3] <= client_rect.bottom,
                   f"640x460 下发送按钮完整位于窗口内 ({send_box})")
+            check(newchat_box[1] >= 0 and newchat_box[1] + newchat_box[3] <= client_rect.bottom,
+                  f"640x460 下新建对话按钮完整位于窗口内 ({newchat_box})")
+            check(archive_box[1] >= 0 and archive_box[1] + archive_box[3] <= client_rect.bottom,
+                  f"640x460 下历史归档按钮完整位于窗口内 ({archive_box})")
+            check(newchat_box[1] + newchat_box[3] <= chat_box[1]
+                  and archive_box[1] + archive_box[3] <= chat_box[1],
+                  "the new-chat/archive row sits entirely above the bottom input row")
             check(log_box[1] + log_box[3] <= chat_box[1],
                   f"640x460 下运行日志不与输入行重叠 (log_bottom={log_box[1] + log_box[3]}, chat_top={chat_box[1]})")
+
+            # ---- v1.2.0: new chat resets the active transcript ------------
+            section("v1.2.0: 新建对话 resets the session and 历史归档 reads it back")
+            old_session_file = GUI_INBOX / f"session_{active_session_id}.txt"
+            check(old_session_file.is_file(), "the previous session transcript exists on disk")
+            gui_click(window or 0, 1020)  # 新建对话
+            check(wait_until(lambda: "--- 已开启新对话 (sess-" in gui_control_text(log_edit or 0, 65536),
+                             timeout=30, interval=0.3),
+                  "新建对话 prints the new session marker and clears the main log")
+            rows_after_new = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            new_active_row = next((row for row in rows_after_new if row.get("is_active")), None)
+            new_session_id = str((new_active_row or {}).get("session_id") or "")
+            check(bool(new_session_id) and new_session_id != active_session_id,
+                  "新建对话 created and activated a different session")
+            old_row_after_new = next((row for row in rows_after_new
+                                      if row.get("session_id") == active_session_id), None)
+            check(old_row_after_new is not None and old_row_after_new.get("archived") is True,
+                  "新建对话 archives the previous session")
+            new_session_file = GUI_INBOX / f"session_{new_session_id}.txt"
+            check(not new_session_file.exists() or new_session_file.stat().st_size == 0,
+                  "新建对话 resets the new session's on-disk transcript")
+
+            gui_set_control_text(chat_edit or 0, "新对话后的消息")
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: new_session_file.is_file()
+                             and "ECHO: 新对话后的消息".encode("gbk") in new_session_file.read_bytes(),
+                             timeout=45, interval=0.3),
+                  "replies after 新建对话 are appended to session_<new id>.txt")
+
+            # ---- 历史归档 dialog: list + view the archived transcript -----
+            gui_click(window or 0, 1021)  # 历史归档
+            archive_dialog = find_client_window(gui_process.pid, "DSH-98 历史归档", timeout=20)
+            check(archive_dialog is not None, "历史归档 opens the native modal archive dialog")
+            archive_list = gui_child_control(archive_dialog or 0, 2101)
+            check(archive_list is not None and gui_list_count(archive_list or 0) >= 2,
+                  "the archive dialog lists the session history in a LISTBOX")
+            rows_for_dialog = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            old_index = next((index for index, row in enumerate(rows_for_dialog)
+                              if row.get("session_id") == active_session_id), 0)
+            gui_list_select(archive_list or 0, old_index)
+            gui_click(archive_dialog or 0, 2102)  # 查看归档
+            archive_viewer = find_client_window(gui_process.pid, "DSH-98 查看全文", timeout=25)
+            check(archive_viewer is not None, "查看归档 opens the reused 16 KB pager")
+            archive_file = GUI_INBOX / f"archive_{active_session_id}.txt"
+            check(wait_until(lambda: archive_file.is_file() and archive_file.stat().st_size > 0,
+                             timeout=25, interval=0.3),
+                  "查看归档 saves the GBK transcript to inbox\\archive_<id>.txt")
+            expected_archive = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions/{active_session_id}",
+            ).get("text", "").encode("gbk", errors="replace")
+            actual_archive = archive_file.read_bytes() if archive_file.is_file() else b""
+            check(actual_archive == expected_archive,
+                  "the archive file is byte-identical to the daemon's GBK transcript")
+            check(expected_text.encode("gbk") in actual_archive,
+                  "the archived session contains the earlier long reply")
+            archive_status = gui_control_text(
+                gui_child_control(archive_viewer or 0, 2005) or 0, 256)
+            check(f"共 {len(actual_archive)} 字节" in archive_status,
+                  "the pager reports the archive's exact byte count")
+            user32.PostMessageW(ctypes.c_void_p(archive_viewer), 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.3)
+
+            # ---- 切换继续 re-activates the archived session ---------------
+            user32.PostMessageW(ctypes.c_void_p(window), 0x0111, 1021, 0)  # 历史归档
+            archive_dialog = find_client_window(gui_process.pid, "DSH-98 历史归档", timeout=20)
+            check(archive_dialog is not None, "历史归档 can be reopened for 切换继续")
+            archive_list = gui_child_control(archive_dialog or 0, 2101)
+            gui_list_select(archive_list or 0, old_index)
+            gui_click(archive_dialog or 0, 2103)  # 切换继续
+            check(wait_until(lambda: f"--- 已切换对话 ({active_session_id})"
+                             in gui_control_text(log_edit or 0, 65536),
+                             timeout=30, interval=0.3),
+                  "切换继续 prints the switched-session marker")
+            rows_after_switch = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            switched_active = next((row for row in rows_after_switch if row.get("is_active")), None)
+            check(str((switched_active or {}).get("session_id") or "") == active_session_id,
+                  "切换继续 makes the archived session active again on the daemon")
+            before_switch_bytes = old_session_file.read_bytes()
+            gui_set_control_text(chat_edit or 0, "切换后的消息")
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: old_session_file.is_file()
+                             and len(old_session_file.read_bytes()) > len(before_switch_bytes)
+                             and "ECHO: 切换后的消息".encode("gbk") in old_session_file.read_bytes(),
+                             timeout=45, interval=0.3),
+                  "replies after 切换继续 append to the original session transcript")
+
+            # ---- v1.2.0 demo/redaction mode ---------------------------
+            section("v1.2.0 隐藏敏感信息: controls, log, pager and archive are redacted")
+            hide_box = gui_child_control(window or 0, 1022)
+            check(hide_box is not None, "the main window exposes the 隐藏敏感信息 checkbox")
+            check(gui_checkbox_state(hide_box or 0) == 0, "redaction mode starts unchecked")
+            real_host = gui_control_text(host_edit or 0)
+            secret_ip = "192.168.1.77"
+            secret_token = "a" * 64
+            secret_sha = "c" * 64
+            secret_code = "654321"
+            secret_path = "C:\\Users\\alice\\secret.txt"
+            sensitive_text = (
+                f"敏感测试 IP {secret_ip} 通配 0.0.0.0 广播 255.255.255.255 "
+                f"本机 127.0.0.1 名称 WIN98-GUI 标识 {gui_device['device_id']} "
+                f"路径 {secret_path} token={secret_token} sha256={secret_sha} "
+                f"配对码 {secret_code}"
+            )
+            gui_set_control_text(chat_edit or 0, sensitive_text)
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: secret_ip in gui_control_text(log_edit or 0, 100000),
+                             timeout=45, interval=0.3),
+                  "the sensitive chat turn is visible before redaction is enabled")
+            check(wait_until(lambda: old_session_file.is_file()
+                             and sensitive_text.encode("gbk") in old_session_file.read_bytes(),
+                             timeout=30, interval=0.3),
+                  "the on-disk session transcript keeps the raw text")
+
+            gui_checkbox_click(hide_box or 0)
+            check(gui_checkbox_state(hide_box or 0) == 1, "the checkbox toggles to checked")
+            check(wait_until(lambda: gui_control_text(host_edit or 0) == "[IP已隐藏]",
+                             timeout=15, interval=0.2),
+                  "hidden mode masks the host edit as [IP已隐藏]")
+            check(gui_edit_readonly(host_edit or 0),
+                  "the masked host edit is read-only (no mask can be saved as an IP)")
+            check(gui_password_char(code_edit or 0) == ord('*'),
+                  "hidden mode masks the pairing-code edit with ES_PASSWORD")
+            hidden_log = gui_control_text(log_edit or 0, 100000)
+            status_text = gui_control_text(gui_child_control(window or 0, 1012) or 0, 512)
+            secrets = (secret_ip, gui_device["device_id"], "WIN98-GUI", "alice",
+                       secret_token, secret_code)
+            check(all(secret not in hidden_log for secret in secrets),
+                  "the running log contains no IP, device id/name, user path, token or pairing code")
+            check(secret_sha in hidden_log,
+                  "a normal SHA-256 checksum survives redaction")
+            check("0.0.0.0" in hidden_log and "255.255.255.255" in hidden_log
+                  and "127.0.0.1" in hidden_log,
+                  "the log keeps the exempt wildcard/broadcast/loopback IPs")
+            check("****[TOKEN已隐藏]****[TOKEN已隐藏]" not in hidden_log
+                  and "[设备名已隐藏][设备名已隐藏]" not in hidden_log,
+                  "redaction markers are not nested (idempotent)")
+            check(all(secret not in status_text for secret in (secret_ip, gui_device["device_id"])),
+                  "the status bar contains no real IP or device id")
+            check("dev-****" in status_text,
+                  "the status bar shows the masked device id while hidden")
+            for marker in ("***.***.***.***", "dev-****", "[设备名已隐藏]",
+                           "C:\\Users\\***\\", "****[TOKEN已隐藏]****", "******"):
+                check(marker in hidden_log or marker in status_text,
+                      f"hidden log/status shows the expected mask: {marker}")
+            gui_config_text = gui_config.read_text(encoding="latin-1", errors="replace")
+            check("hide_sensitive=1" in gui_config_text,
+                  "hide_sensitive=1 is persisted in dsh98_client.ini")
+            check(f"host={real_host}" in gui_config_text,
+                  "the ini keeps the real host while the UI shows the mask")
+
+            gui_click(window or 0, 1019)  # 查看全文
+            hidden_viewer = find_client_window(gui_process.pid, "DSH-98 查看全文", timeout=20)
+            check(hidden_viewer is not None, "the pager opens while redaction is active")
+            hidden_edit = gui_child_control(hidden_viewer or 0, 2001)
+            hidden_pages: list[bytes] = []
+            for page_index in range(0, 30):
+                if page_index > 0:
+                    gui_click(hidden_viewer or 0, 2003)  # 下一页
+                    time.sleep(0.2)
+                hidden_pages.append(gui_control_text(hidden_edit or 0, 20000).encode("gbk"))
+            hidden_text = b"".join(hidden_pages).decode("gbk", errors="replace")
+            check(all(secret not in hidden_text for secret in secrets),
+                  "no pager page leaks IP, device id/name, user path, token or pairing code")
+            check("***.***.***.***" in hidden_text and "dev-****" in hidden_text
+                  and "[设备名已隐藏]" in hidden_text and "C:\\Users\\***\\" in hidden_text,
+                  "the pager shows the redaction markers instead of raw values")
+            check(secret_sha in hidden_text,
+                  "the pager keeps a normal SHA-256 checksum unmasked")
+            check("0.0.0.0" in hidden_text and "255.255.255.255" in hidden_text
+                  and "127.0.0.1" in hidden_text,
+                  "the pager keeps the exempt wildcard/broadcast/loopback IPs")
+            check(sensitive_text.encode("gbk") in old_session_file.read_bytes(),
+                  "the raw session file remains unchanged on disk")
+            user32.PostMessageW(ctypes.c_void_p(hidden_viewer), 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.3)
+
+            gui_checkbox_click(hide_box or 0)
+            check(wait_until(lambda: gui_checkbox_state(hide_box or 0) == 0
+                             and gui_control_text(host_edit or 0) == real_host,
+                             timeout=15, interval=0.2),
+                  "unchecking restores the real host in the edit box")
+            check(not gui_edit_readonly(host_edit or 0) and gui_password_char(code_edit or 0) == 0,
+                  "unchecking restores the host edit and plain pairing-code style")
+            check(wait_until(lambda: secret_ip in gui_control_text(log_edit or 0, 100000),
+                             timeout=20, interval=0.2),
+                  "unchecking restores the raw text in the running log")
+            gui_config_text = gui_config.read_text(encoding="latin-1", errors="replace")
+            check("hide_sensitive=0" in gui_config_text,
+                  "hide_sensitive=0 is persisted after unchecking")
+
+            # ---- hidden archive browser and its pager -----------------
+            renamed_title = f"敏感 {secret_ip} C:\\Users\\alice\\x"
+            daemon_ipc(manager, port, "PATCH", f"/ipc/sessions/{active_session_id}",
+                       {"title": renamed_title})
+            gui_checkbox_click(hide_box or 0)
+            check(wait_until(lambda: gui_checkbox_state(hide_box or 0) == 1,
+                             timeout=15, interval=0.2),
+                  "redaction can be re-enabled for the archive browser")
+            gui_click(window or 0, 1021)  # 历史归档
+            hidden_dialog = find_client_window(gui_process.pid, "DSH-98 历史归档", timeout=20)
+            check(hidden_dialog is not None, "the archive dialog opens in redaction mode")
+            hidden_list = gui_child_control(hidden_dialog or 0, 2101)
+            check(hidden_list is not None and gui_list_count(hidden_list or 0) >= 1,
+                  "the archive LISTBOX is populated while hidden")
+            rows_for_hidden = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            hidden_index = next((index for index, row in enumerate(rows_for_hidden)
+                                 if row.get("session_id") == active_session_id), 0)
+            hidden_items = [gui_list_item(hidden_list or 0, index)
+                            for index in range(gui_list_count(hidden_list or 0))]
+            check(all(secret_ip not in item and "alice" not in item for item in hidden_items),
+                  "archive list rows do not leak the sensitive title")
+            gui_list_select(hidden_list or 0, hidden_index)
+            gui_click(hidden_dialog or 0, 2102)  # 查看归档
+            hidden_archive_viewer = find_client_window(gui_process.pid, "DSH-98 查看全文",
+                                                       timeout=25)
+            check(hidden_archive_viewer is not None, "查看归档 opens the pager while hidden")
+            archive_path = GUI_INBOX / f"archive_{active_session_id}.txt"
+            check(wait_until(lambda: archive_path.is_file() and archive_path.stat().st_size > 0,
+                             timeout=25, interval=0.3),
+                  "the archive is written to inbox\\archive_<id>.txt")
+            archive_edit = gui_child_control(hidden_archive_viewer or 0, 2001)
+            archive_pages: list[bytes] = []
+            for page_index in range(0, 30):
+                if page_index > 0:
+                    gui_click(hidden_archive_viewer or 0, 2003)
+                    time.sleep(0.2)
+                archive_pages.append(gui_control_text(archive_edit or 0, 20000).encode("gbk"))
+            archive_text = b"".join(archive_pages).decode("gbk", errors="replace")
+            check(all(secret not in archive_text for secret in secrets),
+                  "no archive page leaks the sensitive values")
+            check(secret_sha in archive_text,
+                  "the archive pager keeps a normal SHA-256 checksum unmasked")
+            check("0.0.0.0" in archive_text and "255.255.255.255" in archive_text
+                  and "127.0.0.1" in archive_text,
+                  "the archive pager keeps the exempt wildcard/broadcast/loopback IPs")
+            check(secret_ip.encode("gbk") in archive_path.read_bytes()
+                  and sensitive_text.encode("gbk") in archive_path.read_bytes(),
+                  "the archive file itself keeps the raw GBK transcript")
+            user32.PostMessageW(ctypes.c_void_p(hidden_archive_viewer), 0x0010, 0, 0)
+            time.sleep(0.3)
+            gui_checkbox_click(hide_box or 0)
+            check(wait_until(lambda: gui_checkbox_state(hide_box or 0) == 0,
+                             timeout=15, interval=0.2),
+                  "redaction can be switched off again after the archive check")
+
+            # ---- active session deletion: local archive stays independent --
+            archive_before_delete = archive_path.read_bytes()
+            deleted = daemon_ipc(
+                manager, port, "DELETE", f"/ipc/sessions/{active_session_id}")
+            check(deleted.get("ok") is True and deleted.get("deleted") is True,
+                  "the daemon deletes the client's active session through IPC")
+            check(archive_path.is_file()
+                  and archive_path.read_bytes() == archive_before_delete,
+                  "server-side session deletion never removes the local inbox archive")
+            gui_set_control_text(chat_edit or 0, "删除会话后继续")
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: "ECHO: 删除会话后继续"
+                             in gui_control_text(log_edit or 0, 100000),
+                             timeout=45, interval=0.3),
+                  "the client continues chatting after its active session was deleted")
+            rows_after_delete = daemon_ipc(
+                manager, port, "GET", f"/ipc/sessions?device_id={gui_device['device_id']}",
+            ).get("sessions", [])
+            replacement_active = next((row for row in rows_after_delete
+                                       if row.get("is_active")), None)
+            check(replacement_active is not None
+                  and replacement_active.get("session_id") != active_session_id,
+                  "the daemon auto-created a replacement active session after deletion")
 
             user32.PostMessageW(ctypes.c_void_p(window), 0x0010, 0, 0)  # WM_CLOSE
             check(gui_process.wait(timeout=25) == 0, "GUI closes cleanly after discovery pairing")

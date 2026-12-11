@@ -20,11 +20,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
 import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
@@ -369,6 +371,7 @@ def test_integration() -> None:
         health = json_body(body, "utf-8")
         check(code == 200 and health["pid"] == status.pid and health["instance_id"] == status.instance_id,
               "GET /health reports the live singleton pid/instance")
+        check(health.get("version") == "1.2.0", "daemon /health reports version 1.2.0")
 
         # -- IPC auth / health ------------------------------------------
         code, headers, body = http(port, "POST", "/shutdown", payload={}, timeout=5)
@@ -698,12 +701,608 @@ def core_pid_alive(pid: Optional[int]) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# v1.2.0: conversation session engine
+# ---------------------------------------------------------------------------
+class FakeNativeBridge:
+    """Loopback HTTP bridge that records every daemon /chat request."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802 - stdlib
+                if self.path != "/chat":
+                    self.send_error(404)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                payload = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
+                outer.records.append(payload)
+                text = str(payload.get("text", ""))
+                tools = ["retro_status", "retro_exec"] if "工具" in text else []
+                reply_text = f"BRIDGE-{len(outer.records)}: {text}"
+                if "表情" in text:
+                    reply_text += " 😀"
+                body = json.dumps({
+                    "ok": True,
+                    "reply": reply_text,
+                    "provider": "fake",
+                    "model": "fake",
+                    "tools": tools,
+                }, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self) -> "FakeNativeBridge":
+        self.thread.start()
+        return self
+
+    def port(self) -> int:
+        return int(self.server.server_address[1])
+
+    def close(self) -> None:
+        try:
+            self.server.shutdown()
+        except Exception:
+            pass
+        try:
+            self.server.server_close()
+        except Exception:
+            pass
+
+
+def pair_test_device(port: int, secret: str, name: str) -> tuple[str, str]:
+    code, _, body = http(port, "POST", "/ipc/pairing/new", payload={}, secret=secret, encoding="utf-8")
+    pairing_code = json_body(body, "utf-8")["code"]
+    code, _, body = http(
+        port, "POST", "/pair",
+        payload={"code": pairing_code, "name": name, "os": "Windows 98", "proto": 1,
+                 "caps": ["chat", "sys.info"]},
+    )
+    paired = json_body(body, "gbk")
+    return paired["device_token"], paired["device"]["device_id"]
+
+
+def post_chat(port: int, token: str, text: str,
+              snapshot: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"text": text}
+    if snapshot is not None:
+        payload["device_snapshot"] = snapshot
+    code, headers, body = http(port, "POST", "/chat", payload=payload, token=token)
+    if code != 200:
+        raise AssertionError(f"chat failed with HTTP {code}: {body[:300]!r}")
+    return json_body(body, "gbk")
+
+
+def test_sessions_unit() -> None:
+    section("v1.2.0 session engine unit tests")
+    from dsh98_plugin.core.daemon import (
+        SessionError,
+        SessionStore,
+        encode_gbk_segments,
+        session_title_from_text,
+        valid_session_id,
+    )
+
+    root = Path(tempfile.mkdtemp(prefix="dsh98-sess-unit-"))
+    try:
+        check(valid_session_id("sess-abcd") and valid_session_id("sess-A_1-2345678901234567890123456789012345678901234"),
+              "valid sess- ids are accepted (4..48 safe characters)")
+        for bad in ("sess-abc", "sess-../../security", "sess-a b", "sess-" + "a" * 49,
+                    "task-abcdef", "sess-abcd/../x", "", None):
+            check(not valid_session_id(bad), f"invalid session id is rejected: {bad!r}")
+        check(session_title_from_text("第一句话。第二句") == "第一句话",
+              "title takes the first sentence")
+        check(session_title_from_text("  第一行\n\n\t第二行  ") == "第一行 第二行",
+              "title folds consecutive newlines/tabs into one space before trimming")
+        folded = session_title_from_text("甲" * 10 + "\n\n\t" + "乙" * 30)
+        check(len(folded) == 24 and folded.startswith("甲" * 10 + " "),
+              "title folding happens before the 24-character cut")
+        check(len(session_title_from_text("甲" * 40)) == 24,
+              "title is truncated to 24 characters")
+        check(session_title_from_text("  \r\n  ") == "新对话", "empty text gets the default title")
+
+        store = SessionStore(root / "engine")
+        session = store.create("dev-a", title="新对话")
+        session_id = session["session_id"]
+        check(bool(valid_session_id(session_id)), "created session id matches the strict pattern")
+        check((root / "engine" / "index.json").is_file()
+              and (root / "engine" / f"{session_id}.json").is_file(),
+              "index.json and <session_id>.json are persisted atomically")
+
+        for turn in range(1, 13):
+            store.append_turn("dev-a", session_id, f"u{turn}", f"a{turn}",
+                              tools=["retro_status"] if turn == 1 else [])
+        history = store.history(session_id, device_id="dev-a")
+        check(len(history) == 20, "history keeps exactly the newest 10 turns / 20 messages")
+        check(history[0] == {"role": "user", "text": "u3"} and history[-1] == {"role": "assistant", "text": "a12"},
+              "history is chronological and starts at the 10th-newest turn")
+        check([item["role"] for item in history] == ["user", "assistant"] * 10,
+              "history starts with user and strictly alternates in complete pairs")
+        check(all(set(item) == {"role", "text"} for item in history),
+              "history items carry only role/text (no snapshots, no metadata)")
+        detail = store.get(session_id)
+        check(int(detail["turn_count"]) == 12, "turn_count tracks completed turns")
+        check(detail["messages"][1]["tools"] == ["retro_status"],
+              "tool names are stored with the assistant message")
+
+        chars_root = root / "chars"
+        chars = SessionStore(chars_root)
+        chars_session = chars.create("dev-b")
+        for index in range(20):
+            chars.append_turn("dev-b", chars_session["session_id"], "甲" * 1000, "乙" * 1000)
+        clipped = chars.history(chars_session["session_id"])
+        check(sum(len(item["text"]) for item in clipped) <= 16000,
+              "history respects the 16,000-character budget")
+        check(len(clipped) == 16,
+              "the 16k budget removes whole pairs (8 pairs / 16 messages)")
+        check([item["role"] for item in clipped] == ["user", "assistant"] * 8,
+              "the character-limited history still starts with user and alternates")
+
+        # Corrupt active session JSON -> safe downgrade to a fresh session.
+        corrupt_root = root / "corrupt"
+        corrupt = SessionStore(corrupt_root)
+        corrupt_session = corrupt.create("dev-x", title="可恢复")
+        corrupt_path = corrupt_root / f"{corrupt_session['session_id']}.json"
+        corrupt_path.write_bytes(b"\xff\xfe\x00{not json")
+        recovered = corrupt.ensure_active("dev-x", first_text="恢复对话")
+        check(recovered["session_id"] != corrupt_session["session_id"],
+              "a corrupt active session file falls back to a new session")
+        check((corrupt_root / f"{recovered['session_id']}.json").is_file(),
+              "the replacement session file is valid and persisted")
+        check(corrupt.history(recovered["session_id"]) == [],
+              "the replacement session starts with empty history")
+        check(corrupt_path.is_file(),
+              "the corrupt file is left on disk for forensics and never reopened")
+
+        # Deleting the active session clears the device binding; ensure_active
+        # creates a new one on the next chat.
+        delete_root = root / "delete"
+        delete_store = SessionStore(delete_root)
+        deleted = delete_store.create("dev-del")
+        check(delete_store.delete(deleted["session_id"]) is True,
+              "the active session can be deleted")
+        replacement = delete_store.ensure_active("dev-del", first_text="删除后继续")
+        check(replacement["session_id"] != deleted["session_id"],
+              "ensure_active rebuilds a deleted active session")
+
+        # Concurrent append/read under the RLock must not corrupt the file.
+        concurrent_root = root / "concurrent"
+        concurrent = SessionStore(concurrent_root)
+        concurrent_session = concurrent.create("dev-c")
+        errors: list[BaseException] = []
+
+        def append_worker(prefix: str) -> None:
+            try:
+                for index in range(5):
+                    concurrent.append_turn("dev-c", concurrent_session["session_id"],
+                                           f"{prefix}u{index}", f"{prefix}a{index}")
+                    concurrent.history(concurrent_session["session_id"])
+            except BaseException as exc:  # noqa: BLE001 - collected for the assertion
+                errors.append(exc)
+
+        workers = [threading.Thread(target=append_worker, args=(name,))
+                   for name in ("x", "y", "z")]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+        check(not errors, f"concurrent session reads/writes raise no exception ({errors[:1]})")
+        check(int(concurrent.get(concurrent_session["session_id"])["turn_count"]) == 15,
+              "all concurrent turns are persisted exactly once")
+        check(isinstance(concurrent._lock, type(threading.RLock())),
+              "SessionStore uses a threading.RLock for read/write/index switches")
+
+        titled = chars.create("dev-c")
+        chars.append_turn("dev-c", titled["session_id"], "首句标题。后面还有", "reply")
+        check(chars.get(titled["session_id"])["title"] == "首句标题",
+              "the first turn sets the title when it is still the default")
+
+        old = chars.ensure_active("dev-a")
+        fresh = chars.create("dev-a")
+        check(chars.get(fresh["session_id"])["archived"] is False
+              and chars.get(old["session_id"])["archived"] is True,
+              "creating a new session archives the previous active one")
+        try:
+            chars.activate("dev-b", fresh["session_id"])
+        except SessionError as exc:
+            check(exc.code == "SESSION_NOT_OWNED" and exc.http_status == 403,
+                  "a session cannot be activated for a different device")
+        else:
+            raise AssertionError("cross-device activation was accepted")
+        try:
+            chars.get("sess-../../security")
+        except SessionError as exc:
+            check(exc.code == "SESSION_ID_INVALID", "path traversal is rejected before any file access")
+        else:
+            raise AssertionError("path traversal session id was accepted")
+
+        text = store.transcript(session_id)
+        check("\n" not in text.replace("\r\n", ""), "transcript normalises every line ending to CRLF")
+        check("会话 ID：" in text and "工具调用：retro_status" in text,
+              "transcript includes the session header and tool summary")
+
+        payload = "甲" * 5000 + "\r\n" + "乙" * 5000
+        segments = encode_gbk_segments(payload)
+        check(b"".join(segments).decode("gbk", "strict") == payload,
+              "GBK segmentation round-trips the payload exactly")
+        check(all(not segment.endswith(b"\r") for segment in segments),
+              "GBK segmentation never splits a CRLF pair")
+        complete = True
+        for segment in segments:
+            try:
+                segment.decode("gbk", "strict")
+            except UnicodeDecodeError:
+                complete = False
+        check(complete, "every GBK segment decodes on a character boundary")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_sessions_integration() -> None:
+    section("v1.2.0 multi-turn sessions over device HTTP and loopback IPC")
+    from dsh98_plugin.core.daemon import valid_session_id
+
+    root = tempfile.mkdtemp(prefix="dsh98-sess-int-")
+    bridge = FakeNativeBridge().start()
+    manager = DaemonManager(
+        root, http_port=0, udp_port=0,
+        daemon_args=["--chat-backend", "native", "--redeliver-after", "0.5"],
+        start_timeout=25,
+    )
+    running = False
+    try:
+        status = manager.ensure_running()
+        running = True
+        port = status.http_port
+        secret = manager.ipc_secret()
+        Path(root, "dsh_bridge.json").write_text(json.dumps({
+            "version": 1,
+            "url": f"http://127.0.0.1:{bridge.port()}/chat",
+            "token": "test-bridge-token",
+            "pid": 0,
+            "backend": "dsh-native",
+        }), encoding="utf-8")
+
+        token_a, device_a = pair_test_device(port, secret, "SESS-A")
+        token_b, device_b = pair_test_device(port, secret, "SESS-B")
+        check(device_a != device_b, "two devices can be paired for isolation checks")
+
+        # -- first chat auto-creates the active session -------------------
+        snapshot_one = {"os": "Windows 98", "memory_total_bytes": 535719936}
+        first = post_chat(port, token_a, "服务器状态 第一句。第二句", snapshot_one)
+        session_a = first["session_id"]
+        check(bool(valid_session_id(session_a)), "first /chat returns a valid session_id")
+        check(first["title"] == "服务器状态 第一句", "the session title is cut from the first sentence")
+        check(first["turn_count"] == 1, "the first reply reports turn_count=1")
+        check(len(bridge.records) == 1 and bridge.records[0].get("device_id") == device_a,
+              "the bridge received the current device_id")
+        check(bridge.records[0].get("device_snapshot") == snapshot_one,
+              "the newest request carries the device snapshot")
+        check(not bridge.records[0].get("history"), "the first request has no history")
+
+        # -- second turn passes history ----------------------------------
+        snapshot_two = {"os": "Windows 98", "echo": 2}
+        second = post_chat(port, token_a, "第二轮问题", snapshot_two)
+        check(second["session_id"] == session_a, "the active session is reused for follow-up chat")
+        request_two = bridge.records[1]
+        history_two = request_two.get("history") or []
+        check(len(history_two) == 2, "the second request gets the previous user/assistant pair")
+        check(history_two[0]["role"] == "user" and "服务器状态" in history_two[0]["text"],
+              "history preserves the previous user text")
+        check(history_two[1]["role"] == "assistant" and history_two[1]["text"].startswith("BRIDGE-1:"),
+              "history preserves the previous assistant reply")
+        check(all(set(item) == {"role", "text"} for item in history_two),
+              "history never contains an old device_snapshot")
+        check(request_two.get("device_snapshot") == snapshot_two,
+              "only the newest request carries its own snapshot")
+
+        # -- sliding window: 10 turns / 20 messages ----------------------
+        for index in range(1, 13):
+            post_chat(port, token_a, f"u{index}", {"os": "Windows 98", "echo": index})
+        request_last = bridge.records[-1]
+        history_last = request_last.get("history") or []
+        check(len(history_last) == 20,
+              "after 13 turns the bridge receives exactly the newest 20 messages")
+        check(history_last[0]["role"] == "user" and history_last[0]["text"] == "u2",
+              "the oldest remaining history message is the 10th-newest user turn")
+        check([item["role"] for item in history_last] == ["user", "assistant"] * 10,
+              "the pair-clipped history starts with user and strictly alternates")
+        check(all("device_snapshot" not in item for item in history_last),
+              "no historical message carries a snapshot")
+
+        # -- tools summary persisted -------------------------------------
+        tool_turn = post_chat(port, token_a, "请用工具检查设备 表情", {"os": "Windows 98"})
+        code, _, body = http(port, "GET", f"/ipc/sessions/{session_a}", secret=secret, encoding="utf-8")
+        detail = json_body(body, "utf-8")["session"]
+        assistant = [item for item in detail["messages"] if item["role"] == "assistant"]
+        check(assistant[-1]["tools"] == ["retro_status", "retro_exec"],
+              "the daemon persists the tool-name summary returned by the bridge")
+        check(tool_turn["tool_calls"] == ["retro_status", "retro_exec"],
+              "the /chat response reports the tool summary")
+        check(int(detail["turn_count"]) == 15, "all 15 turns are persisted")
+
+        # -- new conversation archives the old one -----------------------
+        code, _, body = http(port, "POST", "/chat/new", payload={}, token=token_a)
+        created = json_body(body, "gbk")
+        session_new = created["session_id"]
+        check(code == 200 and created["ok"] is True and valid_session_id(session_new),
+              "POST /chat/new creates a fresh session")
+        check(session_new != session_a and created["title"] == "新对话",
+              "the new session has its own id and default title")
+        check("已开启新对话" in created["message"], "the new-chat response carries a GBK prompt")
+
+        code, headers, body = http(port, "GET", "/chat/sessions", token=token_a)
+        listed = json_body(body, "gbk")
+        check(code == 200 and headers.get("content-type", "").endswith("charset=gbk"),
+              "GET /chat/sessions answers GBK JSON")
+        rows = {row["session_id"]: row for row in listed["sessions"]}
+        check(session_new in rows and session_a in rows, "both sessions are listed")
+        check(rows[session_new]["is_active"] is True and rows[session_a]["is_active"] is False,
+              "only the newest session is marked active")
+        check(rows[session_a]["archived"] is True, "the previous active session is marked archived")
+        check(all({"session_id", "title", "updated_at", "turn_count", "is_active"} <= set(row)
+                  for row in listed["sessions"]),
+              "session list rows expose id/title/updated_at/turn_count/is_active")
+
+        # -- activate an archived session and continue it ----------------
+        code, _, body = http(port, "POST", f"/chat/sessions/{session_a}/activate", payload={}, token=token_a)
+        activated = json_body(body, "gbk")
+        check(code == 200 and activated["session_id"] == session_a
+              and activated["turn_count"] == 15 and "已切换会话" in activated["message"],
+              "POST /chat/sessions/<id>/activate re-activates the archived session")
+        continued = post_chat(port, token_a, "继续旧话题", {"os": "Windows 98"})
+        check(continued["session_id"] == session_a and continued["turn_count"] == 16,
+              "chat continues the re-activated session")
+        check(len(bridge.records[-1].get("history") or []) == 20,
+              "the continued session still supplies a bounded history")
+        continued_history = bridge.records[-1].get("history") or []
+        check([item["role"] for item in continued_history] == ["user", "assistant"] * 10,
+              "the continued-session history also starts with user and alternates")
+
+        # -- transcript: GBK plain text, CRLF, tool summary --------------
+        code, headers, body = http(port, "GET", f"/chat/sessions/{session_a}", token=token_a)
+        check(code == 200, "GET /chat/sessions/<id> returns 200")
+        check(headers.get("content-type", "").startswith("text/plain")
+              and "charset=gbk" in headers.get("content-type", ""),
+              "the transcript is served as GBK plain text")
+        check(headers.get("connection", "").lower() == "close"
+              and int(headers.get("content-length", "-1")) == len(body),
+              "the transcript response is HTTP/1.0 with an explicit Content-Length")
+        transcript = body.decode("gbk", "strict")
+        check("\n" not in transcript.replace("\r\n", ""),
+              "the transcript contains no bare LF/CR")
+        check("===== DSH-98 对话记录 =====" in transcript and "会话 ID：" + session_a in transcript,
+              "the transcript starts with the session header")
+        check("我" in transcript and "DSH" in transcript and "BRIDGE-1:" in transcript,
+              "the transcript contains user and model turns")
+        check("工具调用：retro_status, retro_exec" in transcript,
+              "the transcript records the tool-call summary")
+        check("😀" not in transcript and "?" in transcript,
+              "unencodable characters become '?' instead of breaking the GBK response")
+
+        # -- strict id validation and ownership --------------------------
+        for bad_path in (f"/chat/sessions/..%2Findex.json", "/chat/sessions/sess-abc",
+                         "/chat/sessions/sess-..%2F..%2Fsecurity"):
+            code, _, _ = http(port, "GET", bad_path, token=token_a)
+            check(code == 400, f"illegal session path is rejected with 400: {bad_path}")
+        code, _, _ = http(port, "GET", f"/chat/sessions/{session_a}", token=token_b)
+        check(code == 403, "another device cannot read the session transcript")
+        code, _, _ = http(port, "POST", f"/chat/sessions/{session_a}/activate", payload={}, token=token_b)
+        check(code == 403, "another device cannot activate the session")
+        code, _, body = http(port, "GET", "/chat/sessions", token=token_b)
+        rows_b = json_body(body, "gbk")["sessions"]
+        check(all(row["session_id"] != session_a for row in rows_b),
+              "device B's session list never leaks device A's sessions")
+
+        # -- loopback IPC session management -----------------------------
+        code, _, body = http(port, "GET", f"/ipc/sessions?device_id={device_a}", secret=secret, encoding="utf-8")
+        ipc_list = json_body(body, "utf-8")
+        check(code == 200 and ipc_list["ok"] is True
+              and {row["session_id"] for row in ipc_list["sessions"]} >= {session_a, session_new},
+              "GET /ipc/sessions lists sessions filtered by device_id")
+        code, _, body = http(port, "GET", f"/ipc/sessions/{session_a}", secret=secret, encoding="utf-8")
+        ipc_detail = json_body(body, "utf-8")
+        check(code == 200 and ipc_detail["text"].startswith("===== DSH-98")
+              and len(ipc_detail["session"]["messages"]) == 32,
+              "GET /ipc/sessions/<id> returns the full UTF-8 session and transcript")
+        code, _, body = http(port, "POST", "/ipc/sessions",
+                             payload={"device_id": device_a, "action": "new"}, secret=secret, encoding="utf-8")
+        ipc_created = json_body(body, "utf-8")
+        ipc_session = ipc_created["session_id"]
+        check(code == 200 and valid_session_id(ipc_session), "POST /ipc/sessions creates a session")
+        code, _, body = http(port, "POST", "/ipc/sessions",
+                             payload={"device_id": device_a, "action": "activate", "session_id": session_a},
+                             secret=secret, encoding="utf-8")
+        check(code == 200 and json_body(body, "utf-8")["active_session_id"] == session_a,
+              "POST /ipc/sessions switches the device's active session")
+        code, _, _ = http(port, "POST", "/ipc/sessions",
+                          payload={"device_id": device_a, "action": "bogus"},
+                          secret=secret, encoding="utf-8")
+        check(code == 400, "an unknown IPC session action is rejected with 400")
+        code, _, body = http(port, "PATCH", f"/ipc/sessions/{session_a}",
+                             payload={"title": "重命名后的标题"}, secret=secret, encoding="utf-8")
+        check(code == 200 and json_body(body, "utf-8")["session"]["title"] == "重命名后的标题",
+              "PATCH /ipc/sessions/<id> renames the title")
+        code, _, body = http(port, "DELETE", f"/ipc/sessions/{ipc_session}", secret=secret, encoding="utf-8")
+        check(code == 200 and json_body(body, "utf-8")["deleted"] is True,
+              "DELETE /ipc/sessions/<id> removes the archive")
+        code, _, _ = http(port, "GET", f"/ipc/sessions/{ipc_session}", secret=secret, encoding="utf-8")
+        check(code == 404, "a deleted session no longer resolves")
+        code, _, _ = http(port, "GET", "/ipc/sessions", secret="0" * 64, encoding="utf-8")
+        check(code == 401, "the session IPC surface requires X-IPC-Secret")
+
+        # -- deleting the active session recovers on the next chat -------
+        b_chat = post_chat(port, token_b, "设备B的会话", {"os": "Windows 98"})
+        b_session = b_chat["session_id"]
+        code, _, body = http(port, "DELETE", f"/ipc/sessions/{b_session}",
+                             secret=secret, encoding="utf-8")
+        check(code == 200, "the device's active session can be deleted through IPC")
+        b_after_delete = post_chat(port, token_b, "删除后自动重建", {"os": "Windows 98"})
+        check(b_after_delete["session_id"] != b_session and b_after_delete["turn_count"] == 1,
+              "the next /chat after an active-session delete creates a new active session")
+        check(post_chat(port, token_b, "继续重建会话", {"os": "Windows 98"})["session_id"]
+              == b_after_delete["session_id"],
+              "the rebuilt session is reused by the following chat")
+
+        # -- corrupt active session file degrades safely -----------------
+        corrupt_session = b_after_delete["session_id"]
+        corrupt_path = Path(root) / "sessions" / f"{corrupt_session}.json"
+        corrupt_path.write_text("{broken json", encoding="utf-8")
+        b_recovered = post_chat(port, token_b, "损坏后恢复", {"os": "Windows 98"})
+        check(b_recovered["session_id"] != corrupt_session,
+              "a corrupt active session file is replaced on the next /chat")
+        code, _, body = http(port, "GET", f"/ipc/sessions?device_id={device_b}",
+                             secret=secret, encoding="utf-8")
+        b_rows = json_body(body, "utf-8")["sessions"]
+        check(all(row["session_id"] != corrupt_session for row in b_rows),
+              "the corrupt session entry is removed from the index")
+        check(corrupt_path.is_file(),
+              "the corrupt session file itself is not deleted")
+
+        # -- sessions survive a daemon restart ---------------------------
+        session_state = json.loads((Path(root) / "sessions" / "index.json").read_text(encoding="utf-8"))
+        session_file = Path(root) / "sessions" / f"{session_a}.json"
+        stored = json.loads(session_file.read_text(encoding="utf-8"))
+        check(session_a in session_state["sessions"]
+              and session_state["devices"][device_a]["active_session_id"] == session_a,
+              "index.json binds the device to its active session")
+        check("device_snapshot" not in session_file.read_text(encoding="utf-8"),
+              "device snapshots are never persisted in the session archive")
+        check(all(message["role"] in ("user", "assistant") for message in stored["messages"])
+              and "tools" in stored["messages"][1],
+              "session messages store only user/assistant text plus tool summaries")
+
+        check(manager.stop() is True, "daemon stops before the session restart check")
+        running = False
+        time.sleep(0.4)
+        running = True
+        status2 = manager.ensure_running()
+        port2 = status2.http_port
+        secret2 = manager.ipc_secret()
+        code, _, body = http(port2, "GET", "/ipc/sessions?device_id=" + device_a,
+                             secret=secret2, encoding="utf-8")
+        reloaded = json_body(body, "utf-8")
+        check(code == 200 and any(row["session_id"] == session_a for row in reloaded["sessions"]),
+              "session archives are reloaded from sessions/ after a daemon restart")
+        code, _, body = http(port2, "GET", f"/chat/sessions/{session_a}", token=token_a)
+        check(code == 200 and "重命名后的标题" in body.decode("gbk"),
+              "the transcript still reflects the renamed title after restart")
+    finally:
+        bridge.close()
+        if running:
+            try:
+                manager.stop()
+            except Exception as exc:
+                print(f"  cleanup: session daemon stop failed: {exc}")
+                print(manager.tail_log(6000))
+        time.sleep(0.5)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_native_bridge_history() -> None:
+    section("v1.2.0 native bridge: history mapping and /dsh98 session commands")
+    source_path = REPO / "dsh98_native_plugin" / "index.js"
+    source = source_path.read_text(encoding="utf-8")
+    for token in ("historyMessages", "usedTools", "tools: [...usedTools]",
+                  "commandNewSession", "commandSessions", "ipc/sessions",
+                  "new [device_id]", "sessions [device_id]"):
+        check(token in source, f"index.js implements the v1.2.0 contract token: {token}")
+    check("history" in source,
+          "the bridge accepts and forwards conversation history")
+
+    node = shutil.which("node")
+    if node is None:
+        print("  SKIP node is not on PATH; runtime history mapping not exercised")
+        return
+    script = """
+import { historyMessages } from %s
+const selection = { provider: 'p', model: 'm' }
+const base = historyMessages([
+  { role: 'user', text: 'u1' },
+  { role: 'assistant', text: 'a1' },
+  { role: 'tool', text: 'ignored' },
+], selection)
+const many = []
+for (let i = 0; i < 30; i += 1) {
+  many.push({ role: 'user', text: 'u' + i })
+  many.push({ role: 'assistant', text: 'a' + i })
+}
+const capped = historyMessages(many, selection)
+const mixed = historyMessages([
+  { role: 'assistant', text: 'orphan-assistant' },
+  { role: 'user', text: 'u1' },
+  { role: 'assistant', text: 'a1' },
+  { role: 'user', text: 'u2' },
+], selection)
+const big = []
+for (let i = 0; i < 20; i += 1) {
+  big.push({ role: 'user', text: 'x'.repeat(1000) })
+  big.push({ role: 'assistant', text: 'y'.repeat(1000) })
+}
+const limited = historyMessages(big, selection)
+console.log(JSON.stringify({
+  base: base.map((m) => ({ role: m.role, text: m.content[0].text, source: m.source.kind })),
+  cappedRoles: capped.map((m) => m.role),
+  cappedCount: capped.length,
+  cappedFirst: capped[0].content[0].text,
+  mixedRoles: mixed.map((m) => m.role),
+  mixedTexts: mixed.map((m) => m.content[0].text),
+  limitedRoles: limited.map((m) => m.role),
+  limitedCount: limited.length,
+  limitedChars: limited.reduce((total, m) => total + m.content[0].text.length, 0),
+}))
+""" % json.dumps(source_path.as_uri())
+    completed = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        cwd=str(REPO), capture_output=True, text=True, timeout=40,
+    )
+    check(completed.returncode == 0, "node imports the bridge module and runs the history mapper")
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    base = result["base"]
+    check([item["role"] for item in base] == ["user", "assistant"],
+          "only user/assistant history messages are replayed")
+    check(base[0]["source"] == "user" and base[1]["source"] == "model",
+          "history sources map to user/model kinds")
+    check(base[0]["text"] == "u1" and base[1]["text"] == "a1",
+          "history text is passed through unchanged")
+    check(result["cappedCount"] == 20 and result["cappedFirst"] == "u20",
+          "the bridge independently caps history to the newest 20 messages")
+    check(result["cappedRoles"] == ["user", "assistant"] * 10,
+          "the capped bridge history alternates from user")
+    check(result["mixedRoles"] == ["user", "assistant"]
+          and result["mixedTexts"] == ["u1", "a1"],
+          "orphaned/assistant-first history is dropped and the window starts with user")
+    check(result["limitedCount"] == 16 and result["limitedChars"] <= 16000,
+          "the bridge's 16k budget removes whole pairs (8 pairs / 16 messages)")
+    check(result["limitedRoles"] == ["user", "assistant"] * 8,
+          "the character-limited bridge history keeps strict user/assistant alternation")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> int:
     global PASS, FAIL
     started = time.time()
-    tests = [test_security_unit, test_singleton, test_restart_persistence, test_integration]
+    tests = [test_security_unit, test_singleton, test_restart_persistence, test_integration,
+             test_sessions_unit, test_sessions_integration, test_native_bridge_history]
     for test in tests:
         try:
             test()

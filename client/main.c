@@ -38,7 +38,7 @@
 /* ------------------------------------------------------------------ */
 /* Constants                                                          */
 /* ------------------------------------------------------------------ */
-#define DSH98_CLIENT_VERSION     "1.1.0"
+#define DSH98_CLIENT_VERSION     "1.2.0"
 #define DSH98_PROTO_VERSION      1
 #define DSH98_DEFAULT_PORT       8765
 #define DSH98_DEFAULT_UDP_PORT   8081
@@ -59,10 +59,14 @@
 #define DSH98_VIEW_PAGE          16384
 #define DSH98_VIEW_MAX_PAGES     1024
 #define DSH98_VIEW_MAX_BYTES     (8L * 1024L * 1024L)
+#define DSH98_SESSION_FILE_MAX   (8L * 1024L * 1024L)
+#define DSH98_ARCHIVE_MAX        30
+#define DSH98_ARCHIVE_LINE       200
 
 #define DSH98_CONNECT_TIMEOUT_MS 5000
 #define DSH98_HTTP_TIMEOUT_MS    15000
 #define DSH98_CHAT_TIMEOUT_MS    120000
+#define DSH98_ARCHIVE_TIMEOUT_MS 60000
 #define DSH98_DISCOVERY_WAIT_MS  1500
 #define DSH98_PROCESS_WAIT_MS    15000
 
@@ -170,6 +174,29 @@ typedef struct client_state {
     int chat_request;
     char chat_text[DSH98_CHAT_MAX];
 
+    /* v1.2.0 conversation sessions.  session_id is persisted in the ini so a
+     * restart continues the same desktop-side session. */
+    char session_id[64];
+    char session_title[72];
+    int newchat_request;
+    int archive_list_request;
+    int archive_open_request;
+    int archive_activate_request;
+    char archive_open_id[64];
+    char archive_activate_id[64];
+
+    /* Archive dialog snapshot, filled by the worker and copied by the UI
+     * thread before the modal dialog is created. */
+    int archive_count;
+    char archive_ids[DSH98_ARCHIVE_MAX][64];
+    char archive_lines[DSH98_ARCHIVE_MAX][DSH98_ARCHIVE_LINE];
+    char archive_open_path[MAX_PATH * 2];
+
+    /* v1.2.0 demo/redaction mode: persisted in dsh98_client.ini and applied
+     * only to rendered text, never to the real host/token/device values or
+     * to files written on disk. */
+    int hide_sensitive;
+
     unsigned long log_seq;
     char log_ring[DSH98_LOG_MAX][DSH98_LOG_LINE];
     /* 1 when the ring entry ends a logical line (append CRLF after it); 0
@@ -226,6 +253,11 @@ static int str_ieq(const char *left, const char *right);
 static int str_prefix_ieq(const char *value, const char *prefix);
 static int str_starts_with(const char *value, const char *prefix);
 static void str_lower(char *text);
+static int session_id_valid(const char *value);
+static void redact_sensitive_to_sbuf(const char *input, sbuf *out);
+#ifndef DSH98_HEADLESS_TEST
+static void redact_sensitive_text(const char *input, char *output, size_t size);
+#endif
 static void sanitize_line(char *text);
 #ifndef DSH98_HEADLESS_TEST
 static int is_six_digits(const char *text);
@@ -256,12 +288,19 @@ static void state_task_row(const char *format, ...);
 static size_t gbk_chunk_length(const char *text, size_t length, size_t limit);
 static void state_log_text(const char *prefix, const char *text);
 static void client_log_chat_reply(const char *prefix, const char *reply);
+static int session_file_path(char *out, size_t size, const char *session_id);
+static int session_append_turn(const char *session_id, const char *user_text,
+                               const char *reply, char *error, size_t error_size);
+static int client_record_turn(const char *session_id, const char *title,
+                              const char *user_text, const char *reply,
+                              char *error, size_t error_size);
 #ifndef DSH98_HEADLESS_TEST
 static void client_log_user_text(const char *text);
 static int chat_inbox_latest(char *path_out, size_t path_size);
 static void state_set_status(const char *text);
 static void state_set_ui(int ui_state);
 static void state_clear_token(void);
+static void state_clear_log(void);
 #endif
 
 static int config_load(void);
@@ -288,6 +327,8 @@ static int client_report(const client_conn *conn, const char *task_id, const cha
 static int client_poll(client_conn *conn, int *processed, char *error, size_t error_size);
 static int client_run_task(client_conn *conn, jval *task, char *error, size_t error_size);
 static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
+                       char *session_id_out, size_t session_id_size,
+                       char *title_out, size_t title_size,
                        char *error, size_t error_size);
 static int client_download_file(const client_conn *conn, const char *name, const char *url_path,
                                 int overwrite, const char *expect_sha, const char *expect_crc,
@@ -587,6 +628,559 @@ static void str_lower(char *text)
         index++;
     }
 }
+
+/* Session ids come from the bridge and are used as part of a file name, so
+ * they are validated in C before any path is built: "sess-" prefix, total
+ * length 5..53 and only [A-Za-z0-9_-] after the prefix (same rule as the
+ * daemon's ^sess-[A-Za-z0-9_-]{4,48}$). */
+static int session_id_valid(const char *value)
+{
+    size_t length;
+    size_t index;
+    unsigned char ch;
+
+    if (value == NULL || !str_prefix_ieq(value, "sess-")) {
+        return 0;
+    }
+    length = strlen(value);
+    if (length < 5 || length > 53) {
+        return 0;
+    }
+    for (index = 4; index < length; index++) {
+        ch = (unsigned char)value[index];
+        if ((ch >= (unsigned char)'A' && ch <= (unsigned char)'Z') ||
+            (ch >= (unsigned char)'a' && ch <= (unsigned char)'z') ||
+            (ch >= (unsigned char)'0' && ch <= (unsigned char)'9') ||
+            ch == (unsigned char)'_' || ch == (unsigned char)'-') {
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.2.0 "隐藏敏感信息" redaction (display only; files stay raw)      */
+/* ------------------------------------------------------------------ */
+static int redact_is_hex(char value)
+{
+    if (value >= '0' && value <= '9') {
+        return 1;
+    }
+    if (value >= 'a' && value <= 'f') {
+        return 1;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return 1;
+    }
+    return 0;
+}
+
+static int redact_is_digit(char value)
+{
+    return value >= '0' && value <= '9';
+}
+
+/* ASCII token character: device ids and literal-match boundaries. */
+static int redact_is_word(char value)
+{
+    if ((value >= '0' && value <= '9') ||
+        (value >= 'a' && value <= 'z') ||
+        (value >= 'A' && value <= 'Z')) {
+        return 1;
+    }
+    return value == '_' || value == '-';
+}
+
+/* A CP936 double-byte pair.  The scanner copies it as one unit so a redaction
+ * can never cut a Chinese character in half. */
+static int redact_gbk_pair(const char *text, size_t index)
+{
+    unsigned char lead;
+    unsigned char trail;
+
+    lead = (unsigned char)text[index];
+    if (lead < 0x81U || lead > 0xFEU) {
+        return 0;
+    }
+    trail = (unsigned char)text[index + 1];
+    if (trail < 0x40U || trail > 0xFEU || trail == 0x7FU) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 1..3 digits, no sign, value <= 255. */
+static int redact_parse_octet(const char *text, size_t index, size_t length,
+                              long *value_out, size_t *next_out)
+{
+    long value;
+    size_t count;
+
+    value = 0;
+    count = 0;
+    while (index + count < length && count < 3 &&
+           redact_is_digit(text[index + count])) {
+        value = value * 10 + (long)(text[index + count] - '0');
+        count++;
+    }
+    if (count == 0 || value > 255) {
+        return 0;
+    }
+    *value_out = value;
+    *next_out = index + count;
+    return 1;
+}
+
+static int redact_match_ipv4(const char *text, size_t index, size_t length,
+                             int prev_single, size_t *match_end)
+{
+    size_t cursor;
+    size_t next;
+    long octet;
+    int part;
+
+    if (index >= length || !redact_is_digit(text[index])) {
+        return 0;
+    }
+    if (index > 0 && prev_single &&
+        (redact_is_digit(text[index - 1]) || text[index - 1] == '.')) {
+        return 0;
+    }
+    cursor = index;
+    octet = 0;
+    for (part = 0; part < 4; part++) {
+        if (!redact_parse_octet(text, cursor, length, &octet, &next)) {
+            return 0;
+        }
+        cursor = next;
+        if (part < 3) {
+            if (cursor >= length || text[cursor] != '.') {
+                return 0;
+            }
+            cursor++;
+        }
+    }
+    if (cursor < length &&
+        (redact_is_digit(text[cursor]) || text[cursor] == '.')) {
+        return 0;
+    }
+    *match_end = cursor;
+    return 1;
+}
+
+/* Only these three well-known IPv4 literals stay readable in demo mode. */
+static int redact_ipv4_exempt(const char *text, size_t start, size_t end)
+{
+    size_t length;
+
+    length = end - start;
+    if (length == 7 && memcmp(text + start, "0.0.0.0", 7) == 0) {
+        return 1;
+    }
+    if (length == 9 && memcmp(text + start, "127.0.0.1", 9) == 0) {
+        return 1;
+    }
+    if (length == 15 && memcmp(text + start, "255.255.255.255", 15) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int redact_all_hex(const char *text, size_t length)
+{
+    size_t index;
+
+    for (index = 0; index < length; index++) {
+        if (!redact_is_hex(text[index])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Exact match of the real configured device token, with hex boundaries. */
+static int redact_match_known_token(const char *text, size_t index, size_t length,
+                                    const char *token, int prev_single,
+                                    size_t *match_end)
+{
+    if (token == NULL || strlen(token) != 64) {
+        return 0;
+    }
+    if (index + 64 > length) {
+        return 0;
+    }
+    if (index > 0 && prev_single && redact_is_hex(text[index - 1])) {
+        return 0;
+    }
+    if (memcmp(text + index, token, 64) != 0) {
+        return 0;
+    }
+    if (index + 64 < length && redact_is_hex(text[index + 64])) {
+        return 0;
+    }
+    *match_end = index + 64;
+    return 1;
+}
+
+/* Compare [start,end) case-insensitively with a lowercase word. */
+static int redact_component_is(const char *text, size_t start, size_t end,
+                               const char *word)
+{
+    size_t word_length;
+    size_t index;
+
+    word_length = strlen(word);
+    if (end < start || end - start != word_length) {
+        return 0;
+    }
+    for (index = 0; index < word_length; index++) {
+        if (str_lower_char(text[start + index]) != word[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Recognise a sensitive key at index ("token"/"secret" last component,
+ * "authorization" or "bearer"), then the separator/quote run and exactly 64
+ * hex.  Returns the value span; the caller keeps the key text verbatim. */
+static int redact_match_key_token(const char *text, size_t index, size_t length,
+                                  int prev_single, size_t *token_start,
+                                  size_t *token_end)
+{
+    size_t key_end;
+    size_t component_start;
+    size_t cursor;
+    size_t offset;
+    char value;
+    int is_key_word;
+
+    if (index >= length) {
+        return 0;
+    }
+    if (index > 0 && prev_single && redact_is_word(text[index - 1])) {
+        return 0;
+    }
+    key_end = index;
+    while (key_end < length && redact_is_word(text[key_end])) {
+        key_end++;
+    }
+    if (key_end == index) {
+        return 0;
+    }
+    component_start = key_end;
+    while (component_start > index) {
+        value = text[component_start - 1];
+        if (value == '-' || value == '_') {
+            break;
+        }
+        component_start--;
+    }
+    is_key_word = redact_component_is(text, component_start, key_end, "token") ||
+                  redact_component_is(text, component_start, key_end, "secret") ||
+                  redact_component_is(text, index, key_end, "authorization") ||
+                  redact_component_is(text, index, key_end, "bearer");
+    if (!is_key_word) {
+        return 0;
+    }
+    cursor = key_end;
+    while (cursor < length && (text[cursor] == ' ' || text[cursor] == '\t')) {
+        cursor++;
+    }
+    if (cursor < length && (text[cursor] == ':' || text[cursor] == '=')) {
+        cursor++;
+        while (cursor < length && (text[cursor] == ' ' || text[cursor] == '\t')) {
+            cursor++;
+        }
+    }
+    if (cursor < length && (text[cursor] == '"' || text[cursor] == '\'')) {
+        cursor++;
+    }
+    if (cursor + 64 > length) {
+        return 0;
+    }
+    for (offset = 0; offset < 64; offset++) {
+        if (!redact_is_hex(text[cursor + offset])) {
+            return 0;
+        }
+    }
+    if (cursor + 64 < length && redact_is_hex(text[cursor + 64])) {
+        return 0;
+    }
+    *token_start = cursor;
+    *token_end = cursor + 64;
+    return 1;
+}
+
+static int redact_match_users_path(const char *text, size_t index, size_t length,
+                                   size_t *match_end)
+{
+    size_t cursor;
+
+    if (index + 9 > length || !str_prefix_ieq(text + index, "C:\\Users\\")) {
+        return 0;
+    }
+    cursor = index + 9;
+    while (cursor < length) {
+        if (text[cursor] == '\\') {
+            *match_end = cursor + 1;
+            return 1;
+        }
+        if (text[cursor] == '\r' || text[cursor] == '\n') {
+            *match_end = cursor;
+            return 1;
+        }
+        if (redact_gbk_pair(text, cursor)) {
+            cursor += 2;
+        } else {
+            cursor++;
+        }
+    }
+    *match_end = length;
+    return 1;
+}
+
+static int redact_match_dev(const char *text, size_t index, size_t length,
+                            int prev_single, size_t *match_end)
+{
+    size_t cursor;
+
+    if (index + 4 > length || !str_prefix_ieq(text + index, "dev-")) {
+        return 0;
+    }
+    if (index > 0 && prev_single && redact_is_word(text[index - 1])) {
+        return 0;
+    }
+    cursor = index + 4;
+    while (cursor < length && redact_is_word(text[cursor])) {
+        cursor++;
+    }
+    if (cursor == index + 4) {
+        return 0;
+    }
+    *match_end = cursor;
+    return 1;
+}
+
+static int redact_match_literal(const char *text, size_t index, size_t length,
+                                const char *literal, int prev_single)
+{
+    size_t literal_length;
+    char previous;
+    char next;
+
+    literal_length = strlen(literal);
+    if (literal_length == 0 || index + literal_length > length) {
+        return 0;
+    }
+    if (memcmp(text + index, literal, literal_length) != 0) {
+        return 0;
+    }
+    if (index > 0 && prev_single) {
+        previous = text[index - 1];
+        if (redact_is_word(previous) || previous == '.') {
+            return 0;
+        }
+    }
+    if (index + literal_length < length) {
+        next = text[index + literal_length];
+        if (redact_is_word(next) || next == '.') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The configured host is matched unless it is one of the three well-known
+ * IPv4 literals that stay readable (a 127.0.0.2 host is redactable). */
+static int redact_host_excluded(const char *host)
+{
+    size_t length;
+    size_t match_end;
+
+    if (host == NULL || host[0] == '\0') {
+        return 1;
+    }
+    length = strlen(host);
+    if (!redact_match_ipv4(host, 0, length, 0, &match_end)) {
+        return 0;
+    }
+    if (match_end != length) {
+        return 0;
+    }
+    return redact_ipv4_exempt(host, 0, length);
+}
+
+static int redact_match_six_digits(const char *text, size_t index, size_t length,
+                                   int prev_single, size_t *match_end)
+{
+    size_t offset;
+
+    if (index + 6 > length) {
+        return 0;
+    }
+    if (index > 0 && prev_single && redact_is_digit(text[index - 1])) {
+        return 0;
+    }
+    for (offset = 0; offset < 6; offset++) {
+        if (!redact_is_digit(text[index + offset])) {
+            return 0;
+        }
+    }
+    if (index + 6 < length && redact_is_digit(text[index + 6])) {
+        return 0;
+    }
+    *match_end = index + 6;
+    return 1;
+}
+
+/* Redact GBK text for display only.  Rules are tried left to right at every
+ * character boundary: the real device token or a key-qualified 64-hex value,
+ * configured host, device name, IPv4 (three literals exempt), C:\Users\<name>\
+ * paths, dev- ids, and standalone 6-digit runs.  GBK pairs are copied whole so
+ * no replacement can split a double-byte character. */
+static void redact_sensitive_to_sbuf(const char *input, sbuf *out)
+{
+    char host[64];
+    char device_name[72];
+    char token[65];
+    size_t length;
+    size_t index;
+    size_t match_end;
+    size_t token_start;
+    size_t token_end;
+    int hidden;
+    int prev_single;
+
+    if (out == NULL || input == NULL) {
+        return;
+    }
+    hidden = 0;
+    host[0] = '\0';
+    device_name[0] = '\0';
+    token[0] = '\0';
+    EnterCriticalSection(&g_state.lock);
+    hidden = g_state.hide_sensitive;
+    str_copy(host, sizeof(host), g_state.host);
+    str_copy(device_name, sizeof(device_name), g_state.device_name);
+    str_copy(token, sizeof(token), g_state.token);
+    LeaveCriticalSection(&g_state.lock);
+    if (!hidden) {
+        sb_puts(out, input);
+        return;
+    }
+    if (redact_host_excluded(host)) {
+        host[0] = '\0';
+    }
+    if (strlen(token) != 64 || !redact_all_hex(token, 64)) {
+        token[0] = '\0';
+    }
+    length = strlen(input);
+    index = 0;
+    prev_single = 0;
+    while (index < length) {
+        if (redact_gbk_pair(input, index)) {
+            sb_append(out, input + index, 2);
+            index += 2;
+            prev_single = 0;
+            continue;
+        }
+        if (token[0] != '\0' && redact_is_hex(input[index]) &&
+            redact_match_known_token(input, index, length, token, prev_single,
+                                     &match_end)) {
+            sb_puts(out, "****[TOKEN已隐藏]****");
+            index = match_end;
+            prev_single = 0;
+            continue;
+        }
+        if (redact_match_key_token(input, index, length, prev_single,
+                                   &token_start, &token_end)) {
+            sb_append(out, input + index, token_start - index);
+            sb_puts(out, "****[TOKEN已隐藏]****");
+            index = token_end;
+            prev_single = 0;
+            continue;
+        }
+        if (host[0] != '\0' &&
+            redact_match_literal(input, index, length, host, prev_single)) {
+            sb_puts(out, "[IP已隐藏]");
+            index += strlen(host);
+            prev_single = 0;
+            continue;
+        }
+        if (device_name[0] != '\0' &&
+            redact_match_literal(input, index, length, device_name, prev_single)) {
+            sb_puts(out, "[设备名已隐藏]");
+            index += strlen(device_name);
+            prev_single = 0;
+            continue;
+        }
+        if (redact_is_digit(input[index]) &&
+            redact_match_ipv4(input, index, length, prev_single, &match_end)) {
+            if (redact_ipv4_exempt(input, index, match_end)) {
+                sb_append(out, input + index, match_end - index);
+            } else {
+                sb_puts(out, "***.***.***.***");
+            }
+            index = match_end;
+            prev_single = 0;
+            continue;
+        }
+        if ((input[index] == 'C' || input[index] == 'c') &&
+            redact_match_users_path(input, index, length, &match_end)) {
+            if (match_end > index && input[match_end - 1] == '\\') {
+                sb_puts(out, "C:\\Users\\***\\");
+            } else {
+                sb_puts(out, "C:\\Users\\***");
+            }
+            index = match_end;
+            prev_single = 0;
+            continue;
+        }
+        if ((input[index] == 'D' || input[index] == 'd') &&
+            redact_match_dev(input, index, length, prev_single, &match_end)) {
+            sb_puts(out, "dev-****");
+            index = match_end;
+            prev_single = 0;
+            continue;
+        }
+        if (redact_is_digit(input[index]) &&
+            redact_match_six_digits(input, index, length, prev_single, &match_end)) {
+            sb_puts(out, "******");
+            index = match_end;
+            prev_single = 0;
+            continue;
+        }
+        sb_putc(out, input[index]);
+        index++;
+        prev_single = 1;
+    }
+}
+
+#ifndef DSH98_HEADLESS_TEST
+static void redact_sensitive_text(const char *input, char *output, size_t size)
+{
+    sbuf buffer;
+    size_t length;
+
+    if (output == NULL || size == 0) {
+        return;
+    }
+    output[0] = '\0';
+    if (input == NULL) {
+        return;
+    }
+    length = strlen(input);
+    if (!sb_init(&buffer, length + 64)) {
+        str_copy(output, size, input);
+        return;
+    }
+    redact_sensitive_to_sbuf(input, &buffer);
+    str_copy(output, size, buffer.data);
+    sb_free(&buffer);
+}
+#endif /* !DSH98_HEADLESS_TEST */
 
 #ifndef DSH98_HEADLESS_TEST
 static int is_six_digits(const char *text)
@@ -2161,6 +2755,7 @@ static void state_close(void)
 
 static void state_log_push(const char *line, int end_of_line)
 {
+    sbuf debug_line;
     unsigned long slot;
 
     EnterCriticalSection(&g_state.lock);
@@ -2169,7 +2764,15 @@ static void state_log_push(const char *line, int end_of_line)
     g_state.log_eol[slot] = (unsigned char)(end_of_line ? 1 : 0);
     g_state.log_seq++;
     LeaveCriticalSection(&g_state.lock);
-    OutputDebugStringA(line);
+    /* The ring keeps raw text; only the debugger stream is redacted while
+     * demo mode is active (the UI redacts when it renders the ring). */
+    if (sb_init(&debug_line, 128)) {
+        redact_sensitive_to_sbuf(line, &debug_line);
+        OutputDebugStringA(debug_line.data);
+        sb_free(&debug_line);
+    } else {
+        OutputDebugStringA(line);
+    }
     if (end_of_line) {
         OutputDebugStringA("\r\n");
     }
@@ -2381,6 +2984,163 @@ static int write_reply_file(const char *data, size_t length, char *name_out, siz
     return 1;
 }
 
+/* <exe>\inbox\session_<session_id>.txt holds the continuous local transcript
+ * of one conversation.  The id is validated before it is used in a path. */
+static int session_file_path(char *out, size_t size, const char *session_id)
+{
+    char exe_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    char name[96];
+
+    if (out == NULL || size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (!session_id_valid(session_id)) {
+        return 0;
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    str_format(name, sizeof(name), "session_%s.txt", session_id);
+    return path_join_checked(out, size, inbox, name);
+}
+
+/* Append one completed turn to the session transcript as GBK bytes with CRLF
+ * line endings, then replace the file atomically through .part + MoveFileA.
+ * The existing transcript is read first (max 8 MiB) so history is preserved. */
+static int session_append_turn(const char *session_id, const char *user_text,
+                               const char *reply, char *error, size_t error_size)
+{
+    char target[MAX_PATH * 2];
+    char part[MAX_PATH * 2];
+    char exe_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    sbuf user_norm;
+    sbuf reply_norm;
+    sbuf block;
+    sbuf combined;
+    SYSTEMTIME stamp;
+    int truncated;
+    int saved;
+    int ok;
+
+    if (error != NULL && error_size > 0) {
+        error[0] = '\0';
+    }
+    if (!session_file_path(target, sizeof(target), session_id)) {
+        str_copy(error, error_size, "会话 ID 或会话文件路径非法");
+        return 0;
+    }
+    if (strlen(target) + 8 > sizeof(part)) {
+        str_copy(error, error_size, "会话文件路径过长");
+        return 0;
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    if (!dir_ensure(inbox)) {
+        str_copy(error, error_size, "无法创建 inbox 目录");
+        return 0;
+    }
+    ZeroMemory(&user_norm, sizeof(user_norm));
+    ZeroMemory(&reply_norm, sizeof(reply_norm));
+    ZeroMemory(&block, sizeof(block));
+    ZeroMemory(&combined, sizeof(combined));
+    if (!sb_init(&user_norm, 512) || !sb_init(&reply_norm, 1024) ||
+        !sb_init(&block, 1024) || !sb_init(&combined, 1024)) {
+        sb_free(&user_norm);
+        sb_free(&reply_norm);
+        sb_free(&block);
+        sb_free(&combined);
+        str_copy(error, error_size, "内存不足");
+        return 0;
+    }
+    ok = 0;
+    if (!sb_normalize_crlf(&user_norm, user_text != NULL ? user_text : "") ||
+        !sb_normalize_crlf(&reply_norm, reply != NULL ? reply : "")) {
+        str_copy(error, error_size, "内存不足");
+    } else {
+        GetLocalTime(&stamp);
+        sb_printf(&block, "[%04d-%02d-%02d %02d:%02d:%02d] 我\r\n",
+                  (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+                  (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond);
+        sb_puts(&block, user_norm.data);
+        sb_puts(&block, "\r\n\r\n");
+        sb_printf(&block, "[%04d-%02d-%02d %02d:%02d:%02d] DSH\r\n",
+                  (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+                  (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond);
+        sb_puts(&block, reply_norm.data);
+        sb_puts(&block, "\r\n\r\n");
+        truncated = 0;
+        if (file_exists(target) &&
+            !read_file_bytes(target, &combined, (size_t)DSH98_SESSION_FILE_MAX, &truncated)) {
+            str_copy(error, error_size, "读取已有会话记录失败");
+        } else if (!sb_append(&combined, block.data, block.len)) {
+            str_copy(error, error_size, "内存不足");
+        } else {
+            str_format(part, sizeof(part), "%s.part", target);
+            saved = write_bytes_chunked(part, combined.data, combined.len);
+            if (saved) {
+                DeleteFileA(target);
+                if (MoveFileA(part, target) == FALSE) {
+                    DeleteFileA(part);
+                    saved = 0;
+                }
+            }
+            if (saved) {
+                ok = 1;
+            } else {
+                str_copy(error, error_size, "写入会话记录失败");
+            }
+        }
+    }
+    sb_free(&user_norm);
+    sb_free(&reply_norm);
+    sb_free(&block);
+    sb_free(&combined);
+    return ok;
+}
+
+/* Adopt the session id/title returned by /chat, then append one completed
+ * turn to the local session transcript.  Shared by the GUI "发送" path and
+ * the /poll chat-task path so both behave identically; exactly one call per
+ * completed turn, so a reply is never appended twice. */
+static int client_record_turn(const char *session_id, const char *title,
+                              const char *user_text, const char *reply,
+                              char *error, size_t error_size)
+{
+    char adopted[64];
+    int changed;
+
+    if (error != NULL && error_size > 0) {
+        error[0] = '\0';
+    }
+    adopted[0] = '\0';
+    changed = 0;
+    EnterCriticalSection(&g_state.lock);
+    if (session_id != NULL && session_id[0] != '\0') {
+        str_copy(adopted, sizeof(adopted), session_id);
+    } else {
+        str_copy(adopted, sizeof(adopted), g_state.session_id);
+    }
+    if (adopted[0] != '\0' && strcmp(g_state.session_id, adopted) != 0) {
+        str_copy(g_state.session_id, sizeof(g_state.session_id), adopted);
+        changed = 1;
+    }
+    if (title != NULL && title[0] != '\0' &&
+        strcmp(g_state.session_title, title) != 0) {
+        str_copy(g_state.session_title, sizeof(g_state.session_title), title);
+        changed = 1;
+    }
+    LeaveCriticalSection(&g_state.lock);
+    if (changed) {
+        config_save();
+    }
+    if (!session_id_valid(adopted)) {
+        return 0;
+    }
+    return session_append_turn(adopted, user_text, reply, error, error_size);
+}
+
 #ifndef DSH98_HEADLESS_TEST
 /* Newest inbox\chat_*.txt file (timestamped names sort lexicographically). */
 static int chat_inbox_latest(char *path_out, size_t path_size)
@@ -2565,6 +3325,20 @@ static void state_clear_token(void)
 }
 #endif
 
+#ifndef DSH98_HEADLESS_TEST
+/* Drop every buffered run-log entry.  The UI timer notices log_seq moving
+ * backwards and clears the read-only EDIT, so the next entry starts a fresh
+ * log (used when a new conversation starts or another one is activated). */
+static void state_clear_log(void)
+{
+    EnterCriticalSection(&g_state.lock);
+    g_state.log_seq = 0;
+    ZeroMemory(g_state.log_ring, sizeof(g_state.log_ring));
+    ZeroMemory(g_state.log_eol, sizeof(g_state.log_eol));
+    LeaveCriticalSection(&g_state.lock);
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Configuration file (kept next to dsh98.exe)                        */
 /* ------------------------------------------------------------------ */
@@ -2602,6 +3376,12 @@ static void config_assign(const char *key, const char *value)
         if ((int)strlen(value) == 64 && hex_decode(value, decoded, sizeof(decoded)) == 32) {
             str_copy(g_state.token, sizeof(g_state.token), value);
         }
+    } else if (str_ieq(key, "session_id")) {
+        if (session_id_valid(value)) {
+            str_copy(g_state.session_id, sizeof(g_state.session_id), value);
+        }
+    } else if (str_ieq(key, "hide_sensitive")) {
+        g_state.hide_sensitive = (value[0] == '1') ? 1 : 0;
     }
 }
 
@@ -2654,8 +3434,10 @@ static int config_save(void)
     char device_id[64];
     char device_name[72];
     char os_name[72];
+    char session_id[64];
     int port;
     int udp_port;
+    int hide_sensitive;
 
     EnterCriticalSection(&g_state.lock);
     str_copy(host, sizeof(host), g_state.host);
@@ -2663,8 +3445,10 @@ static int config_save(void)
     str_copy(device_id, sizeof(device_id), g_state.device_id);
     str_copy(device_name, sizeof(device_name), g_state.device_name);
     str_copy(os_name, sizeof(os_name), g_state.os_name);
+    str_copy(session_id, sizeof(session_id), g_state.session_id);
     port = g_state.port;
     udp_port = g_state.udp_port;
+    hide_sensitive = g_state.hide_sensitive;
     LeaveCriticalSection(&g_state.lock);
 
     config_path(path, sizeof(path));
@@ -2681,6 +3465,8 @@ static int config_save(void)
     fprintf(handle, "os_name=%s\r\n", os_name);
     fprintf(handle, "device_id=%s\r\n", device_id);
     fprintf(handle, "token=%s\r\n", token);
+    fprintf(handle, "session_id=%s\r\n", session_id);
+    fprintf(handle, "hide_sensitive=%d\r\n", hide_sensitive);
     fflush(handle);
     fclose(handle);
     return 1;
@@ -3922,9 +4708,20 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
         finished = 1;
     } else if (strcmp(kind, "chat") == 0) {
         sbuf reply;
+        const char *chat_input;
+        char record_session[64];
+        char record_title[72];
+        char record_error[256];
+
+        chat_input = jv_member_string(payload, "text");
+        record_session[0] = '\0';
+        record_title[0] = '\0';
+        record_error[0] = '\0';
         if (sb_init(&reply, 512)) {
-            ok = client_chat(conn, jv_member_string(payload, "text"), &reply, error,
-                             error_size) == DSH98_RESULT_OK;
+            ok = client_chat(conn, chat_input, &reply,
+                             record_session, sizeof(record_session),
+                             record_title, sizeof(record_title),
+                             error, error_size) == DSH98_RESULT_OK;
             if (ok) {
                 sb_puts(&result, "{\"reply\":");
                 sb_json_string_len(&result, reply.data, reply.len);
@@ -3932,6 +4729,14 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
                 /* Show queued chat replies on the device too; the long-text
                  * path keeps multi-KB answers complete and GBK-safe. */
                 client_log_chat_reply("DSH：", reply.data);
+                /* A /poll chat task belongs to the same conversation as the
+                 * main input; record the turn exactly once here as well. */
+                if (!client_record_turn(record_session, record_title, chat_input,
+                                        reply.data, record_error,
+                                        sizeof(record_error)) &&
+                    record_error[0] != '\0') {
+                    state_logf("保存会话记录失败：%s", record_error);
+                }
             }
             sb_free(&reply);
         } else {
@@ -3970,6 +4775,8 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
 /* Chat                                                               */
 /* ------------------------------------------------------------------ */
 static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
+                       char *session_id_out, size_t session_id_size,
+                       char *title_out, size_t title_size,
                        char *error, size_t error_size)
 {
     sbuf body;
@@ -3977,11 +4784,19 @@ static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
     http_resp response;
     jpool pool;
     jval *root;
+    const char *session_value;
+    const char *title_value;
     int result;
     int parsed;
     int has_snapshot;
 
     error[0] = '\0';
+    if (session_id_out != NULL && session_id_size > 0) {
+        session_id_out[0] = '\0';
+    }
+    if (title_out != NULL && title_size > 0) {
+        title_out[0] = '\0';
+    }
     parsed = 0;
     has_snapshot = 0;
     root = NULL;
@@ -4019,6 +4834,15 @@ static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
         parsed = 1;
         sb_reset(reply);
         sb_puts(reply, jv_member_string(root, "reply"));
+        session_value = jv_member_string(root, "session_id");
+        if (session_value[0] != '\0' && session_id_valid(session_value) &&
+            session_id_out != NULL && session_id_size > 0) {
+            str_copy(session_id_out, session_id_size, session_value);
+        }
+        title_value = jv_member_string(root, "title");
+        if (title_value[0] != '\0' && title_out != NULL && title_size > 0) {
+            str_copy(title_out, title_size, title_value);
+        }
         EnterCriticalSection(&g_state.lock);
         g_state.chat_replies++;
         LeaveCriticalSection(&g_state.lock);
@@ -4186,8 +5010,8 @@ static void client_serve_tick(client_conn *conn)
             g_state.connected = 1;
             g_state.ui_state = DSH98_UI_CONNECTED;
             LeaveCriticalSection(&g_state.lock);
-            str_format(status, sizeof(status), "已连接 %s:%d",
-                       conn->host, conn->port);
+            str_format(status, sizeof(status), "已连接 %s:%d · 设备 %s",
+                       conn->host, conn->port, conn->device_id);
             status[sizeof(status) - 1] = '\0';
             state_set_status(status);
             state_logf("已注册到主机 %s:%d，设备 ID %s", conn->host, conn->port,
@@ -4219,7 +5043,8 @@ static void client_serve_tick(client_conn *conn)
         }
         if (result == DSH98_RESULT_OK) {
             str_format(status, sizeof(status),
-                       "已连接 %s:%d（待处理任务 %ld）", conn->host, conn->port, pending);
+                       "已连接 %s:%d · 设备 %s（待处理任务 %ld）",
+                       conn->host, conn->port, conn->device_id, pending);
             status[sizeof(status) - 1] = '\0';
             state_set_status(status);
         } else {
@@ -4251,6 +5076,10 @@ static void client_serve_tick(client_conn *conn)
 #define DSH98_TIMER_ID       1
 #define DSH98_TIMER_MS       350
 
+/* Worker -> UI thread notifications processed by client_window_proc. */
+#define DSH98_WM_ARCHIVE_LIST  (WM_APP + 1)
+#define DSH98_WM_ARCHIVE_OPEN  (WM_APP + 2)
+
 #define IDC_LABEL_HOST       1001
 #define IDC_HOST             1002
 #define IDC_LABEL_PORT       1003
@@ -4270,6 +5099,9 @@ static void client_serve_tick(client_conn *conn)
 #define IDC_CHAT             1017
 #define IDC_SEND             1018
 #define IDC_VIEW             1019
+#define IDC_NEWCHAT          1020
+#define IDC_ARCHIVE          1021
+#define IDC_HIDE             1022
 
 typedef struct gui_view {
     HWND hwnd;
@@ -4292,6 +5124,9 @@ typedef struct gui_view {
     HWND chat;
     HWND send;
     HWND view;
+    HWND newchat;
+    HWND archive;
+    HWND hide;
     HFONT font;
     unsigned long seen_log;
     unsigned long seen_task;
@@ -4324,35 +5159,74 @@ static HWND gui_create_control(HWND parent, const char *class_name, const char *
 
 static char g_log_buffer[DSH98_LOG_MAX * (DSH98_LOG_LINE + 2) + 2];
 
+static size_t gui_log_buffer_append(size_t used, const char *text, size_t length)
+{
+    size_t room;
+    size_t take;
+
+    if (text == NULL || length == 0) {
+        return used;
+    }
+    if (used + 1 >= sizeof(g_log_buffer)) {
+        return sizeof(g_log_buffer) - 1;
+    }
+    room = sizeof(g_log_buffer) - 1 - used;
+    take = (length < room) ? length : room;
+    memcpy(g_log_buffer + used, text, take);
+    used += take;
+    g_log_buffer[used] = '\0';
+    return used;
+}
+
+/* Rebuild the log from the ring.  Ring entries are raw segments: segments of
+ * one logical line (log_eol = 0) are concatenated first, then the whole line
+ * is redacted when demo mode is on, so rules can match across chunk borders
+ * and the EDIT only ever receives complete GBK characters. */
 static void gui_log_rebuild(unsigned long log_seq)
 {
     unsigned long start;
     unsigned long index;
     size_t used;
-    size_t length;
     int end_of_line;
+    sbuf logical;
+    sbuf redacted;
 
     start = (log_seq > DSH98_LOG_MAX) ? (log_seq - DSH98_LOG_MAX) : 0;
     used = 0;
     g_log_buffer[0] = '\0';
+    ZeroMemory(&logical, sizeof(logical));
+    ZeroMemory(&redacted, sizeof(redacted));
+    if (!sb_init(&logical, 1024)) {
+        return;
+    }
+    if (!sb_init(&redacted, 1024)) {
+        sb_free(&logical);
+        return;
+    }
     for (index = start; index < log_seq; index++) {
+        char segment[DSH98_LOG_LINE];
+
         EnterCriticalSection(&g_state.lock);
-        str_copy(g_log_buffer + used, sizeof(g_log_buffer) - used,
-                 g_state.log_ring[index % DSH98_LOG_MAX]);
+        str_copy(segment, sizeof(segment), g_state.log_ring[index % DSH98_LOG_MAX]);
         end_of_line = (int)g_state.log_eol[index % DSH98_LOG_MAX];
         LeaveCriticalSection(&g_state.lock);
-        length = strlen(g_log_buffer + used);
-        used += length;
+        sb_puts(&logical, segment);
         if (!end_of_line) {
             continue;
         }
-        if (used + 3 > sizeof(g_log_buffer)) {
-            break;
-        }
-        g_log_buffer[used++] = '\r';
-        g_log_buffer[used++] = '\n';
-        g_log_buffer[used] = '\0';
+        sb_reset(&redacted);
+        redact_sensitive_to_sbuf(logical.data, &redacted);
+        used = gui_log_buffer_append(used, redacted.data, redacted.len);
+        used = gui_log_buffer_append(used, "\r\n", 2);
+        sb_reset(&logical);
     }
+    if (logical.len > 0) {
+        sb_reset(&redacted);
+        redact_sensitive_to_sbuf(logical.data, &redacted);
+        used = gui_log_buffer_append(used, redacted.data, redacted.len);
+    }
+    sb_free(&logical);
+    sb_free(&redacted);
     SetWindowTextA(g_view.log, g_log_buffer);
     SendMessageA(g_view.log, EM_SETSEL, (WPARAM)used, (LPARAM)used);
     SendMessageA(g_view.log, EM_SCROLLCARET, 0, 0);
@@ -4471,6 +5345,8 @@ static void gui_layout(HWND hwnd)
     int label_height;
     int y;
     int chat_top;
+    int input_row;
+    int tool_row;
     int list_top;
     int tasks_top;
     int tasks_height;
@@ -4482,6 +5358,9 @@ static void gui_layout(HWND hwnd)
     int discover_width;
     int connect_width;
     int disconnect_width;
+    int newchat_width;
+    int archive_width;
+    int status_width;
 
     if (g_view.host == NULL || GetClientRect(hwnd, &client) == FALSE) {
         return;
@@ -4520,12 +5399,29 @@ static void gui_layout(HWND hwnd)
                width - (margin + 50 + 76 + 104) - margin, label_height, TRUE);
 
     y += row_height + gap;
-    MoveWindow(g_view.status, margin, y, width - margin * 2, label_height + 4, TRUE);
+    status_width = width - margin * 2 - 118 - gap;
+    if (status_width < 60) {
+        status_width = 60;
+    }
+    MoveWindow(g_view.status, margin, y, status_width, label_height + 4, TRUE);
+    if (g_view.hide != NULL) {
+        MoveWindow(g_view.hide, width - margin - 118, y, 118, label_height + 4, TRUE);
+    }
 
     list_top = y + label_height + 4 + gap;
-    chat_top = height - margin - row_height;
+    /* Two bottom rows: the chat input row sits on the window bottom edge and
+     * the conversation tool row (新建对话 / 历史归档) directly above it, so a
+     * 640x480 desktop still shows the input row completely. */
+    newchat_width = 96;
+    archive_width = 96;
+    input_row = height - margin - row_height;
+    tool_row = input_row - gap - row_height;
+    chat_top = tool_row;
     if (chat_top < list_top + 120) {
         chat_top = list_top + 120;
+    }
+    if (chat_top > tool_row) {
+        chat_top = tool_row;
     }
     available = chat_top - gap - list_top;
     if (available < 100) {
@@ -4561,10 +5457,50 @@ static void gui_layout(HWND hwnd)
     MoveWindow(g_view.tasks, margin, tasks_top, width - margin * 2, tasks_height, TRUE);
     MoveWindow(g_view.label_log, margin, log_label_top, width - margin * 2, label_height, TRUE);
     MoveWindow(g_view.log, margin, log_top, width - margin * 2, log_height, TRUE);
-    MoveWindow(g_view.chat, margin, chat_top,
+    MoveWindow(g_view.chat, margin, input_row,
                width - margin * 2 - 84 - gap - 84 - gap, row_height, TRUE);
-    MoveWindow(g_view.view, width - margin - 84 - gap - 84, chat_top, 84, row_height, TRUE);
-    MoveWindow(g_view.send, width - margin - 84, chat_top, 84, row_height, TRUE);
+    MoveWindow(g_view.view, width - margin - 84 - gap - 84, input_row, 84, row_height, TRUE);
+    MoveWindow(g_view.send, width - margin - 84, input_row, 84, row_height, TRUE);
+    MoveWindow(g_view.newchat, margin, tool_row, newchat_width, row_height, TRUE);
+    MoveWindow(g_view.archive, margin + newchat_width + gap, tool_row,
+               archive_width, row_height, TRUE);
+}
+
+/* Apply the demo-mode presentation to the host/pairing editors.  Only the
+ * displayed text changes; g_state.host / token and the ini stay real. */
+static void gui_apply_hide_mode(void)
+{
+    char host[64];
+    int hidden;
+
+    EnterCriticalSection(&g_state.lock);
+    hidden = g_state.hide_sensitive;
+    str_copy(host, sizeof(host), g_state.host);
+    LeaveCriticalSection(&g_state.lock);
+    if (g_view.host != NULL) {
+        if (hidden) {
+            SetWindowTextA(g_view.host, "[IP已隐藏]");
+            SendMessageA(g_view.host, EM_SETREADONLY, (WPARAM)TRUE, 0);
+        } else {
+            SetWindowTextA(g_view.host, host[0] != '\0' ? host : "127.0.0.1");
+            SendMessageA(g_view.host, EM_SETREADONLY, (WPARAM)FALSE, 0);
+        }
+    }
+    if (g_view.code != NULL) {
+        SendMessageA(g_view.code, EM_SETPASSWORDCHAR,
+                     (WPARAM)(hidden ? (unsigned char)'*' : (unsigned char)0), 0);
+        InvalidateRect(g_view.code, NULL, TRUE);
+    }
+}
+
+static int hide_sensitive_active(void)
+{
+    int hidden;
+
+    EnterCriticalSection(&g_state.lock);
+    hidden = g_state.hide_sensitive;
+    LeaveCriticalSection(&g_state.lock);
+    return hidden;
 }
 
 static void gui_create_controls(HWND hwnd)
@@ -4601,6 +5537,9 @@ static void gui_create_controls(HWND hwnd)
                                      static_style, IDC_HINT);
 
     g_view.status = gui_create_control(hwnd, "STATIC", "未连接", static_style, IDC_STATUS);
+    g_view.hide = gui_create_control(hwnd, "BUTTON", "隐藏敏感信息",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                     IDC_HIDE);
     g_view.label_tasks = gui_create_control(hwnd, "STATIC", "任务记录", static_style, IDC_LABEL_TASKS);
     g_view.tasks = gui_create_control(hwnd, "LISTBOX", "", list_style | WS_TABSTOP, IDC_TASKS);
     g_view.label_log = gui_create_control(hwnd, "STATIC", "运行日志", static_style, IDC_LABEL_LOG);
@@ -4620,6 +5559,8 @@ static void gui_create_controls(HWND hwnd)
     }
     g_view.send = gui_create_control(hwnd, "BUTTON", "发送", button_style, IDC_SEND);
     g_view.view = gui_create_control(hwnd, "BUTTON", "查看全文", button_style, IDC_VIEW);
+    g_view.newchat = gui_create_control(hwnd, "BUTTON", "新建对话", button_style, IDC_NEWCHAT);
+    g_view.archive = gui_create_control(hwnd, "BUTTON", "历史归档", button_style, IDC_ARCHIVE);
 
     SetWindowTextA(g_view.port, "8765");
     if (g_state.host[0] != '\0') {
@@ -4635,13 +5576,22 @@ static void gui_create_controls(HWND hwnd)
     EnterCriticalSection(&g_state.lock);
     g_view.seen_endpoint = g_state.endpoint_seq;
     LeaveCriticalSection(&g_state.lock);
+    /* Restore the persisted demo-mode checkbox and apply its presentation
+     * before the first paint. */
+    if (g_view.hide != NULL) {
+        SendMessageA(g_view.hide, BM_SETCHECK,
+                     (WPARAM)(hide_sensitive_active() ? BST_CHECKED : BST_UNCHECKED), 0);
+    }
+    gui_apply_hide_mode();
 }
 
 /* Append only the newly published rows so the listboxes do not flicker. */
 static void gui_refresh(void)
 {
     char status[200];
+    char status_display[512];
     char line[DSH98_LOG_LINE];
+    char task_display[512];
     char host_text[64];
     char port_text[16];
     unsigned long log_seq;
@@ -4650,6 +5600,7 @@ static void gui_refresh(void)
     int endpoint_port;
     int count;
     int log_eol;
+    int hide_sensitive;
 
     if (g_view.hwnd == NULL) {
         return;
@@ -4659,18 +5610,21 @@ static void gui_refresh(void)
     log_seq = g_state.log_seq;
     task_seq = g_state.task_seq;
     endpoint_seq = g_state.endpoint_seq;
+    hide_sensitive = g_state.hide_sensitive;
     LeaveCriticalSection(&g_state.lock);
-    SetWindowTextA(g_view.status, status);
+    redact_sensitive_text(status, status_display, sizeof(status_display));
+    SetWindowTextA(g_view.status, status_display);
 
     /* UDP discovery publishes host/port from the worker thread; mirror the
      * new endpoint into the "服务器/端口" edit boxes so a following
-     * "配对并连接" click targets the discovered host, not the stale default. */
+     * "配对并连接" click targets the discovered host, not the stale default.
+     * In demo mode the host stays masked while the port may still update. */
     if (endpoint_seq != g_view.seen_endpoint) {
         EnterCriticalSection(&g_state.lock);
         str_copy(host_text, sizeof(host_text), g_state.host);
         endpoint_port = g_state.port;
         LeaveCriticalSection(&g_state.lock);
-        if (host_text[0] != '\0') {
+        if (host_text[0] != '\0' && !hide_sensitive) {
             SetWindowTextA(g_view.host, host_text);
         }
         sprintf(port_text, "%d", endpoint_port);
@@ -4679,10 +5633,21 @@ static void gui_refresh(void)
     }
 
     if (log_seq < g_view.seen_log) {
+        g_log_buffer[0] = '\0';
         SetWindowTextA(g_view.log, "");
         g_view.seen_log = 0;
     }
-    if (log_seq > g_view.seen_log) {
+    if (hide_sensitive) {
+        /* Demo mode renders whole logical lines, so the EDIT is always
+         * rebuilt from the raw ring instead of incrementally appended. */
+        if (log_seq != g_view.seen_log) {
+            SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)FALSE, 0);
+            gui_log_rebuild(log_seq);
+            g_view.seen_log = log_seq;
+            SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)TRUE, 0);
+            InvalidateRect(g_view.log, NULL, TRUE);
+        }
+    } else if (log_seq > g_view.seen_log) {
         /* Batch appends with redraw disabled: a long reply is several ring
          * entries, and repainting the EDIT after every entry is what made
          * Win98 stutter.  One repaint at the end is enough. */
@@ -4712,7 +5677,8 @@ static void gui_refresh(void)
         EnterCriticalSection(&g_state.lock);
         str_copy(line, sizeof(line), g_state.task_ring[g_view.seen_task % DSH98_TASK_MAX]);
         LeaveCriticalSection(&g_state.lock);
-        SendMessageA(g_view.tasks, LB_ADDSTRING, 0, (LPARAM)line);
+        redact_sensitive_text(line, task_display, sizeof(task_display));
+        SendMessageA(g_view.tasks, LB_ADDSTRING, 0, (LPARAM)task_display);
         g_view.seen_task++;
         count = (int)SendMessageA(g_view.tasks, LB_GETCOUNT, 0, 0);
         if (count > DSH98_TASK_MAX) {
@@ -4728,6 +5694,7 @@ static void gui_apply_host_port(void)
     char host[64];
     char port_text[16];
     long port;
+    int hidden;
 
     GetWindowTextA(g_view.host, host, (int)sizeof(host));
     host[sizeof(host) - 1] = '\0';
@@ -4737,7 +5704,10 @@ static void gui_apply_host_port(void)
     str_trim(port_text);
     port = strtol(port_text, NULL, 10);
     EnterCriticalSection(&g_state.lock);
-    if (host[0] != '\0') {
+    hidden = g_state.hide_sensitive;
+    /* Never overwrite the real host with the demo mask; the port still
+     * applies so the connection remains usable while hidden. */
+    if (host[0] != '\0' && !hidden) {
         str_copy(g_state.host, sizeof(g_state.host), host);
     }
     if (port > 0 && port <= 65535) {
@@ -4765,6 +5735,8 @@ typedef struct viewer_state {
     HWND next;
     HWND open;
     sbuf data;
+    sbuf display;
+    int display_hidden;
     int loaded;
     size_t page_start[DSH98_VIEW_MAX_PAGES];
     unsigned long page_count;
@@ -4838,27 +5810,50 @@ static void viewer_render(void)
     if (g_viewer.page + 1 < g_viewer.page_count) {
         end = g_viewer.page_start[g_viewer.page + 1];
     } else {
-        end = g_viewer.data.len;
+        end = g_viewer.display.len;
     }
     length = end - start;
     if (length > DSH98_VIEW_PAGE) {
         length = DSH98_VIEW_PAGE;
     }
-    memcpy(g_viewer_page, g_viewer.data.data + start, length);
+    memcpy(g_viewer_page, g_viewer.display.data + start, length);
     g_viewer_page[length] = '\0';
     SetWindowTextA(g_viewer.edit, g_viewer_page);
     SendMessageA(g_viewer.edit, EM_SETSEL, 0, 0);
     SendMessageA(g_viewer.edit, EM_SCROLLCARET, 0, 0);
     str_format(status, sizeof(status), "第 %lu / %lu 页 · 共 %lu 字节",
-               g_viewer.page + 1, g_viewer.page_count, (unsigned long)g_viewer.data.len);
+               g_viewer.page + 1, g_viewer.page_count,
+               (unsigned long)g_viewer.display.len);
     SetWindowTextA(g_viewer.status, status);
+}
+
+/* Re-split the current display buffer into 16 KB, GBK/CRLF-aligned pages. */
+static void viewer_build_pages(void)
+{
+    size_t start;
+    size_t cut;
+
+    g_viewer.page = 0;
+    g_viewer.page_count = 0;
+    start = 0;
+    while (start < g_viewer.display.len &&
+           g_viewer.page_count < DSH98_VIEW_MAX_PAGES) {
+        cut = gbk_chunk_length(g_viewer.display.data + start,
+                               g_viewer.display.len - start, DSH98_VIEW_PAGE);
+        if (cut == 0) {
+            break;
+        }
+        g_viewer.page_start[g_viewer.page_count] = start;
+        g_viewer.page_count++;
+        start += cut;
+    }
 }
 
 static int viewer_load(const char *path)
 {
     sbuf fresh;
-    size_t start;
-    size_t cut;
+    sbuf display;
+    int hidden;
     int truncated;
 
     if (path == NULL || path[0] == '\0') {
@@ -4872,26 +5867,53 @@ static int viewer_load(const char *path)
         sb_free(&fresh);
         return 0;
     }
+    if (!sb_init(&display, fresh.len + 64)) {
+        sb_free(&fresh);
+        return 0;
+    }
+    hidden = hide_sensitive_active();
+    if (hidden) {
+        redact_sensitive_to_sbuf(fresh.data, &display);
+    } else {
+        sb_append(&display, fresh.data, fresh.len);
+    }
     if (g_viewer.loaded) {
         sb_free(&g_viewer.data);
+        sb_free(&g_viewer.display);
     }
     g_viewer.data = fresh;
+    g_viewer.display = display;
+    g_viewer.display_hidden = hidden ? 1 : 0;
     g_viewer.loaded = 1;
-    g_viewer.page = 0;
-    g_viewer.page_count = 0;
-    start = 0;
-    while (start < g_viewer.data.len && g_viewer.page_count < DSH98_VIEW_MAX_PAGES) {
-        cut = gbk_chunk_length(g_viewer.data.data + start,
-                               g_viewer.data.len - start, DSH98_VIEW_PAGE);
-        if (cut == 0) {
-            break;
-        }
-        g_viewer.page_start[g_viewer.page_count] = start;
-        g_viewer.page_count++;
-        start += cut;
-    }
+    viewer_build_pages();
     viewer_render();
     return 1;
+}
+
+/* Rebuild the rendered text when demo mode is toggled while the pager is
+ * open.  The raw file bytes in g_viewer.data are never modified. */
+static void viewer_apply_hide_mode(void)
+{
+    sbuf rebuilt;
+    int hidden;
+
+    if (!g_viewer.loaded || g_viewer.data.data == NULL) {
+        return;
+    }
+    hidden = hide_sensitive_active();
+    if (!sb_init(&rebuilt, g_viewer.data.len + 64)) {
+        return;
+    }
+    if (hidden) {
+        redact_sensitive_to_sbuf(g_viewer.data.data, &rebuilt);
+    } else {
+        sb_append(&rebuilt, g_viewer.data.data, g_viewer.data.len);
+    }
+    sb_free(&g_viewer.display);
+    g_viewer.display = rebuilt;
+    g_viewer.display_hidden = hidden ? 1 : 0;
+    viewer_build_pages();
+    viewer_render();
 }
 
 static void viewer_open_dialog(HWND owner)
@@ -5000,6 +6022,8 @@ static LRESULT CALLBACK viewer_window_proc(HWND hwnd, UINT message,
             sb_free(&g_viewer.data);
             g_viewer.loaded = 0;
         }
+        sb_free(&g_viewer.display);
+        g_viewer.display_hidden = 0;
         g_viewer.hwnd = NULL;
         g_viewer.edit = NULL;
         g_viewer.status = NULL;
@@ -5079,15 +6103,659 @@ static void viewer_create(HWND owner, const char *path)
 static void open_viewer(HWND owner)
 {
     char latest[MAX_PATH * 2];
+    char session_path[MAX_PATH * 2];
+    char session_id[64];
 
     if (g_viewer.hwnd != NULL) {
         ShowWindow(g_viewer.hwnd, SW_RESTORE);
         SetForegroundWindow(g_viewer.hwnd);
         return;
     }
+    /* A valid session id always wins: show its transcript when it exists,
+     * otherwise open an empty pager instead of stale one-shot chat_*.txt
+     * text left over from a different (or newly reset) conversation. */
+    session_id[0] = '\0';
+    EnterCriticalSection(&g_state.lock);
+    str_copy(session_id, sizeof(session_id), g_state.session_id);
+    LeaveCriticalSection(&g_state.lock);
+    if (session_id_valid(session_id)) {
+        if (session_file_path(session_path, sizeof(session_path), session_id) &&
+            file_exists(session_path)) {
+            viewer_create(owner, session_path);
+        } else {
+            viewer_create(owner, NULL);
+        }
+        return;
+    }
+    /* Legacy fallback only when no valid session id is known. */
     latest[0] = '\0';
     chat_inbox_latest(latest, sizeof(latest));
     viewer_create(owner, latest[0] != '\0' ? latest : NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.2.0 archive browser (native modal Win32 dialog)                  */
+/* ------------------------------------------------------------------ */
+#define DSH98_ARCHIVE_CLASS   "DSH98ArchiveWnd"
+#define IDC_ARCHIVE_LIST      2101
+#define IDC_ARCHIVE_VIEW      2102
+#define IDC_ARCHIVE_ACTIVATE  2103
+#define IDC_ARCHIVE_CLOSE     2104
+
+typedef struct archive_dialog {
+    HWND hwnd;
+    HWND list;
+    HWND view;
+    HWND activate;
+    HWND close_button;
+    int count;
+    char ids[DSH98_ARCHIVE_MAX][64];
+    char lines[DSH98_ARCHIVE_MAX][DSH98_ARCHIVE_LINE];
+    char selected_id[64];
+    int selected_action;
+    int closed;
+} archive_dialog;
+
+static archive_dialog g_archive;
+static int g_archive_class = 0;
+
+/* "2026-12-11T01:02:03Z" -> "12-11 01:02"; anything unexpected is shown
+ * unchanged so a protocol change never blanks the list. */
+static void archive_display_time(const char *iso, char *out, size_t size)
+{
+    size_t length;
+
+    if (out == NULL || size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (iso == NULL) {
+        return;
+    }
+    length = strlen(iso);
+    if (length < 16 || iso[4] != '-' || iso[7] != '-' ||
+        (iso[10] != 'T' && iso[10] != ' ')) {
+        str_copy(out, size, iso);
+        return;
+    }
+    if (size < 12) {
+        str_copy(out, size, iso);
+        return;
+    }
+    out[0] = iso[5];
+    out[1] = iso[6];
+    out[2] = '-';
+    out[3] = iso[8];
+    out[4] = iso[9];
+    out[5] = ' ';
+    out[6] = iso[11];
+    out[7] = iso[12];
+    out[8] = ':';
+    out[9] = iso[14];
+    out[10] = iso[15];
+    out[11] = '\0';
+}
+
+static void archive_dialog_layout(HWND hwnd)
+{
+    RECT client;
+    int width;
+    int height;
+    int margin;
+    int row_height;
+    int buttons_top;
+    int list_height;
+
+    if (g_archive.list == NULL || GetClientRect(hwnd, &client) == FALSE) {
+        return;
+    }
+    width = (int)(client.right - client.left);
+    height = (int)(client.bottom - client.top);
+    if (width < 200 || height < 160) {
+        return;
+    }
+    margin = 8;
+    row_height = 26;
+    buttons_top = height - margin - row_height;
+    list_height = buttons_top - margin - 6 - margin;
+    if (list_height < 40) {
+        list_height = 40;
+    }
+    MoveWindow(g_archive.list, margin, margin, width - margin * 2, list_height, TRUE);
+    MoveWindow(g_archive.view, margin, buttons_top, 96, row_height, TRUE);
+    MoveWindow(g_archive.activate, margin + 96 + 6, buttons_top, 96, row_height, TRUE);
+    MoveWindow(g_archive.close_button, width - margin - 84, buttons_top, 84, row_height, TRUE);
+}
+
+/* 1 = 查看归档, 2 = 切换继续.  The selection is copied into the result buffer
+ * and the dialog is destroyed; archive_dialog_run() publishes the request
+ * after its modal message loop returns. */
+static void archive_dialog_choose(int action)
+{
+    int index;
+
+    if (g_archive.count <= 0) {
+        MessageBoxA(g_archive.hwnd, "暂无历史会话。", "DSH-98 历史归档",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    index = (int)SendMessageA(g_archive.list, LB_GETCURSEL, 0, 0);
+    if (index < 0 || index >= g_archive.count) {
+        MessageBoxA(g_archive.hwnd, "请先在列表中选择一个会话。", "DSH-98 历史归档",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!session_id_valid(g_archive.ids[index])) {
+        return;
+    }
+    str_copy(g_archive.selected_id, sizeof(g_archive.selected_id), g_archive.ids[index]);
+    g_archive.selected_action = action;
+    DestroyWindow(g_archive.hwnd);
+}
+
+static LRESULT CALLBACK archive_window_proc(HWND hwnd, UINT message,
+                                            WPARAM wparam, LPARAM lparam)
+{
+    HFONT font;
+    int index;
+
+    switch (message) {
+    case WM_CREATE:
+        g_archive.hwnd = hwnd;
+        font = (HFONT)GetStockObject(ANSI_VAR_FONT);
+        g_archive.list = CreateWindowExA(0, "LISTBOX", "",
+                                         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+                                         WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
+                                         0, 0, 10, 10, hwnd,
+                                         (HMENU)IDC_ARCHIVE_LIST, g_instance, NULL);
+        g_archive.view = CreateWindowExA(0, "BUTTON", "查看归档",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         0, 0, 10, 10, hwnd,
+                                         (HMENU)IDC_ARCHIVE_VIEW, g_instance, NULL);
+        g_archive.activate = CreateWindowExA(0, "BUTTON", "切换继续",
+                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                             0, 0, 10, 10, hwnd,
+                                             (HMENU)IDC_ARCHIVE_ACTIVATE, g_instance, NULL);
+        g_archive.close_button = CreateWindowExA(0, "BUTTON", "关闭",
+                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                 0, 0, 10, 10, hwnd,
+                                                 (HMENU)IDC_ARCHIVE_CLOSE, g_instance, NULL);
+        if (font != NULL) {
+            if (g_archive.list != NULL) {
+                SendMessageA(g_archive.list, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+            }
+            if (g_archive.view != NULL) {
+                SendMessageA(g_archive.view, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+            }
+            if (g_archive.activate != NULL) {
+                SendMessageA(g_archive.activate, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+            }
+            if (g_archive.close_button != NULL) {
+                SendMessageA(g_archive.close_button, WM_SETFONT, (WPARAM)font, (LPARAM)1);
+            }
+        }
+        if (g_archive.count > 0) {
+            for (index = 0; index < g_archive.count; index++) {
+                SendMessageA(g_archive.list, LB_ADDSTRING, 0, (LPARAM)g_archive.lines[index]);
+            }
+            SendMessageA(g_archive.list, LB_SETCURSEL, 0, 0);
+        } else {
+            SendMessageA(g_archive.list, LB_ADDSTRING, 0,
+                         (LPARAM)"（暂无历史会话，发送一条消息即可创建）");
+            EnableWindow(g_archive.view, FALSE);
+            EnableWindow(g_archive.activate, FALSE);
+        }
+        archive_dialog_layout(hwnd);
+        return 0;
+    case WM_SIZE:
+        archive_dialog_layout(hwnd);
+        return 0;
+    case WM_COMMAND:
+        switch ((int)LOWORD(wparam)) {
+        case IDC_ARCHIVE_LIST:
+            if (HIWORD(wparam) == LBN_DBLCLK) {
+                archive_dialog_choose(1);
+            }
+            return 0;
+        case IDC_ARCHIVE_VIEW:
+            archive_dialog_choose(1);
+            return 0;
+        case IDC_ARCHIVE_ACTIVATE:
+            archive_dialog_choose(2);
+            return 0;
+        case IDC_ARCHIVE_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_archive.closed = 1;
+        g_archive.hwnd = NULL;
+        g_archive.list = NULL;
+        g_archive.view = NULL;
+        g_archive.activate = NULL;
+        g_archive.close_button = NULL;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+/* Native modal dialog: the owner is disabled, an inner message loop runs
+ * until the archive window is destroyed, then the owner is re-enabled.  The
+ * list is filled from a snapshot of the shared arrays taken under the lock
+ * before creation, so the modal loop never touches shared state. */
+static void archive_dialog_run(HWND owner)
+{
+    WNDCLASSA window_class;
+    MSG message;
+    RECT work;
+    char selected[64];
+    int selected_action;
+    int work_width;
+    int work_height;
+    int width;
+    int height;
+    int x;
+    int y;
+    int index;
+
+    if (g_archive.hwnd != NULL) {
+        SetForegroundWindow(g_archive.hwnd);
+        return;
+    }
+    if (!g_archive_class) {
+        ZeroMemory(&window_class, sizeof(window_class));
+        window_class.lpfnWndProc = archive_window_proc;
+        window_class.hInstance = g_instance;
+        window_class.hIcon = LoadIconA(g_instance, MAKEINTRESOURCEA(DSH98_ICON_ID));
+        if (window_class.hIcon == NULL) {
+            window_class.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+        }
+        window_class.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        window_class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        window_class.lpszClassName = DSH98_ARCHIVE_CLASS;
+        if (RegisterClassA(&window_class) == 0) {
+            return;
+        }
+        g_archive_class = 1;
+    }
+    ZeroMemory(&g_archive, sizeof(g_archive));
+    EnterCriticalSection(&g_state.lock);
+    g_archive.count = g_state.archive_count;
+    if (g_archive.count < 0) {
+        g_archive.count = 0;
+    }
+    if (g_archive.count > DSH98_ARCHIVE_MAX) {
+        g_archive.count = DSH98_ARCHIVE_MAX;
+    }
+    for (index = 0; index < g_archive.count; index++) {
+        str_copy(g_archive.ids[index], sizeof(g_archive.ids[index]),
+                 g_state.archive_ids[index]);
+        str_copy(g_archive.lines[index], sizeof(g_archive.lines[index]),
+                 g_state.archive_lines[index]);
+    }
+    LeaveCriticalSection(&g_state.lock);
+
+    gui_work_area(&work);
+    work_width = (int)(work.right - work.left);
+    work_height = (int)(work.bottom - work.top);
+    width = 560;
+    height = 380;
+    if (work_width > 0 && width > work_width - 8) {
+        width = work_width - 8;
+    }
+    if (work_height > 0 && height > work_height - 8) {
+        height = work_height - 8;
+    }
+    if (width < 360) {
+        width = 360;
+    }
+    if (height < 240) {
+        height = 240;
+    }
+    x = (int)work.left + (work_width - width) / 2;
+    y = (int)work.top + (work_height - height) / 2;
+    if (x < (int)work.left) {
+        x = (int)work.left;
+    }
+    if (y < (int)work.top) {
+        y = (int)work.top;
+    }
+
+    g_archive.closed = 0;
+    g_archive.selected_action = 0;
+    g_archive.selected_id[0] = '\0';
+    g_archive.hwnd = CreateWindowExA(0, DSH98_ARCHIVE_CLASS, "DSH-98 历史归档",
+                                     WS_OVERLAPPEDWINDOW | WS_CAPTION, x, y, width, height,
+                                     owner, NULL, g_instance, NULL);
+    if (g_archive.hwnd == NULL) {
+        ZeroMemory(&g_archive, sizeof(g_archive));
+        return;
+    }
+    if (owner != NULL) {
+        EnableWindow(owner, FALSE);
+    }
+    ShowWindow(g_archive.hwnd, SW_SHOW);
+    UpdateWindow(g_archive.hwnd);
+    message.message = 0;
+    while (GetMessageA(&message, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageA(g_archive.hwnd, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageA(&message);
+        }
+    }
+    if (owner != NULL) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (message.message == WM_QUIT && !g_archive.closed) {
+        PostQuitMessage((int)message.wParam);
+    }
+    selected_action = g_archive.selected_action;
+    str_copy(selected, sizeof(selected), g_archive.selected_id);
+    ZeroMemory(&g_archive, sizeof(g_archive));
+    if (selected_action != 0 && session_id_valid(selected)) {
+        EnterCriticalSection(&g_state.lock);
+        if (selected_action == 1) {
+            str_copy(g_state.archive_open_id, sizeof(g_state.archive_open_id), selected);
+            g_state.archive_open_request = 1;
+        } else {
+            str_copy(g_state.archive_activate_id, sizeof(g_state.archive_activate_id),
+                     selected);
+            g_state.archive_activate_request = 1;
+        }
+        LeaveCriticalSection(&g_state.lock);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.2.0 session worker helpers (network I/O off the UI thread)       */
+/* ------------------------------------------------------------------ */
+static int client_new_chat(const client_conn *conn, char *session_id_out,
+                           size_t session_id_size, char *title_out, size_t title_size,
+                           char *error, size_t error_size)
+{
+    http_resp response;
+    jpool pool;
+    jval *root;
+    const char *session_value;
+    const char *title_value;
+    int result;
+    int parsed;
+
+    error[0] = '\0';
+    if (session_id_out != NULL && session_id_size > 0) {
+        session_id_out[0] = '\0';
+    }
+    if (title_out != NULL && title_size > 0) {
+        title_out[0] = '\0';
+    }
+    root = NULL;
+    parsed = 0;
+    ZeroMemory(&pool, sizeof(pool));
+    http_resp_init(&response);
+    result = client_json_call(conn, "/chat/new", "{}", 2, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, error_size);
+    if (result == DSH98_RESULT_OK &&
+        jparse(response.body.data, response.body.len, &pool, &root)) {
+        parsed = 1;
+        session_value = jv_member_string(root, "session_id");
+        if (!session_id_valid(session_value)) {
+            str_copy(error, error_size, "新建对话响应缺少有效会话 ID");
+            result = DSH98_RESULT_ERROR;
+        } else {
+            if (session_id_out != NULL && session_id_size > 0) {
+                str_copy(session_id_out, session_id_size, session_value);
+            }
+            title_value = jv_member_string(root, "title");
+            if (title_out != NULL && title_size > 0) {
+                str_copy(title_out, title_size,
+                         title_value[0] != '\0' ? title_value : "新对话");
+            }
+        }
+    } else if (result == DSH98_RESULT_OK) {
+        str_copy(error, error_size, "新建对话响应不是有效 JSON");
+        result = DSH98_RESULT_ERROR;
+    }
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    http_resp_free(&response);
+    return result;
+}
+
+/* GET /chat/sessions -> shared archive arrays + WM_APP+1 notification. */
+static int client_session_list(client_conn *conn)
+{
+    char error[256];
+    char ids[DSH98_ARCHIVE_MAX][64];
+    char lines[DSH98_ARCHIVE_MAX][DSH98_ARCHIVE_LINE];
+    char line[DSH98_ARCHIVE_LINE];
+    char redacted[1024];
+    char stamp[24];
+    char tag[16];
+    const char *session_value;
+    const char *title_value;
+    const char *updated_value;
+    http_resp response;
+    jpool pool;
+    jval *root;
+    jval *sessions;
+    jval *item;
+    int count;
+    int index;
+    int result;
+    int active;
+    int archived;
+    long turns;
+
+    count = 0;
+    root = NULL;
+    error[0] = '\0';
+    ZeroMemory(&pool, sizeof(pool));
+    http_resp_init(&response);
+    result = http_request(conn, "GET", "/chat/sessions", NULL, 0, 1, &response,
+                          DSH98_HTTP_TIMEOUT_MS);
+    if (result != 0) {
+        http_resp_free(&response);
+        state_logf("获取历史会话失败：%s", "无法连接主机");
+        return 0;
+    }
+    if (response.status != 200) {
+        http_error_text(&response, error, sizeof(error));
+        http_resp_free(&response);
+        state_logf("获取历史会话失败：%s", error);
+        return 0;
+    }
+    if (!jparse(response.body.data, response.body.len, &pool, &root)) {
+        http_resp_free(&response);
+        state_logf("获取历史会话失败：%s", "响应不是有效 JSON");
+        return 0;
+    }
+    sessions = jv_member(root, "sessions");
+    if (sessions != NULL && sessions->type == JV_ARRAY) {
+        item = sessions->child;
+        while (item != NULL && count < DSH98_ARCHIVE_MAX) {
+            if (item->type == JV_OBJECT) {
+                session_value = jv_member_string(item, "session_id");
+                if (session_value[0] != '\0' && session_id_valid(session_value)) {
+                    title_value = jv_member_string(item, "title");
+                    if (title_value[0] == '\0') {
+                        title_value = "新对话";
+                    }
+                    updated_value = jv_member_string(item, "updated_at");
+                    archive_display_time(updated_value, stamp, sizeof(stamp));
+                    active = jv_bool(jv_member(item, "is_active"));
+                    archived = jv_bool(jv_member(item, "archived"));
+                    turns = jv_member_int(item, "turn_count");
+                    if (active) {
+                        str_copy(tag, sizeof(tag), "[活跃]");
+                    } else if (archived) {
+                        str_copy(tag, sizeof(tag), "[已归档]");
+                    } else {
+                        str_copy(tag, sizeof(tag), "[会话]");
+                    }
+                    str_format(line, sizeof(line), "%s %s · %ld 轮 · %s",
+                               tag, title_value, turns, stamp);
+                    redact_sensitive_text(line, redacted, sizeof(redacted));
+                    str_copy(ids[count], sizeof(ids[count]), session_value);
+                    str_copy(lines[count], sizeof(lines[count]), redacted);
+                    count++;
+                }
+            }
+            item = item->next;
+        }
+    }
+    jpool_free(&pool);
+    http_resp_free(&response);
+    EnterCriticalSection(&g_state.lock);
+    g_state.archive_count = count;
+    ZeroMemory(g_state.archive_ids, sizeof(g_state.archive_ids));
+    ZeroMemory(g_state.archive_lines, sizeof(g_state.archive_lines));
+    for (index = 0; index < count; index++) {
+        str_copy(g_state.archive_ids[index], sizeof(g_state.archive_ids[index]),
+                 ids[index]);
+        str_copy(g_state.archive_lines[index], sizeof(g_state.archive_lines[index]),
+                 lines[index]);
+    }
+    LeaveCriticalSection(&g_state.lock);
+    if (g_view.hwnd != NULL) {
+        PostMessageA(g_view.hwnd, DSH98_WM_ARCHIVE_LIST, 0, 0);
+    }
+    return 1;
+}
+
+/* GET /chat/sessions/<id>: save the GBK+CRLF transcript body verbatim to
+ * inbox\archive_<id>.txt through .part + MoveFileA, then ask the UI thread
+ * to open it in the paged viewer. */
+static int client_session_transcript(client_conn *conn, const char *session_id)
+{
+    char request_path[96];
+    char exe_dir[MAX_PATH];
+    char inbox[MAX_PATH * 2];
+    char name[96];
+    char target[MAX_PATH * 2];
+    char part[MAX_PATH * 2];
+    char error[256];
+    http_resp response;
+    int result;
+
+    if (!session_id_valid(session_id)) {
+        state_logf("查看归档失败：%s", "会话 ID 非法");
+        return 0;
+    }
+    str_format(request_path, sizeof(request_path), "/chat/sessions/%s", session_id);
+    http_resp_init(&response);
+    result = http_request(conn, "GET", request_path, NULL, 0, 1, &response,
+                          DSH98_ARCHIVE_TIMEOUT_MS);
+    if (result != 0) {
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", "无法连接主机");
+        return 0;
+    }
+    if (response.status != 200) {
+        http_error_text(&response, error, sizeof(error));
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", error);
+        return 0;
+    }
+    path_exe_dir(exe_dir, sizeof(exe_dir));
+    path_join(inbox, sizeof(inbox), exe_dir, DSH98_INBOX_DIR);
+    if (!dir_ensure(inbox)) {
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", "无法创建 inbox 目录");
+        return 0;
+    }
+    str_format(name, sizeof(name), "archive_%s.txt", session_id);
+    if (!path_join_checked(target, sizeof(target), inbox, name) ||
+        strlen(target) + 8 > sizeof(part)) {
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", "归档文件路径过长");
+        return 0;
+    }
+    str_format(part, sizeof(part), "%s.part", target);
+    if (!write_bytes_chunked(part, response.body.data, response.body.len)) {
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", "写入归档文件失败");
+        return 0;
+    }
+    DeleteFileA(target);
+    if (MoveFileA(part, target) == FALSE) {
+        DeleteFileA(part);
+        http_resp_free(&response);
+        state_logf("查看归档失败：%s", "归档文件落盘失败");
+        return 0;
+    }
+    EnterCriticalSection(&g_state.lock);
+    str_copy(g_state.archive_open_path, sizeof(g_state.archive_open_path), target);
+    LeaveCriticalSection(&g_state.lock);
+    http_resp_free(&response);
+    state_logf("会话归档已保存：inbox\\%s", name);
+    if (g_view.hwnd != NULL) {
+        PostMessageA(g_view.hwnd, DSH98_WM_ARCHIVE_OPEN, 0, 0);
+    }
+    return 1;
+}
+
+/* POST /chat/sessions/<id>/activate: switch the desktop-side active session,
+ * keep the local transcript file untouched (later turns append to it). */
+static int client_session_activate(client_conn *conn, const char *session_id)
+{
+    char request_path[96];
+    char title[72];
+    char error[256];
+    http_resp response;
+    jpool pool;
+    jval *root;
+    const char *title_value;
+    int result;
+    int parsed;
+
+    if (!session_id_valid(session_id)) {
+        state_logf("切换会话失败：%s", "会话 ID 非法");
+        return 0;
+    }
+    title[0] = '\0';
+    parsed = 0;
+    root = NULL;
+    error[0] = '\0';
+    ZeroMemory(&pool, sizeof(pool));
+    str_format(request_path, sizeof(request_path), "/chat/sessions/%s/activate", session_id);
+    http_resp_init(&response);
+    result = client_json_call(conn, request_path, "{}", 2, 1, &response,
+                              DSH98_HTTP_TIMEOUT_MS, error, sizeof(error));
+    if (result != DSH98_RESULT_OK) {
+        http_resp_free(&response);
+        state_logf("切换会话失败：%s", error);
+        return 0;
+    }
+    if (jparse(response.body.data, response.body.len, &pool, &root)) {
+        parsed = 1;
+        title_value = jv_member_string(root, "title");
+        str_copy(title, sizeof(title), title_value);
+    }
+    http_resp_free(&response);
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    EnterCriticalSection(&g_state.lock);
+    str_copy(g_state.session_id, sizeof(g_state.session_id), session_id);
+    if (title[0] != '\0') {
+        str_copy(g_state.session_title, sizeof(g_state.session_title), title);
+    }
+    LeaveCriticalSection(&g_state.lock);
+    state_clear_log();
+    config_save();
+    state_logf("--- 已切换对话 (%s) ---", session_id);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -5103,6 +6771,10 @@ static DWORD WINAPI client_worker(LPVOID parameter)
     int discover_request;
     int pair_request;
     int chat_request;
+    int newchat_request;
+    int archive_list_request;
+    int archive_open_request;
+    int archive_activate_request;
     int connected;
     int result;
     int udp_port;
@@ -5110,6 +6782,11 @@ static DWORD WINAPI client_worker(LPVOID parameter)
     int found_port;
     char new_token[65];
     char new_device[64];
+    char archive_view_id[64];
+    char archive_activate_id[64];
+    char chat_session_id[64];
+    char chat_title[72];
+    char session_path[MAX_PATH * 2];
     sbuf reply;
 
     (void)parameter;
@@ -5123,8 +6800,16 @@ static DWORD WINAPI client_worker(LPVOID parameter)
         discover_request = 0;
         pair_request = 0;
         chat_request = 0;
+        newchat_request = 0;
+        archive_list_request = 0;
+        archive_open_request = 0;
+        archive_activate_request = 0;
         pair_code[0] = '\0';
         chat_text[0] = '\0';
+        archive_view_id[0] = '\0';
+        archive_activate_id[0] = '\0';
+        chat_session_id[0] = '\0';
+        chat_title[0] = '\0';
         udp_port = DSH98_DEFAULT_UDP_PORT;
         EnterCriticalSection(&g_state.lock);
         if (g_state.discover_request) {
@@ -5140,6 +6825,24 @@ static DWORD WINAPI client_worker(LPVOID parameter)
             g_state.chat_request = 0;
             chat_request = 1;
             str_copy(chat_text, sizeof(chat_text), g_state.chat_text);
+        }
+        if (g_state.newchat_request) {
+            g_state.newchat_request = 0;
+            newchat_request = 1;
+        }
+        if (g_state.archive_list_request) {
+            g_state.archive_list_request = 0;
+            archive_list_request = 1;
+        }
+        if (g_state.archive_open_request) {
+            g_state.archive_open_request = 0;
+            archive_open_request = 1;
+            str_copy(archive_view_id, sizeof(archive_view_id), g_state.archive_open_id);
+        }
+        if (g_state.archive_activate_request) {
+            g_state.archive_activate_request = 0;
+            archive_activate_request = 1;
+            str_copy(archive_activate_id, sizeof(archive_activate_id), g_state.archive_activate_id);
         }
         if (g_state.connect_request) {
             g_state.connect_request = 0;
@@ -5207,16 +6910,80 @@ static DWORD WINAPI client_worker(LPVOID parameter)
             }
         }
 
+        if (newchat_request) {
+            conn_sync_from_state(&conn);
+            if (!connected || conn.token[0] == '\0') {
+                state_logf("尚未连接主机，无法新建对话");
+            } else {
+                error[0] = '\0';
+                chat_session_id[0] = '\0';
+                chat_title[0] = '\0';
+                result = client_new_chat(&conn, chat_session_id, sizeof(chat_session_id),
+                                         chat_title, sizeof(chat_title), error, sizeof(error));
+                if (result == DSH98_RESULT_OK) {
+                    EnterCriticalSection(&g_state.lock);
+                    str_copy(g_state.session_id, sizeof(g_state.session_id), chat_session_id);
+                    str_copy(g_state.session_title, sizeof(g_state.session_title), chat_title);
+                    LeaveCriticalSection(&g_state.lock);
+                    if (session_file_path(session_path, sizeof(session_path), chat_session_id)) {
+                        DeleteFileA(session_path);
+                    }
+                    state_clear_log();
+                    config_save();
+                    state_logf("--- 已开启新对话 (%s) ---", chat_session_id);
+                } else {
+                    state_logf("新建对话失败：%s", error);
+                }
+            }
+        }
+
+        if (archive_list_request) {
+            conn_sync_from_state(&conn);
+            if (!connected || conn.token[0] == '\0') {
+                state_logf("尚未连接主机，无法获取历史会话");
+            } else {
+                client_session_list(&conn);
+            }
+        }
+
+        if (archive_open_request) {
+            conn_sync_from_state(&conn);
+            if (conn.token[0] == '\0') {
+                state_logf("尚未连接主机，无法查看归档");
+            } else {
+                client_session_transcript(&conn, archive_view_id);
+            }
+        }
+
+        if (archive_activate_request) {
+            conn_sync_from_state(&conn);
+            if (!connected || conn.token[0] == '\0') {
+                state_logf("尚未连接主机，无法切换会话");
+            } else {
+                client_session_activate(&conn, archive_activate_id);
+            }
+        }
+
         if (chat_request) {
             conn_sync_from_state(&conn);
             if (!connected) {
                 state_logf("尚未连接主机，无法发送对话");
             } else if (sb_init(&reply, 512)) {
                 error[0] = '\0';
+                chat_session_id[0] = '\0';
+                chat_title[0] = '\0';
                 client_log_user_text(chat_text);
-                result = client_chat(&conn, chat_text, &reply, error, sizeof(error));
+                result = client_chat(&conn, chat_text, &reply,
+                                     chat_session_id, sizeof(chat_session_id),
+                                     chat_title, sizeof(chat_title), error, sizeof(error));
                 if (result == DSH98_RESULT_OK) {
                     client_log_chat_reply("DSH：", reply.data);
+                    error[0] = '\0';
+                    if (!client_record_turn(chat_session_id, chat_title, chat_text,
+                                            reply.data, error, sizeof(error)) &&
+                        error[0] != '\0') {
+                        state_logf("保存会话记录失败：%s", error);
+                    }
                 } else if (result == DSH98_RESULT_AUTH) {
                     state_logf("对话被拒绝：%s", error);
                     state_clear_token();
@@ -5263,6 +7030,29 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
     case WM_TIMER:
         if (wparam == DSH98_TIMER_ID) {
             gui_refresh();
+        }
+        return 0;
+    case DSH98_WM_ARCHIVE_LIST:
+        archive_dialog_run(hwnd);
+        return 0;
+    case DSH98_WM_ARCHIVE_OPEN:
+        {
+            char path[MAX_PATH * 2];
+
+            EnterCriticalSection(&g_state.lock);
+            str_copy(path, sizeof(path), g_state.archive_open_path);
+            LeaveCriticalSection(&g_state.lock);
+            if (path[0] != '\0') {
+                /* One pager window only: reload in place when it already
+                 * exists instead of creating a duplicate reader. */
+                if (g_viewer.hwnd != NULL) {
+                    viewer_load(path);
+                    ShowWindow(g_viewer.hwnd, SW_RESTORE);
+                    SetForegroundWindow(g_viewer.hwnd);
+                } else {
+                    viewer_create(hwnd, path);
+                }
+            }
         }
         return 0;
     case WM_COMMAND:
@@ -5321,6 +7111,46 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
             return 0;
         case IDC_VIEW:
             open_viewer(hwnd);
+            return 0;
+        case IDC_NEWCHAT:
+            EnterCriticalSection(&g_state.lock);
+            g_state.newchat_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            return 0;
+        case IDC_ARCHIVE:
+            EnterCriticalSection(&g_state.lock);
+            g_state.archive_list_request = 1;
+            LeaveCriticalSection(&g_state.lock);
+            return 0;
+        case IDC_HIDE:
+            {
+                unsigned long log_seq;
+                int checked;
+
+                checked = (int)SendMessageA(g_view.hide, BM_GETCHECK, 0, 0);
+                EnterCriticalSection(&g_state.lock);
+                g_state.hide_sensitive = (checked == BST_CHECKED) ? 1 : 0;
+                log_seq = g_state.log_seq;
+                LeaveCriticalSection(&g_state.lock);
+                config_save();
+                gui_apply_hide_mode();
+                /* Force a full re-render from 0: the EDIT, the in-memory
+                 * rebuild buffer and the task list all restart empty. */
+                SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)FALSE, 0);
+                g_log_buffer[0] = '\0';
+                SetWindowTextA(g_view.log, "");
+                g_view.seen_log = 0;
+                gui_log_rebuild(log_seq);
+                g_view.seen_log = log_seq;
+                SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)TRUE, 0);
+                InvalidateRect(g_view.log, NULL, TRUE);
+                SendMessageA(g_view.tasks, LB_RESETCONTENT, 0, 0);
+                g_view.seen_task = 0;
+                if (g_viewer.hwnd != NULL) {
+                    viewer_apply_hide_mode();
+                }
+                gui_refresh();
+            }
             return 0;
         default:
             break;
@@ -5708,7 +7538,8 @@ static int headless_run(int argc, char *argv[])
     if (chat_text[0] != '\0') {
         if (sb_init(&reply, 512)) {
             error[0] = '\0';
-            result = client_chat(&conn, chat_text, &reply, error, sizeof(error));
+            result = client_chat(&conn, chat_text, &reply, NULL, 0, NULL, 0,
+                                 error, sizeof(error));
             if (result == DSH98_RESULT_OK) {
                 str_format(detail, sizeof(detail), "reply_len=%d",
                            (int)reply.len);

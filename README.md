@@ -2,13 +2,15 @@
 
 [中文](#中文) | [English](#english)
 
-![DSH-98 Bridge 在 Windows 98 SE 桌面上运行（IP 与设备 ID 已遮挡）](assets/win98-vm.png)
+![DSH-98 Bridge v1.2.0 在 Windows 98 SE 实机运行（内置隐藏敏感信息模式自动脱敏）](assets/win98-v120-main.png)
 
-*Windows 98 SE 桌面实机：Win98/XP 客户端、带工具的聊天与 16 KB 分页阅读（敏感信息已遮挡）。*
+*Windows 98 SE 实机运行 v1.2.0 客户端：已开启内置「隐藏敏感信息」模式，IP、设备 ID 与配对码由客户端自动遮蔽，无需后期手工打码。*  
+*Real Windows 98 SE running the v1.2.0 client with the built-in "Hide sensitive info" mode: IP addresses, device IDs and pairing codes are redacted automatically — no manual blurring required.*
 
 Native **DeepSeek Harness (DSH)** bridge for **Windows 98 SE / Windows XP** retro
-devices. The plugin exposes audited device tools, manages a local daemon, and lets
-the Win98/XP chat box reuse your DSH account model with real tool calling.
+devices. The v1.2.0 plugin exposes audited device tools, manages a local daemon,
+and lets the Win98/XP chat box reuse your DSH account model with real tool calling
+and persistent multi-turn context.
 
 ---
 
@@ -61,6 +63,16 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   3,000 字节自动落盘 `inbox\chat_*.txt`，主日志只显示 3,000 字节预览；底部
   **查看全文** 按钮以 16 KB 分页阅读，5,000 字或 10 万字都不会撑爆 EDIT 控件。
   窗口尺寸跟随桌面工作区，640×480 也能完整露出输入行。
+- **多轮连续对话上下文（v1.2.0）**：daemon 的 `SessionStore` 自动维护最近 10 轮
+  （最多 20 条 / ≤16,000 字符）滑动窗口；历史按完整 `(user, assistant)` 问答对
+  裁切，实时设备快照仅随最新一轮发送，重启客户端后可断点续聊。
+- **双端新建对话与归档工作区（v1.2.0）**：Win98 客户端新增「新建对话」与
+  「历史归档」（支持切换继续与 16 KB 分页阅读，当前会话连续写入
+  `inbox\session_*.txt`）；DSH 管理伴侣新增「对话工作区」标签页（会话管理、
+  只读多轮阅读、导出 Markdown）；新增 `/dsh98 new` 与 `/dsh98 sessions` 命令。
+- **一键「隐藏敏感信息」（v1.2.0）**：双端各自提供复选框，开启后自动遮蔽宿主机
+  IP、配对码、设备 ID、设备名、鉴权 Token 与宿主机用户路径，覆盖日志、16 KB
+  阅读器、历史归档与导出的 Markdown 文件；磁盘原始记录与后台通信保持真实。
 - **可审计**：操作只接受能力名，不接受自由拼接 Shell；所有任务有状态机与终态。
 
 ### 环境要求
@@ -108,7 +120,7 @@ cd dsh98-bridge
 
 #### Win98 / XP 客户端
 
-从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.1.0.zip`，解压得到：
+从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.2.0.zip`，解压得到：
 
 ```text
 dsh98.exe
@@ -132,9 +144,11 @@ build.bat client
 ### 使用
 
 ```text
-/dsh98          打开 Tkinter 管理视图（设备 / 任务 / 配对码 / 文件下发）
-/dsh98 status   输出 daemon 与设备摘要
-/dsh98 code     生成六位一次性配对码
+/dsh98                  打开 Tkinter 管理视图（设备 / 任务 / 配对码 / 文件下发）
+/dsh98 status           输出 daemon 与设备摘要
+/dsh98 code             生成六位一次性配对码
+/dsh98 new [device_id]  为设备开启新对话（省略 device_id 时自动选择唯一设备）
+/dsh98 sessions [device_id]  列出近期会话归档摘要
 ```
 
 在 Win98 聊天框里可以直接说：
@@ -142,6 +156,21 @@ build.bat client
 - “查看这台设备的系统信息” → 使用客户端随聊天附带的快照回答；
 - “把文件推到设备” → 排队到本条回复后写入 `inbox\`；
 - 设备离线或任务超时会如实说明，不会伪造成功。
+
+### v1.2.0 实机演示
+
+以下截图均来自真实 **Windows 98 SE 4.10.2222** 虚拟机；全部使用客户端内置的
+「隐藏敏感信息」模式自动脱敏，没有后期手工打码。
+
+| 多轮连续对话上下文 | 16 KB 分页阅读器 |
+|---|---|
+| ![多轮连续对话上下文记忆](assets/win98-v120-context.png) | ![16 KB 分页阅读器浏览 3826 字节长回复](assets/win98-v120-reader.png) |
+| 模型记住上一轮的测试暗号与系统版本，验证 daemon 滑动上下文窗口与聊天桥联动。 | 「查看全文」以 16 KB/页打开 3,826 字节长回复，状态栏显示第 1/1 页，长文本不撑爆控件。 |
+
+| 新建对话与上下文隔离 |
+|---|
+| ![新建对话开启独立会话](assets/win98-v120-new-session.png) |
+| 点击「新建对话」开启独立会话：旧会话的暗号不再被带入，模型明确回答“不知道”，验证上下文隔离。 |
 
 ### 端口、权限与安全边界
 
@@ -169,10 +198,11 @@ build.bat client
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe（自动化 harness）
 cmd /c build.bat verify        # tools\verify_win98.exe
-python tools/test_phase1.py    # daemon/security/core   112 checks
+python tools/test_phase1.py    # daemon/security/core   241 checks
 python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         214 checks
-python tools/test_phase4.py    # Tkinter pure view       75 checks
+python tools/test_phase3.py    # C89/GBK client         317 checks
+python tools/test_phase4.py    # Tkinter pure view      161 checks
+# 合计 770 checks，0 failed
 ```
 
 ### 许可证
@@ -238,6 +268,20 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   **查看全文** reader pages through the complete file 16 KB at a time so even a
   100,000-character answer cannot overload the Win9x EDIT control. The window
   follows the desktop work area, so a 640×480 display still shows the send row.
+- **Multi-turn conversation context (v1.2.0)**: the daemon's `SessionStore`
+  keeps the most recent 10 turns (at most 20 messages / 16,000 characters) in a
+  sliding window. History is clipped on complete `(user, assistant)` pairs, the
+  live device snapshot is attached only to the newest turn, and a restarted
+  client can resume the same conversation.
+- **New conversation and archive workspace on both sides (v1.2.0)**: the Win98
+  client adds **New conversation** and **History archive** (resume, 16 KB paged
+  reading, continuous `inbox\session_*.txt`); the DSH companion adds a
+  **Conversation workspace** tab (session management, read-only transcript,
+  Markdown export); `/dsh98 new` and `/dsh98 sessions` commands are available.
+- **One-click Hide sensitive info (v1.2.0)**: an independent checkbox on both
+  sides masks host IPs, pairing codes, device IDs/names, auth tokens and host
+  user paths across the log, the 16 KB reader, archive history and exported
+  Markdown. On-disk transcripts and background traffic keep their real values.
 - **Auditable**: only capability names, never free-form shell; every task has a
   state machine and a terminal state.
 
@@ -286,7 +330,7 @@ Optional environment variables:
 
 #### Windows 98 / XP client
 
-Download `dsh98-client-win98-xp-v1.1.0.zip` from GitHub Releases. It contains:
+Download `dsh98-client-win98-xp-v1.2.0.zip` from GitHub Releases. It contains:
 
 ```text
 dsh98.exe
@@ -314,6 +358,8 @@ build.bat client
 /dsh98          open the Tkinter management view (devices / tasks / pairing / files)
 /dsh98 status   print daemon and device summary
 /dsh98 code     generate a six-digit one-time pairing code
+/dsh98 new [device_id]       start a new conversation for a device
+/dsh98 sessions [device_id]  list recent conversation archives
 ```
 
 In the Win98 chat you can say:
@@ -323,6 +369,22 @@ In the Win98 chat you can say:
 - "Push this file to the device" → queued and executed after the current reply;
 - Offline devices and timed-out tasks are reported honestly; success is never
   fabricated.
+
+### v1.2.0 live demo
+
+All screenshots below come from a real **Windows 98 SE 4.10.2222** virtual machine.
+They use the client's built-in **Hide sensitive info** mode, so no manual blurring
+was applied.
+
+| Multi-turn conversation context | 16 KB paged reader |
+|---|---|
+| ![Multi-turn context memory](assets/win98-v120-context.png) | ![16 KB reader showing a 3,826-byte reply](assets/win98-v120-reader.png) |
+| The model recalls the previous test code and OS version, proving the daemon's sliding context window and the chat bridge work together. | **View full text** opens the 3,826-byte reply at 16 KB per page; the status bar shows page 1/1 without overloading the Win9x EDIT control. |
+
+| New conversation and context isolation |
+|---|
+| ![New conversation starts an isolated session](assets/win98-v120-new-session.png) |
+| **New conversation** starts an isolated session: the previous session's test code is no longer in context and the model explicitly answers that it does not know it, proving context isolation. |
 
 ### Ports, permissions, and security boundary
 
@@ -357,10 +419,11 @@ In the Win98 chat you can say:
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe (automation harness)
 cmd /c build.bat verify        # tools\verify_win98.exe
-python tools/test_phase1.py    # daemon/security/core   112 checks
+python tools/test_phase1.py    # daemon/security/core   241 checks
 python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         214 checks
-python tools/test_phase4.py    # Tkinter pure view       75 checks
+python tools/test_phase3.py    # C89/GBK client         317 checks
+python tools/test_phase4.py    # Tkinter pure view      161 checks
+# total: 770 checks, 0 failed
 ```
 
 ### License

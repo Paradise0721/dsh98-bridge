@@ -80,6 +80,65 @@
     **部署**：把 v1.1.0 的 `dsh98.exe` 覆盖到设备（保留 `dsh98_client.ini` 与
     `inbox\`）；重启 daemon 使 `MAX_CHAT_CHARS=32768` / `chat_timeout=110s` 生效；
     重载插件或重启 DSH 使 `maxTokens=4096` 与纯文本排版提示生效。
+  - **v1.2.0 多轮会话 + 对话工作区（2026-12-11）**：
+    - daemon 成为唯一会话状态源：`<data_dir>/sessions/index.json`（设备 →
+      活跃会话 + 会话元数据）与 `<session_id>.json`（user/assistant 纯文本 +
+      工具名摘要），原子写入；`session_id` 严格匹配
+      `^sess-[A-Za-z0-9_-]{4,48}$`，所有设备/IPC 路由先校验格式与归属。
+    - `POST /chat` 首次自动建会话（标题取首句前 24 字符），后续读取最近
+      **10 轮 / 20 条 / ≤16,000 字符** 的 `history` 传给原生桥；仅最新请求
+      携带 `device_snapshot`，历史轮次不含快照。回复后原子写入本轮 user +
+      assistant + 工具摘要，响应新增 `session_id`/`title`/`turn_count`。
+    - 设备侧新增 GBK HTTP：`POST /chat/new`、`GET /chat/sessions`、
+      `POST /chat/sessions/<id>/activate`、`GET /chat/sessions/<id>`
+      （完整拼装文本，GBK + CRLF，按 GBK 双字节/CRLF 安全分段）。
+    - Loopback IPC 新增 UTF-8：`GET/POST /ipc/sessions`、
+      `GET/PATCH/DELETE /ipc/sessions/<id>`；`/ipc/status` 增加会话计数。
+    - `dsh98_native_plugin/index.js`：桥接受 `history` 并映射为历史消息，
+      返回 `tools` 摘要；`/dsh98 new [device_id]` 与
+      `/dsh98 sessions [device_id]` 可用；桥请求上限提升到 256 KB。
+    - `plugin_gui.py`：顶层双标签「设备与任务」+「对话工作区」；工作区有设备
+      筛选、新建对话、刷新、会话列表（`[活跃]`/标题/轮数/更新时间）、
+      设为活跃/重命名/删除归档、只读多轮阅读（用户/模型/时间戳/工具记录）、
+      「导出为 Markdown」（`filedialog.asksaveasfilename`）；所有数据仅经
+      `DaemonManager.ipc_request` 的 `/ipc/sessions*` 与 `/ipc/devices`，
+      不读 `sessions/` 文件、不调用 `manager.stop`。`--selftest` 新增
+      `sessions` / `sessions-new` 动作。
+    - `client/main.c`（GBK/C89）：底部新增「新建对话」(1020) 与
+      「历史归档」(1021) 两行布局，640×480 下输入行完整可见；新建对话在
+      工作线程 `POST /chat/new`，清空日志/内存缓冲、重置
+      `inbox\session_<id>.txt` 并打印 `--- 已开启新对话 (<id>) ---`；
+      历史归档为原生 Win32 模态 LISTBOX 对话框（查看归档/切换继续/关闭），
+      查看归档把 GBK 文本经 `.part`+`MoveFileA` 落盘为
+      `inbox\archive_<id>.txt` 并复用 16 KB 分页阅读器；每条回复（含
+      `/poll` 的 chat 任务）追加到 `inbox\session_<id>.txt`，「查看全文」
+      优先打开整场会话记录；`session_id` 持久化到 `dsh98_client.ini`。
+    - **「隐藏敏感信息」演示/脱敏模式（2026-12-11）**：
+      - `plugin_gui.py` 顶部工具栏新增全局复选框；统一 `redact()` 对
+        非豁免 IPv4（仅保留 `127.0.0.1`/`0.0.0.0`/`255.255.255.255`）、
+        `dev-*`、已知设备名、6 位配对码、已知凭据或敏感键名后的 64 hex、
+        `C:\Users\<name>\` 路径脱敏，覆盖设备/任务表、状态与错误、配对码、
+        任务详情、工作区下拉/会话标题/只读对话与导出的 `.md`；`--selftest`
+        支持 `--hide-sensitive` 与 `--markdown-out`。普通 `sha256=` 校验值
+        不脱敏，函数满足幂等性。
+      - `client/main.c` 新增 `IDC_HIDE`(1022)「隐藏敏感信息」复选框与
+        `hide_sensitive=0|1` 持久化；开启时服务器框显示 `[IP已隐藏]` 且
+        只读、配对码 `ES_PASSWORD` 掩码、状态/日志/任务列表/归档列表全部
+        脱敏，`redact_sensitive_text()` 按当前 host/device_id/device_name、
+        非豁免 IPv4、已知/敏感键后 64 hex、6 位码、用户路径过滤；分页阅读器
+        维护 raw `data` 与脱敏 `display` 双缓冲，切换时立即重建，磁盘原文不变。
+      - **边界收口**：会话 history 按完整 `(user, assistant)` 问答对滑动裁切，
+        始终以 user 开头且角色严格交替；`read_json` 对非法 UTF-8/JSON 安全
+        降级，损坏的 active 会话在下次 `/chat` 自动重建，删除 active 会话后
+        同样自动新建且不联动删除客户端 `inbox\archive_*.txt`；会话标题先折叠
+        连续空白再截取前 24 字符；`SessionStore` 的读写/索引切换统一由
+        `threading.RLock` 保护（并发回归覆盖）。
+    - 版本统一升 **1.2.0**（根/兼容 manifest、`DAEMON_VERSION`、客户端常量、
+      rc 1.2.0.0）。回归：Phase 1/2/3/4 = **241/51/317/161，0 失败**；
+      `build.bat client` / `clienttest` 均 0 warnings / 0 errors。
+    - **部署**：用新 `dsh98.exe` 覆盖设备（保留 ini 与 `inbox\`）；重启
+      daemon 使会话引擎生效；重载插件或重启 DSH 使 `index.js` 的 history/
+      `/dsh98 new|sessions` 生效。
 
 ---
 
@@ -300,10 +359,10 @@
     ├── verify_win98.c                 # GBK/C89 Win98 验证程序
     ├── verify_win98.exe               # 已编译验证程序
     ├── fake_win98_device.py           # Phase 2 测试用模拟设备
-    ├── test_phase1.py                 # 112 项核心测试
+    ├── test_phase1.py                 # 241 项核心测试
     ├── test_phase2.py                 # 51 项 MCP 测试
-    ├── test_phase3.py                 # 214 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页与精度断言）
-    ├── test_phase4.py                 # 75 项纯视图验收
+    ├── test_phase3.py                 # 317 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页、归档、脱敏与精度断言）
+    ├── test_phase4.py                 # 161 项纯视图验收（含脱敏与 Markdown 导出）
     └── watcom/                        # Open Watcom v2 便携工具链
 ```
 
@@ -523,7 +582,7 @@ mcp__dsh98__retro_push_file
 - 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
   `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
   插入行 `id: dsh98-bridge`。
-- 版本：`1.1.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
+- 版本：`1.2.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
 - 环境变量（均可选）：
   - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
   - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
@@ -672,6 +731,15 @@ retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", r
    - 客户端“运行日志”改为自动折行的只读多行 EDIT（无 `ES_AUTOHSCROLL`，解除 32 KB 上限），`client/dsh98.exe` 已重编译；
    - `/chat` 桥挂载工具调用并把 `device_id` 传给模型，新增桥内下载→`inbox\` 私有工具；
    - **部署动作**：新版 `index.js` 已通过 `plugin_manager` 重载插件生效（无需再重启 DSH；下次冷启动会通过 `ctx.inject(['webServer'])` 等待路由服务）；新版客户端已推送到设备 `C:\DSH98\inbox\dsh98-new.exe`（84,992 字节，SHA-256 `dac572a6…bb29f722`），关闭旧客户端后覆盖 `C:\DSH98\DSH98.EXE` 并重启即可；daemon 当前 pid 50416，已加载新版 `daemon.py`。
+6. **v1.2.0 多轮会话与对话工作区（2026-12-11）**：
+   - daemon 会话引擎 + 设备 GBK HTTP + loopback IPC 会话管理；
+   - `index.js` history / tools 摘要 / `/dsh98 new|sessions`；
+   - Tkinter「对话工作区」（纯视图，IPC-only）；
+   - 客户端「新建对话」「历史归档」与 `inbox\session_*` / `archive_*`；
+   - 双端「隐藏敏感信息」演示模式（Tkinter 全界面/导出 + 客户端控件/日志/分页/归档，磁盘原文保留）；
+   - 发版前边界收口：精准 IPv4/token 脱敏与幂等、history 成对裁切、损坏/删除会话自愈、标题空白折叠；
+   - 回归 **Phase 1/2/3/4 = 241/51/317/161，0 失败**，两个客户端构建 0 warnings / 0 errors。
+   - 详见第 0 节 v1.2.0 条目。
 
 ### 后续可选（不阻塞交付）
 
