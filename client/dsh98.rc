@@ -16,8 +16,8 @@
 DSH98_ICON_ID ICON "..\\assets\\dsh98.ico"
 
 VS_VERSION_INFO VERSIONINFO
-    FILEVERSION 1,2,0,0
-    PRODUCTVERSION 1,2,0,0
+    FILEVERSION 1,2,1,0
+    PRODUCTVERSION 1,2,1,0
     FILEFLAGSMASK 0x3fL
     FILEFLAGS 0x0L
     FILEOS 0x40004L
@@ -30,11 +30,11 @@ VS_VERSION_INFO VERSIONINFO
             BEGIN
                 VALUE "CompanyName", "DSH-98 Bridge"
                 VALUE "FileDescription", "DSH-98 Bridge Win98/XP client"
-                VALUE "FileVersion", "1.2.0.0"
+                VALUE "FileVersion", "1.2.1.0"
                 VALUE "InternalName", "dsh98"
                 VALUE "OriginalFilename", "dsh98.exe"
                 VALUE "ProductName", "DSH-98 Bridge"
-                VALUE "ProductVersion", "1.2.0.0"
+                VALUE "ProductVersion", "1.2.1.0"
             END
         END
         BLOCK "VarFileInfo"

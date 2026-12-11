@@ -1,7 +1,7 @@
 # DSH-98 Bridge 跨会话开发交接文档（HANDOFF）
 
 > 仓库根目录：`<repo>`  
-> 新会话请先读本文件与 [AGENTS.md](AGENTS.MD)，然后直接执行第 5 节 Next Action；无需重新通读全部源码。
+> 新会话请先读本文件与 [AGENTS.md](../AGENTS.MD)，然后直接执行第 5 节 Next Action；无需重新通读全部源码。
 
 ## 0. 当前结论
 
@@ -63,7 +63,7 @@
     `WM_GETMINMAXINFO` 与初始窗口尺寸改为读取 `SPI_GETWORKAREA`，640×480 等
     低分辨率下自动收紧最小尺寸、压缩任务/日志区，保证底部输入行可见。
     版本号升至 **1.0.1**（根/兼容 manifest、`DAEMON_VERSION`、客户端常量）。
-    `tools/test_phase3.py` 新增超长 GBK 回复（>1500 字节）完整显示与输入
+    `tests/test_phase3.py` 新增超长 GBK 回复（>1500 字节）完整显示与输入
     1200 字节不截断的真实窗口断言。回归：Phase 1/2/3/4 = **112/51/186/75，
     0 失败**；`build.bat client` 与 `clienttest` 均 0 warnings / 0 errors。
   - **v1.1.0 无上限长文本 + 分页阅读（2026-12-10）**：桥接模型 `maxTokens`
@@ -139,6 +139,78 @@
     - **部署**：用新 `dsh98.exe` 覆盖设备（保留 ini 与 `inbox\`）；重启
       daemon 使会话引擎生效；重载插件或重启 DSH 使 `index.js` 的 history/
       `/dsh98 new|sessions` 生效。
+  - **v1.2.1 客户端崩溃修复（2026-12-11，0xc0000005 / 0x0040df55）**：
+    - **实机现场**：Windows XP SP3 中文版 2 GB 内存，v1.2.0 `dsh98.exe`
+      在「隐藏敏感信息」开启、连续两个 `file.download` 全部完成
+      （`DELIVERED`/`完成`、状态栏 `待处理任务 0`）后最小化窗口，数分钟后
+      以 `0xc0000005` @ `0x00400000+0x0000df55` 崩溃。
+    - **反查**：用 Open Watcom `wlink op map=build\dsh98.map` 重新链接当前
+      源码（未改动前的 `client/main.c`），map 显示 `__MemFree` 起始
+      `0x0040df20`、`__nmemneed_` 起始 `0x0040e060`，所以
+      `0x0040df55 = __MemFree + 0x35`。反汇编该地址（与发行 exe 逐字节一致）
+      为 `mov [edx+8],eax`：正向合并空闲块后摘链
+      `next->prev = prev`，`edx` 已被垃圾值覆盖。即 **CRT 近堆的空闲链表
+      元数据被破坏**，`free()` 走到坏链上写入越界。
+    - **根因**：客户端用 `CreateThread` 起网络工作线程，但 **从未启用
+      Watcom 多线程运行库初始化**。`clib3r.lib` 的 `mainwnt.c` 把
+      `__AccessNHeap` / `__ReleaseNHeap`（以及 stdio/TDList 锁）初始化为
+      `__NullAccHeapRtn_`（裸 `ret`），只有 `imthread.obj` 的 XI 启动记录
+      （`__NTThreadInit_` → `__InitMultipleThread_`）才会换成真正的
+      临界区函数。发行 v1.2.0 exe 中这两个指针同为 `0x0040db00`（`c3` = ret），
+      因此 UI 线程（v1.2.0 每 350 ms 一次的脱敏缓冲区分配、脱敏模式整段日志
+      重建）与工作线程（每次 `/poll` 的 JSON/HTTP 缓冲）并发 `malloc/free`
+      时无锁竞争，空闲链表偶发损坏；下一次 `free()` 就崩在 `__MemFree`。
+      v1.0.0–v1.1.0 的 UI 线程基本不分配堆，所以该竞态此前几乎不暴露。
+    - **修复（`client/main.c`，GBK/C89）**：
+      - 新增 `extern unsigned char _imthread;` 与
+        `static const void *volatile g_crt_mt_startup;`，在 `state_init()`
+        里写 `g_crt_mt_startup = (const void *)&_imthread;`。取该符号地址会
+        强制链接器从 `clib3r.lib` 拉入 `imthread.obj`，其 XI 启动记录由
+        `__WinMain` 的 `__InitRtns()` 调用，从而在创建任何线程之前安装
+        堆/stdio/TDList 信号量。**不需要也不能用 `-bm` 单独达成**：本机
+        Open Watcom v2 的 `-bm` 不会自动引用 `__imthread`（已实测 map 无
+        `__InitMultipleThread_`），必须显式引用。
+      - `WM_SIZE` 对 `SIZE_MINIMIZED` 直接返回（主窗口与分页阅读器各一处），
+        不再把 0×0 客户区代入布局计算（`gui_layout`/`viewer_layout` 的
+        `width/height` 门限保留为第二道防线）。
+      - 客户端版本升 **1.2.1**（`DSH98_CLIENT_VERSION`、`dsh98.rc`
+        1.2.1.0）；**发版时已把 daemon 与插件一并统一为 1.2.1**（根/兼容
+        manifest、`DAEMON_VERSION`），四端版本号完全一致。
+    - **回归**：`build\dsh98_clienttest.exe --mt-selftest` 输出
+      `TESTMT hooks=1 heap=0 threads=4 rounds=6000 errors=0`（`hooks=1`
+      表示 `__AccessNHeap != __ReleaseNHeap`，真锁已装；`heap=0` 为
+      `_HEAPOK`）。`tests/test_phase3.py` 新增：MT 自检断言、源码级断言
+      （`_imthread` 引用、`SIZE_MINIMIZED` 两处、`&thread_id`），以及真实
+      GUI 场景回归——隐藏敏感信息开启 + 两个 `file.download`（96 KiB /
+      160 KiB，SHA-256/CRC32 校验）+ 6 轮 `ShowWindow(SW_MINIMIZE)` /
+      `WM_SIZE(SIZE_MINIMIZED)` 与还原 + 每轮多次 `WM_TIMER` 刷新与后台
+      `/poll`，最后断言进程存活、脱敏仍生效、任务列表仍有两行
+      `file.download … 完成`、状态栏仍为 `待处理任务 0`，并在还原后继续
+      完成一次 `/chat`。**真实 Windows XP SP3 实机**已按同一场景完成长时间
+      并发下载与最小化后台静默运行验证（0 崩溃）。
+    - **v1.2.1 正式发版（2026-12-11）**：
+      - 构建：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**，
+        `client\dsh98.exe` 110,080 字节（PE 资源 1.2.1.0），
+        `TESTMT hooks=1 heap=0`。
+      - 发行资产（`release/`，被 `.gitignore` 忽略，需手动上传）：
+        - `dsh98-client-win98-xp-v1.2.1.zip`（65,527 字节，SHA-256
+          `dc2eb791…244588ea`）：`dsh98.exe` + GBK/CRLF
+          `使用说明_Win98_XP.txt`（3,004 字节，已更新 v1.2.1 修复说明）+
+          `LICENSE`；
+        - `dsh98-bridge-plugin-v1.2.1.zip`（1,534,462 字节，SHA-256
+          `f5066768…76779f5d`）：根 manifest/patch/README/LICENSE、5 张 Win98
+          演示截图、Host/Client JS、locales、icon、detail、Python
+          daemon/GUI 源码；严格排除二进制、构建目录、测试桩与嵌套兼容
+          manifest；
+        - `release/SHA256SUMS.txt`：两个 zip 与 `client/dsh98.exe`
+          （`1e129b4f…d1e2c8ad`）的 SHA-256。
+      - 已删除被替换的 `v1.2.0` 崩溃版本 zip，避免误传；旧 v1.0.x/v1.1.0
+        资产仅作历史保留。
+      - 隐私预扫描：无本机路径、无私网 IP（测试桩改用 `203.0.113.x` 文档
+        地址）、无 Token/API Key、无真实设备 ID；清理了 `clib3r.lst`、
+        `__pycache__` 与临时脚本。
+      - 回归：Phase 1/2/3/4 = **241/51/373/161，0 失败**（共 826 项）。
+      - 详见 [RELEASE_READINESS.md](RELEASE_READINESS.md)。
 
 ---
 
@@ -149,7 +221,7 @@
 - Open Watcom v2 便携环境已解压到 `tools/watcom`；`build.bat` 仅使用局部环境变量，不修改全局环境。
 - `build.bat` 已支持：
   - 默认/selftest：控制台 + GUI 探针编译；
-  - `verify`：编译 `tools/verify_win98.exe`；
+  - `verify`：编译 `build/verify_win98.exe`；
   - 未来 `client`：编译 `client/main.c`。
 - 本机 DSH 非交互方式已探明并封装到 `dsh98_plugin/core/dsh_adapter.py`。
 - `assets/dsh98.ico` 已生成：32×32 + 16×16 双帧，Win98 未压缩 DIB（BITMAPINFOHEADER + XOR + AND mask，32bpp BI_RGB）。
@@ -172,7 +244,7 @@
   - Win98 客户端文本统一 GBK（`.encode("gbk", errors="replace")`）；
   - UDP 0.0.0.0:8081 自动发现；
   - `/dl` 文件下发，SHA-256/CRC32 校验。
-- 测试：`python tools/test_phase1.py` → **112 项检查，0 失败**。
+- 测试：`python tests/test_phase1.py` → **112 项检查，0 失败**。
 - Phase 1 结论：通过。
 
 ### Phase 2：MCP stdio 适配器
@@ -184,23 +256,23 @@
   - `retro_push_file`
 - 工具与设备/任务操作全部通过 `DaemonManager` 的 loopback IPC（`IPC_SECRET`），不直接读取状态文件、不维护设备状态。
 - 已生成：
-  - `dsh_mcp_config.json`（标准 `mcpServers` 示例）；
-  - `dsh98_mcp_bundle/package.json` 与 `cordis.patch.yml`（DSH 原生配置型 bundle，`@deepseek-ai/dsh-mcp-client`，stdio）。
-- 测试：`python tools/test_phase2.py` → **51 项检查，0 失败**。
+  - `docs/legacy_mcp/dsh_mcp_config.json`（标准 `mcpServers` 示例）；
+  - `docs/legacy_mcp/dsh98_mcp_bundle/package.json` 与 `cordis.patch.yml`（DSH 原生配置型 bundle，`@deepseek-ai/dsh-mcp-client`，stdio）。
+- 测试：`python tests/test_phase2.py` → **51 项检查，0 失败**。
 - Phase 2 结论：通过。
 - 本机 DSH profile **未修改**，bundle **未安装**。
 
 ### Phase 3 Step 3.1：Win98 实机兼容性前置验证
 
-- `tools/verify_win98.c` 已按 **ANSI C89 + GBK** 编写，编译 **0 warnings / 0 errors**。
-- `tools/verify_win98.exe` 已生成：32 位 PE，`machine=0x014c`，`subsystem=3`（Console），链接 `wsock32.lib`、`user32.lib`、`kernel32.lib`。
+- `tests/verify_win98.c` 已按 **ANSI C89 + GBK** 编写，编译 **0 warnings / 0 errors**。
+- `build/verify_win98.exe` 已生成：32 位 PE，`machine=0x014c`，`subsystem=3`（Console），链接 `wsock32.lib`、`user32.lib`、`kernel32.lib`。
 - 目标宏：`_WIN32_WINDOWS=0x0410`。
 - 验证内容：
   1. `GetACP()` / `GetOEMCP()` 936 与中文显示；
   2. `GetVersion()`/`GetVersionExA`、`GlobalMemoryStatus`、`GetDiskFreeSpaceA`、`FindFirstFileA`；
   3. `COMSPEC`、`CreateProcessA` 临时文件重定向执行 `ver`、15000 ms 回收、Winoldap 检查；
   4. Winsock 1.1、UDP 广播 8081、HTTP/1.0 GET /ping。
-- `tools/verify_win98.c` 已按实机发现修正：
+- `tests/verify_win98.c` 已按实机发现修正：
   - 不调用 `SetConsoleOutputCP` / `SetConsoleCP`；
   - `CreateThread` 使用有效 `&dwThreadId`；
   - COMSPEC 改用临时文件重定向；
@@ -229,7 +301,7 @@
   - `sys.info`、`diag.snapshot`（含 `%COMSPEC% /c ver` 临时文件重定向 + 15000 ms 回收）、`fs.list`、`fs.read`、`chat`、`file.download`；
   - 纯 Win32 GUI（中文控件：主机/端口/自动发现/配对码/配对并连接/重新连接/断开/状态/任务/日志/对话），网络 I/O 全在工作线程。
 - 能力集冻结为 **6 项**：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`；**不声明 `fs.push`**（冻结 HTTP 面没有 client→host 上传通道），host 侧排队 `fs.push` 会被 `OP_NOT_CAPABLE` 拒绝（已测试）。
-- 测试：`python tools/test_phase3.py` → **167 项检查，0 失败**（源码/GBK/C89/AST、构建 0 警告、PE 与资源、SHA-256/CRC32 已知向量、真实 GUI 窗口冒烟、配对/任务/chat/下载/去重/离线队列/取消/发现/撤销、UDP 发现回填编辑框并由真实“配对并连接”点击验证，以及内存字节/MB、LOWORD build、>2GB 磁盘容量等数据精度断言）。
+- 测试：`python tests/test_phase3.py` → **167 项检查，0 失败**（源码/GBK/C89/AST、构建 0 警告、PE 与资源、SHA-256/CRC32 已知向量、真实 GUI 窗口冒烟、配对/任务/chat/下载/去重/离线队列/取消/发现/撤销、UDP 发现回填编辑框并由真实“配对并连接”点击验证，以及内存字节/MB、LOWORD build、>2GB 磁盘容量等数据精度断言）。
 - 期间发现并修复真实缺陷：**SHA-256 旋转方向误写为左旋**（应右旋），曾导致下载校验必失败；已用 4 组已知向量对照 `hashlib`/`zlib` 锁定。
 - Step 3.2 结论：通过。
 
@@ -239,7 +311,7 @@
 - 设备列表、任务列表（状态过滤/详情/取消）、配对码（生成 + 有效期）、文件下发（设备选择/文件/远端名/覆盖/哈希预览/`/ipc/share` + `file.download`）、daemon 启动与刷新、自动刷新。
 - 所有数据经 `DaemonManager.ipc_request`（`IPC_SECRET`，127.0.0.1）实时读取；不读任何状态文件、不缓存设备/任务状态、**不调用 `manager.stop`**；关闭窗口仅销毁 Tk。
 - 自动化契约：`--selftest --action status|pair-code|push-and-snapshot` 隐藏窗口输出 JSON 后退出；正常模式可开真实窗口。
-- 测试：`python tools/test_phase4.py` → **75 项检查，0 失败**（纯视图静态约束、实时状态跟随、真实窗口、daemon 同 pid 存活、关闭后 MCP 仍可 `initialize`/`tools/list`）。
+- 测试：`python tests/test_phase4.py` → **75 项检查，0 失败**（纯视图静态约束、实时状态跟随、真实窗口、daemon 同 pid 存活、关闭后 MCP 仍可 `initialize`/`tools/list`）。
 - Phase 4 结论：通过。
 
 ### 原生插件化交付（最终形态，取代 Phase 5 headless 路线）
@@ -321,31 +393,44 @@
 
 ```text
 <repo>\
-├── AGENTS.MD                         # 架构冻结与 Win98 铁律（含新增兼容规则）
-├── HANDOFF.md                         # 本文件
+├── AGENTS.MD                          # 架构冻结与 Win98 铁律（含新增兼容规则）
 ├── README.md                          # 项目说明、安装、原生工具与验收摘要
-├── ACCEPTANCE_PHASE3_4.md             # Phase 3 Step 3.2 & Phase 4 验收报告
-├── ACCEPTANCE_PLUGIN_FINAL.md         # 原生插件化结项验收报告
+├── LICENSE                            # MIT
+├── package.json                       # 根 DSH bundle manifest（dsh.bundle.patch / dsh.client）
+├── cordis.patch.yml                   # 根 patch：insert dsh98-bridge
 ├── build.bat                          # Open Watcom 局部构建入口
-├── dsh_mcp_config.json                # 标准 mcpServers 配置示例（可选，原生插件不需要）
-├── assets/
-│   └── dsh98.ico                      # 32x32 + 16x16 Win98 DIB 图标
+├── .gitignore / .gitattributes
+├── docs/                              # 阶段性开发、验收与发版文档（归档）
+│   ├── HANDOFF.md                     # 本文件（跨会话交接）
+│   ├── ACCEPTANCE_PHASE3_4.md         # Phase 3 Step 3.2 & Phase 4 验收报告
+│   ├── ACCEPTANCE_PLUGIN_FINAL.md     # 原生插件化结项验收报告
+│   ├── RELEASE_READINESS.md           # 开源与插件市场发布就绪报告
+│   └── legacy_mcp/                    # 历史 Phase 2 MCP 兼容残留（可选，不参与发行）
+│       ├── dsh_mcp_config.json        # 标准 mcpServers 配置示例
+│       └── dsh98_mcp_bundle/
+│           ├── package.json           # DSH 配置型 bundle（历史 MCP 方案）
+│           └── cordis.patch.yml       # @deepseek-ai/dsh-mcp-client stdio
+├── tests/                             # 自动化测试与验证桩
+│   ├── test_phase1.py                 # 241 项核心测试
+│   ├── test_phase2.py                 # 51 项 MCP 测试
+│   ├── test_phase3.py                 # 373 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
+│   ├── test_phase4.py                 # 161 项纯视图验收（含脱敏与 Markdown 导出）
+│   ├── fake_win98_device.py           # Phase 2 测试用模拟设备
+│   └── verify_win98.c                 # GBK/C89 Win98 验证程序（build.bat verify 编译到 build\）
+├── assets/                            # 图标与实机演示截图
+├── client/
+│   ├── main.c                         # GBK/C89 Win98/XP GUI 客户端
+│   ├── dsh98.rc                       # 图标 + VS_VERSION_INFO
+│   └── dsh98.exe                      # 已编译 32 位 GUI 客户端（被 .gitignore 忽略）
+├── build/                             # 临时构建产物（dsh98_clienttest.exe、verify_win98.exe 等）
 ├── dsh98_native_plugin/               # 原生 DSH 插件（最终交付形态）
-│   ├── package.json                   # dsh98-bridge；dsh.bundle.patch；dsh.client；locale/icon 导出
-│   ├── cordis.patch.yml               # insert dsh98-bridge 行
+│   ├── package.json                   # 本地 Junction 兼容入口；不进入发行 zip
+│   ├── cordis.patch.yml               # 本地兼容入口；不进入发行 zip
 │   ├── index.js                       # 原生工具 + /dsh98 命令 + daemon 自启 + chat 桥 + 侧边栏路由
 │   ├── client.js                      # Client 半边：sidebar.footer.action 入口
 │   ├── locale/{en,zh}.json            # 插件标题/描述/详情
 │   ├── icon.svg                       # 原创图标
 │   └── docs/DETAIL.md                 # 功能、用法、限制
-├── client/
-│   ├── main.c                         # GBK/C89 Win98/XP GUI 客户端（+headless harness）
-│   ├── dsh98.rc                       # 图标 + VS_VERSION_INFO
-│   └── dsh98.exe                      # 已编译 32 位 GUI 客户端
-├── build/                             # 临时构建产物（dsh98_clienttest.exe 等）
-├── dsh98_mcp_bundle/
-│   ├── package.json                   # DSH 配置型 bundle（历史 MCP 方案）
-│   └── cordis.patch.yml               # @deepseek-ai/dsh-mcp-client stdio
 ├── dsh98_plugin/
 │   ├── mcp_server.py                  # 无状态 MCP stdio 适配器（历史/可选）
 │   ├── plugin_gui.py                  # Tkinter 纯视图管理伴侣（/dsh98 gui 调用）
@@ -356,13 +441,6 @@
 │       └── dsh_adapter.py             # 旧 headless 回退（正常路径不再需要）
 └── tools/
     ├── make_icon.py                   # 未压缩 DIB 图标生成
-    ├── verify_win98.c                 # GBK/C89 Win98 验证程序
-    ├── verify_win98.exe               # 已编译验证程序
-    ├── fake_win98_device.py           # Phase 2 测试用模拟设备
-    ├── test_phase1.py                 # 241 项核心测试
-    ├── test_phase2.py                 # 51 项 MCP 测试
-    ├── test_phase3.py                 # 317 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页、归档、脱敏与精度断言）
-    ├── test_phase4.py                 # 161 项纯视图验收（含脱敏与 Markdown 导出）
     └── watcom/                        # Open Watcom v2 便携工具链
 ```
 
@@ -532,12 +610,12 @@ mcp__dsh98__retro_push_file
 
 ### 3.8 MCP 挂载
 
-- 通用配置：[dsh_mcp_config.json](dsh_mcp_config.json)
+- 通用配置：[docs/legacy_mcp/dsh_mcp_config.json](legacy_mcp/dsh_mcp_config.json)
   - `mcpServers.dsh98-bridge.command`：本机 Python 绝对路径；
   - `args`：`dsh98_plugin/mcp_server.py --data-dir %LOCALAPPDATA%\DSH98`；
   - `cwd` / `PYTHONPATH`：`<repo>`；
   - `PYTHONIOENCODING=utf-8`。
-- DSH 原生配置型 bundle：[dsh98_mcp_bundle/cordis.patch.yml](dsh98_mcp_bundle/cordis.patch.yml)
+- DSH 原生配置型 bundle：[docs/legacy_mcp/dsh98_mcp_bundle/cordis.patch.yml](legacy_mcp/dsh98_mcp_bundle/cordis.patch.yml)
   - `@deepseek-ai/dsh-mcp-client`
   - `serverName: dsh98`
   - `transport: stdio`
@@ -555,18 +633,32 @@ mcp__dsh98__retro_push_file
   - `share\`：`fs.list` / `fs.read` 的暂存区；
   - `inbox\`：`file.download` 唯一写入位置（先写 `.part` 再 `MoveFileA`）。
 - 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`（6 项，不含 `fs.push`）。
+- **多线程运行库（v1.2.1 起强制）**：v1.2.1 全仓版本统一（客户端 1.2.1 / rc
+  1.2.1.0，daemon 与插件同为 1.2.1）。
+  `CreateThread` 工作线程必须配 Watcom 多线程 CRT 初始化：`client/main.c` 通过
+  `extern unsigned char _imthread;` + `state_init()` 中的
+  `g_crt_mt_startup = (const void *)&_imthread;` 强制链接 `clib3r.lib` 的
+  `imthread.obj`（XI 启动记录），`__WinMain` 的 `__InitRtns()` 会执行
+  `__NTThreadInit_` → `__InitMultipleThread_`，安装 `__AccessNHeap` /
+  `__ReleaseNHeap` 等信号量。缺失时这些钩子是裸 `ret`，UI 线程与工作线程
+  并发 `malloc/free` 会破坏近堆并崩在 `__MemFree`（实测 0x0040df55）。
+  `build\dsh98_clienttest.exe --mt-selftest` 输出 `TESTMT hooks=1 heap=0 …`，
+  是回归门禁；`-bm` 单独使用**不会**链接该记录（已实测），必须显式引用。
+- 布局防护：`WM_SIZE` 收到 `SIZE_MINIMIZED` 直接返回（主窗口 + 分页阅读器），
+  不把 0×0 客户区代入 `gui_layout` / `viewer_layout`。
 - 任务执行顺序：`/poll` → `/ack` → `/result RUNNING` → 执行 → `/result COMPLETED|FAILED`；`CANCEL_REQUESTED` 直接回报 `CANCELLED`。
 - Harness CLI（仅 `dsh98_clienttest.exe`）：
   - `--host H --port P [--udp-port U] [--pair-code C] [--duration SEC] [--name N] [--os O] [--chat TEXT] [--discover]`
   - `--hash-selftest`：输出 SHA-256 / CRC32 已知向量，供 Python 与 `hashlib`/`zlib` 对拍；
+  - `--mt-selftest`：校验 CRT 堆锁已启用（`hooks=1`）并做 4 线程 malloc/free 压测后 `_heapchk()`（`heap=0`）；
   - stdout 只输出 `TESTxxx ...` 行，便于自动化解析。
 - 非 ASCII 文件名：`/dl` 用 UTF-8 百分号编码；Win98 无 UTF-8 代码页时 GBK→UTF-8 转换失败会返回失败任务（不写半截），Win98 建议 ASCII 文件名。
-- 自动发现回填：worker 解析到 `DSH98_HOST|ip:port` 后写共享状态并递增 `endpoint_seq`；UI 定时器（350 ms）看到新序号后把 host/port 同步到「服务器/端口」编辑框，保证随后点击「配对并连接」使用发现到的地址，而不是默认 127.0.0.1。`tools/test_phase3.py` 通过真实窗口点击「自动发现」→ 校验编辑框 → 点击「配对并连接」→ 校验 daemon 设备注册来锁定该行为。
+- 自动发现回填：worker 解析到 `DSH98_HOST|ip:port` 后写共享状态并递增 `endpoint_seq`；UI 定时器（350 ms）看到新序号后把 host/port 同步到「服务器/端口」编辑框，保证随后点击「配对并连接」使用发现到的地址，而不是默认 127.0.0.1。`tests/test_phase3.py` 通过真实窗口点击「自动发现」→ 校验编辑框 → 点击「配对并连接」→ 校验 daemon 设备注册来锁定该行为。
 - 计量单位（2026-12-09 精度修补）：
   - 内存：`GlobalMemoryStatus` 的 `dwTotalPhys` / `dwAvailPhys` 是**字节**；结果同时上报 `memory_total_bytes` / `memory_avail_bytes` 与 `memory_total_mb` / `memory_avail_mb`（÷1048576），不再出现 KB 字段。
   - 磁盘：动态加载 `GetDiskFreeSpaceExA`（64 位）计算 `disk_free_mb` / `disk_total_mb`，无该导出（部分 Win95/98）时回退 `GetDiskFreeSpaceA`；用于突破 9x FAT32 的 2047.7 MB 封顶。
   - 版本：`WIN_98_9X` 的 build 取 `LOWORD(dwBuildNumber)`（真实值如 2222），不再使用被高字污染的原始值。
-  - `tools/verify_win98.c` 同步修正（内存字节+MB、`LOWORD` build、Ex 磁盘 API），`build.bat verify` 仍为 0 warnings / 0 errors。
+  - `tests/verify_win98.c` 同步修正（内存字节+MB、`LOWORD` build、Ex 磁盘 API），`build.bat verify` 仍为 0 warnings / 0 errors。
 
 ### 3.10 纯视图契约（`dsh98_plugin/plugin_gui.py`）
 
@@ -582,7 +674,7 @@ mcp__dsh98__retro_push_file
 - 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
   `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
   插入行 `id: dsh98-bridge`。
-- 版本：`1.2.0`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
+- 版本：`1.2.1`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
 - 环境变量（均可选）：
   - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
   - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
@@ -669,22 +761,22 @@ dsh --profile headless --json --permission-mode read-only --approval-policy neve
 ### 构建
 
 - Open Watcom v2：`tools/watcom`（`binnt64` 优先，`binnt` 回退）。
-- `build.bat verify` 生成 `tools/verify_win98.exe`（已存在）。
+- `build.bat verify` 生成 `build/verify_win98.exe`（已存在）。
 - `build.bat selftest` 可用。
 - `build.bat client` → **`client\dsh98.exe`**（GUI，`nt_win`，已就绪）。
 - `build.bat clienttest` → `build\dsh98_clienttest.exe`（console harness，`-DDSH98_HEADLESS_TEST`）。
 - 编译参数：`-bt=nt -w4 -ox -D_WIN32_WINDOWS=0x0410`；链接 `wsock32.lib,user32.lib,gdi32.lib,kernel32.lib,advapi32.lib,comctl32.lib,shell32.lib`。
-- 源码：`client/main.c` 与 `tools/verify_win98.c` 均为 **GBK 编码、无 BOM**、C89，`0 warnings / 0 errors`。
+- 源码：`client/main.c` 与 `tests/verify_win98.c` 均为 **GBK 编码、无 BOM**、C89，`0 warnings / 0 errors`。
 - 注意：PowerShell 5.1 直接用 `Set-Content`/`>` 改 `main.c` 会破坏 GBK，见第 2 节第 6 条。
 
 ### 测试
 
 ```powershell
-python tools/test_phase1.py    # 112 checks, 0 failed
-python tools/test_phase2.py    #  51 checks, 0 failed
-python tools/test_phase3.py    # 214 checks, 0 failed
-python tools/test_phase4.py    #  75 checks, 0 failed
-cmd /c build.bat verify        # tools/verify_win98.exe
+python tests/test_phase1.py    # 112 checks, 0 failed
+python tests/test_phase2.py    #  51 checks, 0 failed
+python tests/test_phase3.py    # 214 checks, 0 failed
+python tests/test_phase4.py    #  75 checks, 0 failed
+cmd /c build.bat verify        # build/verify_win98.exe
 cmd /c build.bat selftest      # toolchain probe
 ```
 
@@ -740,6 +832,27 @@ retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", r
    - 发版前边界收口：精准 IPv4/token 脱敏与幂等、history 成对裁切、损坏/删除会话自愈、标题空白折叠；
    - 回归 **Phase 1/2/3/4 = 241/51/317/161，0 失败**，两个客户端构建 0 warnings / 0 errors。
    - 详见第 0 节 v1.2.0 条目。
+7. **v1.2.1 客户端 0x0040df55 崩溃修复 + 正式发版（2026-12-11）**：
+   - 反查：map 定位 `0x0040df55` = `__MemFree + 0x35`（`__MemFree` @ `0x0040df20`），
+     故障指令 `mov [edx+8],eax` 是近堆空闲块摘链写，属堆元数据被破坏；
+   - 根因：`CreateThread` 工作线程 + 未启用 Watcom 多线程 CRT 初始化，
+     `__AccessNHeap`/`__ReleaseNHeap` 仍是裸 `ret`，UI 线程（v1.2.0 每秒脱敏
+     分配）与工作线程（`/poll`）并发 `malloc/free` 破坏空闲链表；
+   - 修复：显式引用 `_imthread` 强制链接 `imthread.obj` 启动记录（安装堆锁），
+     `WM_SIZE` 忽略 `SIZE_MINIMIZED`；
+   - **版本全仓统一 1.2.1**：根/兼容 manifest、`DAEMON_VERSION`、
+     `DSH98_CLIENT_VERSION`、`dsh98.rc` 1.2.1.0；README 下载文件名同步；
+   - 回归：`--mt-selftest`（`hooks=1 heap=0`）+ `test_phase3.py` 真实 GUI
+     「隐藏敏感信息 + 两个 file.download + 6 轮最小化/还原 + 连续 `/poll`」
+     场景；回归 **Phase 1/2/3/4 = 241/51/373/161，0 失败**，两个客户端构建
+     0 warnings / 0 errors；真实 Windows XP SP3 长时间并发下载 + 最小化后台
+     运行验证 0 崩溃；
+   - **发行资产**（`release/`，Git 忽略，手动上传 GitHub Release）：
+     `dsh98-client-win98-xp-v1.2.1.zip`（65,527 B，SHA-256 `dc2eb791…`）、
+     `dsh98-bridge-plugin-v1.2.1.zip`（1,534,462 B，SHA-256 `f5066768…`）、
+     `SHA256SUMS.txt`（含 `client/dsh98.exe` 110,080 B，`1e129b4f…`）；
+   - 部署：替换设备 `dsh98.exe`（保留 ini 与 `inbox\`）；发版后的 daemon/插件
+     也是 1.2.1，重启 daemon 一次即可让 `/health` 显示 1.2.1。
 
 ### 后续可选（不阻塞交付）
 

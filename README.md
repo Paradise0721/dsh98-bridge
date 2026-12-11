@@ -2,13 +2,13 @@
 
 [中文](#中文) | [English](#english)
 
-![DSH-98 Bridge v1.2.0 在 Windows 98 SE 实机运行（内置隐藏敏感信息模式自动脱敏）](assets/win98-v120-main.png)
+![DSH-98 Bridge 在 Windows 98 SE 实机运行（内置隐藏敏感信息模式自动脱敏）](assets/win98-v120-main.png)
 
-*Windows 98 SE 实机运行 v1.2.0 客户端：已开启内置「隐藏敏感信息」模式，IP、设备 ID 与配对码由客户端自动遮蔽，无需后期手工打码。*  
-*Real Windows 98 SE running the v1.2.0 client with the built-in "Hide sensitive info" mode: IP addresses, device IDs and pairing codes are redacted automatically — no manual blurring required.*
+*Windows 98 SE 实机运行：已开启内置「隐藏敏感信息」模式，IP、设备 ID 与配对码由客户端自动遮蔽，无需后期手工打码。*  
+*Real Windows 98 SE running the client with the built-in "Hide sensitive info" mode: IP addresses, device IDs and pairing codes are redacted automatically — no manual blurring required.*
 
 Native **DeepSeek Harness (DSH)** bridge for **Windows 98 SE / Windows XP** retro
-devices. The v1.2.0 plugin exposes audited device tools, manages a local daemon,
+devices. The v1.2.1 plugin exposes audited device tools, manages a local daemon,
 and lets the Win98/XP chat box reuse your DSH account model with real tool calling
 and persistent multi-turn context.
 
@@ -73,6 +73,11 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
 - **一键「隐藏敏感信息」（v1.2.0）**：双端各自提供复选框，开启后自动遮蔽宿主机
   IP、配对码、设备 ID、设备名、鉴权 Token 与宿主机用户路径，覆盖日志、16 KB
   阅读器、历史归档与导出的 Markdown 文件；磁盘原始记录与后台通信保持真实。
+- **长时间并发下载与后台静默运行稳定性（v1.2.1）**：客户端显式链接 Open Watcom
+  多线程 CRT 启动记录（`_imthread` → `__InitMultipleThread_`），为 UI 线程与网络
+  工作线程的 `malloc/free` 安装堆锁，修复实机 `0xc0000005`（`0x0040df55`）崩溃；
+  `WM_SIZE` 不再把最小化窗口的 0×0 客户区代入布局计算。已在真实 Windows XP SP3
+  上完成长时间并发下载与最小化后台静默运行验证（0 崩溃）。
 - **可审计**：操作只接受能力名，不接受自由拼接 Shell；所有任务有状态机与终态。
 
 ### 环境要求
@@ -120,7 +125,7 @@ cd dsh98-bridge
 
 #### Win98 / XP 客户端
 
-从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.2.0.zip`，解压得到：
+从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.2.1.zip`，解压得到：
 
 ```text
 dsh98.exe
@@ -197,12 +202,12 @@ build.bat client
 ```powershell
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe（自动化 harness）
-cmd /c build.bat verify        # tools\verify_win98.exe
-python tools/test_phase1.py    # daemon/security/core   241 checks
-python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         317 checks
-python tools/test_phase4.py    # Tkinter pure view      161 checks
-# 合计 770 checks，0 failed
+cmd /c build.bat verify        # build\verify_win98.exe
+python tests/test_phase1.py    # daemon/security/core   241 checks
+python tests/test_phase2.py    # MCP stdio               51 checks
+python tests/test_phase3.py    # C89/GBK client         373 checks
+python tests/test_phase4.py    # Tkinter pure view      161 checks
+# 合计 826 checks，0 failed
 ```
 
 ### 许可证
@@ -282,6 +287,13 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   sides masks host IPs, pairing codes, device IDs/names, auth tokens and host
   user paths across the log, the 16 KB reader, archive history and exported
   Markdown. On-disk transcripts and background traffic keep their real values.
+- **Long-running download and minimised-idle stability (v1.2.1)**: the client now
+  force-links Open Watcom's multi-threaded CRT start-up record (`_imthread` →
+  `__InitMultipleThread_`), which installs the heap locks used by the UI thread
+  and the network worker thread; this fixes the observed `0xc0000005`
+  (`0x0040df55`) crash. `WM_SIZE` no longer feeds a minimised window's 0×0 client
+  rect into the layout maths. Verified on a real Windows XP SP3 machine with
+  long concurrent downloads while minimised (zero crashes).
 - **Auditable**: only capability names, never free-form shell; every task has a
   state machine and a terminal state.
 
@@ -330,7 +342,7 @@ Optional environment variables:
 
 #### Windows 98 / XP client
 
-Download `dsh98-client-win98-xp-v1.2.0.zip` from GitHub Releases. It contains:
+Download `dsh98-client-win98-xp-v1.2.1.zip` from GitHub Releases. It contains:
 
 ```text
 dsh98.exe
@@ -418,12 +430,12 @@ was applied.
 ```powershell
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe (automation harness)
-cmd /c build.bat verify        # tools\verify_win98.exe
-python tools/test_phase1.py    # daemon/security/core   241 checks
-python tools/test_phase2.py    # MCP stdio               51 checks
-python tools/test_phase3.py    # C89/GBK client         317 checks
-python tools/test_phase4.py    # Tkinter pure view      161 checks
-# total: 770 checks, 0 failed
+cmd /c build.bat verify        # build\verify_win98.exe
+python tests/test_phase1.py    # daemon/security/core   241 checks
+python tests/test_phase2.py    # MCP stdio               51 checks
+python tests/test_phase3.py    # C89/GBK client         373 checks
+python tests/test_phase4.py    # Tkinter pure view      161 checks
+# total: 826 checks, 0 failed
 ```
 
 ### License

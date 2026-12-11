@@ -8,7 +8,7 @@ rem
 rem  Layout: tools\watcom is the extracted Open Watcom v2 snapshot.
 rem  Usage : build.bat            build client\main.c -> client\dsh98.exe
 rem          build.bat selftest   compile+link+run a throwaway probe
-rem          build.bat verify     build tools\verify_win98.exe (Step 3.1)
+rem          build.bat verify     build build\verify_win98.exe (Step 3.1)
 rem          build.bat clienttest build\dsh98_clienttest.exe (Step 3.2 harness)
 rem          build.bat clean      remove build\ (keeps client\dsh98.exe)
 rem ===========================================================================
@@ -78,15 +78,15 @@ rem ---------------------------------------------------------------------------
 :verify
 if not exist "%BUILD%" mkdir "%BUILD%"
 pushd "%BUILD%" >nul
-echo [build] compiling tools\verify_win98.c (C89, GBK, Win98 target) ...
-wcc386 -q -bt=nt -w4 -D_WIN32_WINDOWS=0x0410 "%ROOT%tools\verify_win98.c" -fo=verify_win98.obj
+echo [build] compiling tests\verify_win98.c (C89, GBK, Win98 target) ...
+wcc386 -q -bt=nt -w4 -D_WIN32_WINDOWS=0x0410 "%ROOT%tests\verify_win98.c" -fo=verify_win98.obj
 if errorlevel 1 goto :fail
-echo [build] linking tools\verify_win98.exe with wsock32.lib ...
-wlink system nt option quiet name ..\tools\verify_win98.exe file verify_win98.obj library wsock32.lib,user32.lib,kernel32.lib
+echo [build] linking build\verify_win98.exe with wsock32.lib ...
+wlink system nt option quiet name verify_win98.exe file verify_win98.obj library wsock32.lib,user32.lib,kernel32.lib
 if errorlevel 1 goto :fail
 popd >nul
-if not exist "%ROOT%tools\verify_win98.exe" goto :fail
-echo [build] OK: %ROOT%tools\verify_win98.exe
+if not exist "%BUILD%\verify_win98.exe" goto :fail
+echo [build] OK: %BUILD%\verify_win98.exe
 exit /b 0
 
 rem ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""DSH-98 Bridge - Tkinter management view (Phase 4 / v1.2.0).
+"""DSH-98 Bridge - Tkinter management view (Phase 4 / v1.2.1).
 
 This module is a **pure view**.  It owns no device registry, no task table, no
 pairing state and no conversation store:
@@ -24,7 +24,7 @@ Run:
     python dsh98_plugin/plugin_gui.py                 # open the window
     python dsh98_plugin/plugin_gui.py --auto-start    # start the daemon first
 
-Headless self-test (used by ``tools/test_phase4.py``; prints JSON, exits):
+Headless self-test (used by ``tests/test_phase4.py``; prints JSON, exits):
 
     python dsh98_plugin/plugin_gui.py --selftest --data-dir <dir> --action status
     python dsh98_plugin/plugin_gui.py --selftest --data-dir <dir> --action pair-code

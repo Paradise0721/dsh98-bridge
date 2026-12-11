@@ -28,7 +28,7 @@ a headless CLI); its protocol layer is exercised through the harness build.
 
 Run from the repository root:
 
-    python tools/test_phase3.py
+    python tests/test_phase3.py
 """
 
 from __future__ import annotations
@@ -634,8 +634,8 @@ def test_source_static() -> str:
           "the reader window exposes prev/next controls")
 
     # --- v1.2.0: new conversation, archive dialog, session transcript ----
-    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.2\.0"', code) is not None,
-          "client version constant is 1.2.0")
+    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.2\.1"', code) is not None,
+          "client version constant is 1.2.1 (crash-fix rebuild)")
     check("1.1.0" not in code and "1.1.0.0" not in resource_text,
           "no stale 1.1.0 version string remains")
     check("IDC_NEWCHAT" in code and "IDC_ARCHIVE" in code
@@ -656,8 +656,16 @@ def test_source_static() -> str:
           "worker results return to the UI thread through WM_APP messages")
     check("open_viewer" in code and "session_" in code and "chat_inbox_latest" in code,
           "查看全文 prefers the continuous session transcript with a chat_*.txt fallback")
-    check("1,2,0,0" in resource_text and "1.2.0.0" in resource_text,
-          "client/dsh98.rc carries version 1.2.0.0")
+    check("1,2,1,0" in resource_text and "1.2.1.0" in resource_text,
+          "client/dsh98.rc carries version 1.2.1.0")
+
+    # --- v1.2.1: thread-safe CRT heap and minimised layout guards --------
+    check("_imthread" in code and "g_crt_mt_startup" in code,
+          "client references the Watcom imthread start-up record (locks the CRT heap)")
+    check(code.count("SIZE_MINIMIZED") >= 2,
+          "WM_SIZE ignores SIZE_MINIMIZED for the main window and the pager")
+    check("CreateThread" in code and "&thread_id" in code,
+          "worker thread still created with a valid lpThreadId (Win98 rule)")
 
     # --- v1.2.0 demo/redaction mode --------------------------------------
     check("IDC_HIDE" in code and '"隐藏敏感信息"' in text and "BS_AUTOCHECKBOX" in code,
@@ -680,7 +688,7 @@ def test_source_static() -> str:
     check('"hide_sensitive=%d"' in text or "hide_sensitive=%d" in text,
           "hide_sensitive is persisted in dsh98_client.ini")
 
-    verify_source = (REPO / "tools" / "verify_win98.c").read_bytes().decode("gbk")
+    verify_source = (REPO / "tests" / "verify_win98.c").read_bytes().decode("gbk")
     verify_code = strip_c_comments(verify_source)
     check("LOWORD(osvi.dwBuildNumber)" in verify_code,
           "verify_win98.c prints the real LOWORD build number")
@@ -709,7 +717,7 @@ def test_build() -> None:
     exit_code, output = run_command(["cmd", "/c", "build.bat", "verify"])
     check(exit_code == 0, "build.bat verify exits 0")
     check("Warning!" not in output and "Error!" not in output,
-          "tools/verify_win98.c still compiles with 0 warnings / 0 errors")
+          "tests/verify_win98.c still compiles with 0 warnings / 0 errors")
 
 
 def test_pe() -> None:
@@ -834,6 +842,29 @@ def gui_click(hwnd: int, control_id: int) -> None:
     user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0111, control_id, 0)  # WM_COMMAND, BN_CLICKED=0
 
 
+def gui_post_size(hwnd: int, state: int, width: int, height: int) -> None:
+    """Post WM_SIZE with the given SIZE_* state and client size."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    lparam = ((height & 0xFFFF) << 16) | (width & 0xFFFF)
+    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0005, state, lparam)  # WM_SIZE
+
+
+def gui_post_timer(hwnd: int, timer_id: int = 1) -> None:
+    """Post WM_TIMER so the client's refresh tick runs immediately."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0113, timer_id, 0)  # WM_TIMER
+
+
+def gui_show_window(hwnd: int, command: int) -> bool:
+    """ShowWindow (SW_MINIMIZE=6, SW_RESTORE=9) across processes."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_int
+    return bool(user32.ShowWindow(ctypes.c_void_p(hwnd), command))
+
+
 def gui_checkbox_state(hwnd: int) -> int:
     """BM_GETCHECK for a Win32 checkbox."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -934,6 +965,28 @@ def test_gui_smoke() -> None:
         config = REPO / "client" / "dsh98_client.ini"
         if config.exists():
             config.unlink()
+
+
+def test_mt_runtime() -> None:
+    section("v1.2.1: C run-time heap semaphores are installed (thread-safe malloc/free)")
+    # The production client allocates from the UI thread (redaction buffers)
+    # and the network worker thread (/poll JSON) at the same time.  Watcom's
+    # clib3r heap is only protected once imthread.obj's start-up record has
+    # called __InitMultipleThread_.  Without it, concurrent free/coalesce
+    # corrupts the near heap and crashes inside __MemFree (the reported
+    # 0xc0000005 at 0x0040df55).  --mt-selftest proves the hooks are real
+    # and that a multi-threaded malloc/free stress keeps the heap valid.
+    exit_code, output = run_command([str(HARNESS), "--mt-selftest"], timeout=180)
+    check(exit_code == 0, "multi-threaded run-time self-test exits 0")
+    line = next((entry for entry in output.splitlines() if entry.startswith("TESTMT ")), None)
+    check(line is not None, "harness prints a TESTMT result line")
+    fields = parse_test_line(line or "")
+    check(fields.get("hooks") == "1",
+          "__InitMultipleThread_ installed real __AccessNHeap/__ReleaseNHeap hooks")
+    check(fields.get("heap") == "0",
+          "the near heap still passes _heapchk() after concurrent malloc/free")
+    check(fields.get("threads") == "4", "all four allocator stress threads were created")
+    check(fields.get("errors") == "0", "no allocation failed during the stress run")
 
 
 def test_hash_vectors() -> None:
@@ -1148,7 +1201,7 @@ def test_end_to_end() -> None:
         gui_config.unlink(missing_ok=True)
         gui_config.write_text(
             "version=1\r\n"
-            "host=10.255.255.1\r\n"
+            "host=203.0.113.1\r\n"
             "port=8765\r\n"
             f"udp_port={udp_port}\r\n"
             "device_name=WIN98-GUI\r\n"
@@ -1157,7 +1210,11 @@ def test_end_to_end() -> None:
             "token=\r\n",
             encoding="latin-1",
         )
-        gui_inbox_before = {p.name for p in GUI_INBOX.glob("chat_*.txt")} if GUI_INBOX.exists() else set()
+        # Snapshot every inbox file so the finally block can remove exactly
+        # what this GUI run created (chat_*, session_*, archive_* and the
+        # v1.2.1 crash-scenario downloads) without touching operator files.
+        gui_inbox_before = ({p.name for p in GUI_INBOX.iterdir() if p.is_file()}
+                            if GUI_INBOX.exists() else set())
         gui_process = subprocess.Popen(
             [str(EXE)],
             cwd=str(REPO),
@@ -1176,7 +1233,7 @@ def test_end_to_end() -> None:
             code_edit = gui_child_control(window or 0, 1009)
             check(host_edit is not None and port_edit is not None and code_edit is not None,
                   "GUI exposes the 服务器/端口/配对码 edit controls")
-            check(gui_control_text(host_edit or 0) == "10.255.255.1"
+            check(gui_control_text(host_edit or 0) == "203.0.113.1"
                   and gui_control_text(port_edit or 0) == "8765",
                   "GUI starts with the configured placeholder endpoint")
             gui_click(window or 0, 1005)  # 自动发现
@@ -1184,7 +1241,7 @@ def test_end_to_end() -> None:
                              timeout=25, interval=0.2),
                   "auto discovery mirrors the daemon port into the 端口 edit box")
             discovered_host = gui_control_text(host_edit or 0)
-            check(discovered_host != "10.255.255.1"
+            check(discovered_host != "203.0.113.1"
                   and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", discovered_host) is not None,
                   f"auto discovery mirrors the discovered host into the 服务器 edit box ({discovered_host})")
 
@@ -1522,7 +1579,7 @@ def test_end_to_end() -> None:
             check(hide_box is not None, "the main window exposes the 隐藏敏感信息 checkbox")
             check(gui_checkbox_state(hide_box or 0) == 0, "redaction mode starts unchecked")
             real_host = gui_control_text(host_edit or 0)
-            secret_ip = "192.168.1.77"
+            secret_ip = "203.0.113.77"
             secret_token = "a" * 64
             secret_sha = "c" * 64
             secret_code = "654321"
@@ -1605,6 +1662,121 @@ def test_end_to_end() -> None:
                   "the raw session file remains unchanged on disk")
             user32.PostMessageW(ctypes.c_void_p(hidden_viewer), 0x0010, 0, 0)  # WM_CLOSE
             time.sleep(0.3)
+
+            # ---- v1.2.1: the real Windows XP crash reproduction ----------
+            section("v1.2.1: 隐藏敏感信息 + 双 file.download + 最小化/还原 + 连续轮询")
+            # Reported field crash: hide-sensitive on, two file.download tasks
+            # finished (rows DELIVERED/完成, 待处理任务 0), the window was then
+            # minimised with no further clicks, and minutes later dsh98.exe
+            # died with 0xc0000005 at 0x0040df55 (inside the CRT's __MemFree).
+            # The cause was an unsynchronised C run-time heap: the UI timer
+            # frees redaction buffers while the worker thread allocates /poll
+            # JSON buffers.  This block reproduces the exact sequence and then
+            # hammers the timer/worker pair, so the regression cannot return
+            # silently.
+            tasks_list = gui_child_control(window or 0, 1014)
+            status_label = gui_child_control(window or 0, 1012)
+            check(tasks_list is not None and status_label is not None,
+                  "GUI exposes the 任务记录 LISTBOX and the 状态 label")
+            check(gui_checkbox_state(hide_box or 0) == 1,
+                  "the crash scenario starts with 隐藏敏感信息 checked")
+
+            boot_payload = bytes((index * 7 + 11) & 0xFF for index in range(98304))
+            setup_payload = bytes((index * 13 + 3) & 0xFF for index in range(163840))
+            boot_info = stage_share(manager, port, "boot-download.exe", boot_payload)
+            setup_info = stage_share(manager, port, "sys-setup.exe", setup_payload)
+            download_ids: list[str] = []
+            for name, info in (("boot-download.exe", boot_info),
+                               ("sys-setup.exe", setup_info)):
+                task = enqueue(manager, port, gui_device["device_id"], "file.download",
+                               {"name": name, "path": f"inbox/{name}",
+                                "sha256": info["sha256"], "crc32": info["crc32"]})
+                download_ids.append(task["task_id"])
+            check(len(set(download_ids)) == 2,
+                  "two independent file.download tasks were queued")
+            for task_id in download_ids:
+                check(wait_until(
+                    lambda task_id=task_id: get_task(manager, port, task_id)["status"] == "COMPLETED",
+                    timeout=60, interval=0.3),
+                    f"file.download task {task_id[:12]} reached COMPLETED on the GUI client")
+            for name, payload in (("boot-download.exe", boot_payload),
+                                  ("sys-setup.exe", setup_payload)):
+                downloaded = GUI_INBOX / name
+                check(wait_until(lambda downloaded=downloaded: downloaded.is_file(),
+                                 timeout=20, interval=0.2),
+                      f"{name} landed in the client inbox\\")
+                actual = downloaded.read_bytes() if downloaded.is_file() else b""
+                check(actual == payload,
+                      f"{name} is byte-identical to the staged file")
+                check(hashlib.sha256(actual).hexdigest() == hashlib.sha256(payload).hexdigest(),
+                      f"{name} SHA-256 matches the staged digest")
+            check(wait_until(lambda: gui_list_count(tasks_list or 0) >= 2,
+                             timeout=20, interval=0.2),
+                  "任务记录 lists both completed downloads")
+
+            def completed_download_rows() -> int:
+                rows = [gui_list_item(tasks_list or 0, index)
+                        for index in range(gui_list_count(tasks_list or 0))]
+                return sum(1 for row in rows if "file.download" in row and "完成" in row)
+
+            # The 完成 rows are published by the worker as each /result report
+            # lands, so wait for both instead of sampling the list once.
+            check(wait_until(lambda: completed_download_rows() >= 2,
+                             timeout=20, interval=0.2),
+                  "both file.download rows show 完成")
+            check(wait_until(lambda: "待处理任务 0" in gui_control_text(status_label or 0, 512),
+                             timeout=20, interval=0.2),
+                  "the status bar reports 待处理任务 0 once both downloads finished")
+
+            # Minimise exactly like the user did (WM_SIZE / SIZE_MINIMIZED from
+            # ShowWindow), restore, and force several UI refresh ticks plus
+            # background /poll rounds between cycles.
+            cycles = 0
+            for cycle in range(6):
+                gui_show_window(window or 0, 6)            # SW_MINIMIZE
+                gui_post_size(window or 0, 1, 0, 0)        # SIZE_MINIMIZED
+                time.sleep(0.4)
+                check(gui_process.poll() is None,
+                      f"client survives minimise round {cycle + 1}")
+                gui_show_window(window or 0, 9)            # SW_RESTORE
+                gui_post_size(window or 0, 0, 720, 560)    # SIZE_RESTORED
+                for _ in range(4):
+                    gui_post_timer(window or 0, 1)
+                time.sleep(0.5)
+                check(gui_process.poll() is None,
+                      f"client survives restore + log refresh round {cycle + 1}")
+                for _ in range(2):
+                    time.sleep(1.1)                        # background /poll
+                    check(gui_process.poll() is None,
+                          f"client survives idle /poll heartbeat round {cycle + 1}")
+                cycles += 1
+            check(cycles == 6,
+                  "six minimise/restore cycles with background polling were delivered")
+
+            status_after = gui_control_text(status_label or 0, 512)
+            log_after = gui_control_text(log_edit or 0, 100000)
+            check(gui_process.poll() is None,
+                  "the client process is still alive after the full scenario")
+            check("待处理任务 0" in status_after,
+                  "the status bar still reports 待处理任务 0 after minimise/restore")
+            check(all(secret not in log_after
+                      for secret in (secret_ip, gui_device["device_id"], "alice")),
+                  "运行日志 is still redacted after minimise/restore and idle polls")
+            check(all(secret not in status_after
+                      for secret in (secret_ip, gui_device["device_id"])),
+                  "the status bar is still redacted after minimise/restore")
+            check("dev-****" in status_after,
+                  "the redacted device id survives the minimise/restore cycles")
+            check(gui_list_count(tasks_list or 0) >= 2,
+                  "任务记录 still lists both downloads after the cycles")
+            gui_set_control_text(chat_edit or 0, "最小化恢复后的对话")
+            gui_click(window or 0, 1018)  # 发送
+            check(wait_until(lambda: "ECHO: 最小化恢复后的对话"
+                             in gui_control_text(log_edit or 0, 100000),
+                             timeout=45, interval=0.3),
+                  "the worker thread still round-trips /chat after minimise and idle polls")
+            check(gui_process.poll() is None,
+                  "the client is alive and healthy after the crash scenario")
 
             gui_checkbox_click(hide_box or 0)
             check(wait_until(lambda: gui_checkbox_state(hide_box or 0) == 0
@@ -1712,9 +1884,13 @@ def test_end_to_end() -> None:
                     pass
             gui_config.unlink(missing_ok=True)
             if GUI_INBOX.exists():
-                for leftover in GUI_INBOX.glob("chat_*.txt"):
-                    if leftover.name not in gui_inbox_before:
+                for leftover in GUI_INBOX.iterdir():
+                    if not leftover.is_file() or leftover.name in gui_inbox_before:
+                        continue
+                    try:
                         leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         # ---- run 1: pair, register, chat, execute tasks -------------------
         code = issue_code(manager, port)
@@ -1995,6 +2171,7 @@ def main() -> int:
         test_source_static()
         test_build()
         test_pe()
+        test_mt_runtime()
         test_hash_vectors()
         test_gui_smoke()
         test_end_to_end()

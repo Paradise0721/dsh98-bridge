@@ -4,7 +4,7 @@
 
 Run from the repository root:
 
-    python tools/test_phase1.py
+    python tests/test_phase1.py
 
 The suite uses a temporary data directory and ephemeral HTTP/UDP ports, and
 never needs a real DSH model credential (the chat backend is set to ``echo``).
@@ -135,13 +135,13 @@ def test_security_unit() -> None:
         wrong = "000000" if code != "000000" else "111111"
         for index in range(5):
             try:
-                manager.pair(wrong, ip="10.0.0.1", name="bad", os_name="Win98", proto=1, caps=[])
+                manager.pair(wrong, ip="203.0.113.1", name="bad", os_name="Win98", proto=1, caps=[])
             except sec.PairingError:
                 pass
             else:
                 raise AssertionError(f"wrong code #{index + 1} was accepted")
         try:
-            manager.pair(code, ip="10.0.0.1", name="bad", os_name="Win98", proto=1, caps=[])
+            manager.pair(code, ip="203.0.113.1", name="bad", os_name="Win98", proto=1, caps=[])
         except sec.RateLimited as exc:
             check(exc.retry_after is not None and exc.retry_after > 0, "sixth attempt inside 60s is rate limited")
         else:
@@ -149,7 +149,7 @@ def test_security_unit() -> None:
 
         clock[0] += 61.0
         result = manager.pair(
-            code, ip="10.0.0.1", name="测试客户端98", os_name="Win98SE", proto=1,
+            code, ip="203.0.113.1", name="测试客户端98", os_name="Win98SE", proto=1,
             caps=["chat", "fs.list", "fs.push"],
         )
         check(len(bytes.fromhex(result.token)) == 32, "issued device_token is 32 bytes / 256 bits")
@@ -165,7 +165,7 @@ def test_security_unit() -> None:
         check(result.token not in audit_text and code not in audit_text, "audit log contains no token or code")
 
         try:
-            manager.pair(code, ip="10.0.0.2", name="again", os_name="Win98", proto=1, caps=[])
+            manager.pair(code, ip="203.0.113.2", name="again", os_name="Win98", proto=1, caps=[])
         except sec.PairingUsed:
             check(True, "pairing code is one-time")
         else:
@@ -200,14 +200,14 @@ def test_security_unit() -> None:
         issued2 = manager.issue_pairing_code()
         clock[0] += 601.0
         try:
-            manager.pair(issued2["code"], ip="10.0.0.3", name="late", os_name="WinXP", proto=1, caps=[])
+            manager.pair(issued2["code"], ip="203.0.113.3", name="late", os_name="WinXP", proto=1, caps=[])
         except sec.PairingExpired:
             check(True, "pairing code expires after ten minutes")
         else:
             raise AssertionError("expired pairing code was accepted")
 
         issued3 = manager.issue_pairing_code()
-        result2 = manager.pair(issued3["code"], ip="10.0.0.4", name="xp", os_name="Windows XP", proto=1,
+        result2 = manager.pair(issued3["code"], ip="203.0.113.4", name="xp", os_name="Windows XP", proto=1,
                                caps=["chat", "screen.capture"])
         check(result2.device["generation"] == "winxp", "re-pairing after revoke issues a new device")
         check(result2.token != result.token, "re-pairing issues a fresh token")
@@ -371,7 +371,7 @@ def test_integration() -> None:
         health = json_body(body, "utf-8")
         check(code == 200 and health["pid"] == status.pid and health["instance_id"] == status.instance_id,
               "GET /health reports the live singleton pid/instance")
-        check(health.get("version") == "1.2.0", "daemon /health reports version 1.2.0")
+        check(health.get("version") == "1.2.1", "daemon /health reports version 1.2.1")
 
         # -- IPC auth / health ------------------------------------------
         code, headers, body = http(port, "POST", "/shutdown", payload={}, timeout=5)

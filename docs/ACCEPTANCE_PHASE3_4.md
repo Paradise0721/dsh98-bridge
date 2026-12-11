@@ -1,13 +1,24 @@
 # DSH-98 Bridge Phase 3 Step 3.2 & Phase 4 验收报告
 
 > 仓库：`<repo>`　验收时间：2026-12-09　验收主机：Windows（开发机），Open Watcom v2（`tools/watcom`），Python 3.14.10 + Tk 9.0
-> 规范依据：[AGENTS.MD](AGENTS.MD)（架构冻结版）与 [HANDOFF.md](HANDOFF.md) 第 5 节 Next Action。
+> 规范依据：[AGENTS.MD](../AGENTS.MD)（架构冻结版）与 [HANDOFF.md](HANDOFF.md) 第 5 节 Next Action。
 >
 > **v1.1.0 更新（2026-12-10）**：Phase 3 现为 **214 项，0 失败**（新增长文本落盘、
 > CRLF 段落保留、16 KB 分页边界断言）；下表为 v1.0.0 时的原始 167 项记录。
 >
 > **v1.0.1 更新（2026-12-10）**：Phase 3 当时为 **186 项，0 失败**（新增超长 GBK 回复完整显示、
 > 1200 字节输入不截断、运行日志控件与 4096 上限断言）。
+>
+> **v1.2.1 更新（2026-12-11，客户端崩溃修复）**：Phase 3 现为 **373 项，0 失败**。
+> 新增 `--mt-selftest`（CRT 堆锁 `hooks=1`、并发 malloc/free 后 `_heapchk()=0`）与
+> 真实 GUI 现场回归「隐藏敏感信息 + 两个 `file.download` + 6 轮最小化/还原 +
+> 连续后台 `/poll`」。根因：`CreateThread` 工作线程未启用 Watcom 多线程 CRT
+> 初始化，`__AccessNHeap` / `__ReleaseNHeap` 仍是裸 `ret`，UI 线程与工作线程并发
+> `malloc/free` 破坏近堆，`free()` 在 `__MemFree+0x35`（`0x0040df55`）写入坏链
+> 触发 `0xc0000005`。修复：显式引用 `_imthread` 强制链接 `imthread.obj` 启动记录，
+> 并在 `WM_SIZE` 忽略 `SIZE_MINIMIZED`。v1.2.1 发版时全仓版本统一为
+> **1.2.1**（客户端 rc 1.2.1.0；daemon / 插件同为 1.2.1），真实 Windows XP SP3
+> 长时间并发下载与最小化后台运行验证 0 崩溃。
 
 ## 0. 结论
 
@@ -25,16 +36,16 @@
 
 | 文件 | 说明 |
 |---|---|
-| [client/main.c](client/main.c) | 4750 行、151,186 字节，GBK/CP936 + 严格 ANSI C89；Win32 GUI 客户端，同一源码可编译出自动化 harness |
-| [client/dsh98.rc](client/dsh98.rc) | 图标（`..\assets\dsh98.ico`，32×32+16×16）+ `VS_VERSION_INFO`（id=1） |
-| [client/dsh98.exe](client/dsh98.exe) | 77,312 字节，32 位 i386 PE32，GUI 子系统，导入 `WSOCK32 / USER32 / GDI32 / ADVAPI32 / KERNEL32` |
-| [build.bat](build.bat) | 新增/修正 `client`（输出 **`client\dsh98.exe`**）与 `clienttest`（输出 `build\dsh98_clienttest.exe`）目标 |
-| [tools/test_phase3.py](tools/test_phase3.py) | Phase 3 Step 3.2 验收：静态检查 + pycparser AST + PE/资源 + 已知向量 + 真实窗口冒烟 + 端到端协议 |
-| [dsh98_plugin/plugin_gui.py](dsh98_plugin/plugin_gui.py) | 799 行，Tkinter 纯视图管理伴侣，含无交互 selftest 契约 |
-| [tools/test_phase4.py](tools/test_phase4.py) | Phase 4 验收：纯视图静态约束 + 实时状态跟随 + 真实窗口 + MCP 独立性 |
+| [client/main.c](../client/main.c) | 4750 行、151,186 字节，GBK/CP936 + 严格 ANSI C89；Win32 GUI 客户端，同一源码可编译出自动化 harness |
+| [client/dsh98.rc](../client/dsh98.rc) | 图标（`..\assets\dsh98.ico`，32×32+16×16）+ `VS_VERSION_INFO`（id=1） |
+| [client/dsh98.exe](../client/dsh98.exe) | 77,312 字节，32 位 i386 PE32，GUI 子系统，导入 `WSOCK32 / USER32 / GDI32 / ADVAPI32 / KERNEL32` |
+| [build.bat](../build.bat) | 新增/修正 `client`（输出 **`client\dsh98.exe`**）与 `clienttest`（输出 `build\dsh98_clienttest.exe`）目标 |
+| [tests/test_phase3.py](../tests/test_phase3.py) | Phase 3 Step 3.2 验收：静态检查 + pycparser AST + PE/资源 + 已知向量 + 真实窗口冒烟 + 端到端协议 |
+| [dsh98_plugin/plugin_gui.py](../dsh98_plugin/plugin_gui.py) | 799 行，Tkinter 纯视图管理伴侣，含无交互 selftest 契约 |
+| [tests/test_phase4.py](../tests/test_phase4.py) | Phase 4 验收：纯视图静态约束 + 实时状态跟随 + 真实窗口 + MCP 独立性 |
 | 本文件 | Phase 3 & 4 验收报告 |
 
-未改动：`dsh98_plugin/core/*`、`dsh98_plugin/mcp_server.py`、`assets/`、`tools/verify_win98.*`、`dsh98_mcp_bundle/`、本机 DSH profile（未安装 MCP bundle）。
+未改动：`dsh98_plugin/core/*`、`dsh98_plugin/mcp_server.py`、`assets/`、`tests/verify_win98.*`、`docs/legacy_mcp/dsh98_mcp_bundle/`、本机 DSH profile（未安装 MCP bundle）。
 
 ---
 
@@ -76,13 +87,13 @@
 
 ### 2.6 数据精度修补（2026-12-09，验收后补丁）
 
-在实机联调前对 `client/main.c` 与 `tools/verify_win98.c` 做了三处精度修补，并新增 22 项断言锁定：
+在实机联调前对 `client/main.c` 与 `tests/verify_win98.c` 做了三处精度修补，并新增 22 项断言锁定：
 
 1. **内存单位**：`GlobalMemoryStatus` 的 `dwTotalPhys` / `dwAvailPhys` 是**字节**。现统一按字节保存（`memory_total_bytes` / `memory_avail_bytes`），仅在展示/上报时 ÷1048576 得到 `memory_total_mb` / `memory_avail_mb`；彻底去掉误标为 KB 的旧字段。
 2. **真实 Build 号**：`WIN_98_9X` 下 `OSVERSIONINFOA.dwBuildNumber` 的高字携带主版本，只有 `LOWORD(dwBuildNumber)` 是真实 build（Win98 SE = 2222）；客户端与验证程序均改为 `LOWORD` 提取。
 3. **突破 2GB 磁盘封顶**：`GetDiskFreeSpaceA` 在 Win98 FAT32 >2GB 分区会被封顶在 2047.7 MB。现动态 `GetProcAddress` 加载 `GetDiskFreeSpaceExA`（64 位，经两个 `DWORD` 半部 + `double` 换算，保持 C89 无 `long long`），不可用时回退 `GetDiskFreeSpaceA`；`sys.info` 与 `diag.snapshot` 均输出真实 `disk_free_mb` / `disk_total_mb`。
 
-验证：`sys.info` 的 `disk_total_mb` 与本机 64 位 OS 视图（**1,953,496 MB**）一致，证明未被 2GB 封顶；`python tools/test_phase3.py` → **167 项检查 0 失败**（新增 22 项精度/构建断言与 8 项界面回填断言）。
+验证：`sys.info` 的 `disk_total_mb` 与本机 64 位 OS 视图（**1,953,496 MB**）一致，证明未被 2GB 封顶；`python tests/test_phase3.py` → **167 项检查 0 失败**（新增 22 项精度/构建断言与 8 项界面回填断言）。
 
 ### 2.7 UI 缺陷修补（2026-12-09，实机发现）
 
@@ -90,7 +101,7 @@
 
 修复：`client/main.c` 在共享状态新增 **`endpoint_seq`**；worker 线程发现成功后写入 host/port 并递增该序号；UI 线程在 350 ms 定时刷新（`gui_refresh`）中检测到序号变化后，把 host 与 port 回填到「服务器/端口」编辑框。这样点击按钮时 `gui_apply_host_port()` 读到的就是发现到的地址。
 
-回归：`tools/test_phase3.py` 新增真实窗口用例——写入占位配置（host=`10.255.255.1`）、启动 `client\dsh98.exe`、点击「自动发现」、断言「端口」更新为 daemon 端口、「服务器」更新为 `192.0.2.10` 并以有效 IPv4 覆盖占位值，再填入配对码点击「配对并连接」，断言 daemon 出现 `WIN98-GUI` 设备且窗口干净退出。
+回归：`tests/test_phase3.py` 新增真实窗口用例——写入占位配置（host=`203.0.113.1`）、启动 `client\dsh98.exe`、点击「自动发现」、断言「端口」更新为 daemon 端口、「服务器」更新为 `192.0.2.10` 并以有效 IPv4 覆盖占位值，再填入配对码点击「配对并连接」，断言 daemon 出现 `WIN98-GUI` 设备且窗口干净退出。
 
 ---
 
@@ -125,7 +136,7 @@
 | UDP 自动发现 | 5 | 真实 `DISCOVER_DSH98_HOST` 应答、端口正确、目标可用、干净退出 |
 | 撤销处理 | 3 | 撤销后 `/register` 返回 401，客户端报错退出，配置保留供人工重配 |
 
-运行方式：`python tools/test_phase3.py`（约 44 s，使用临时数据目录与随机端口，`--chat-backend echo`，结束自动清理 daemon/客户端/临时文件）。
+运行方式：`python tests/test_phase3.py`（约 44 s，使用临时数据目录与随机端口，`--chat-backend echo`，结束自动清理 daemon/客户端/临时文件）。
 
 **生产 GUI 从不被自动化阻塞启动**：测试只做“开窗 → 检查 → `WM_CLOSE`”的有界冒烟；协议层用同一 `main.c` 的 console harness 验证。
 
@@ -138,7 +149,7 @@
 - **无独立状态源**：设备、任务、配对窗口每次都经 `DaemonManager.ipc_request`（`IPC_SECRET`，仅 127.0.0.1）现取现渲染；不读 `security.json / tasks.json / daemon.json / ipc.secret / audit.log`，不缓存设备/任务状态。
 - **管理视图**：设备树（ID/名称/系统/代际/协议/能力/心跳/在线状态 + 撤销）、任务树（状态过滤、投递次数、错误、详情 JSON、取消）、配对码（生成/倒计时/有效期）、文件下发（设备下拉、文件选择、远端名、覆盖开关、SHA-256/CRC32 预览、`/ipc/share` + `file.download` 入队）。
 - **关闭窗口只销毁 Tk**：不调用 `manager.stop`，不触碰 MCP；后台 daemon 与 MCP 完全独立。
-- **可自动化契约**：`--selftest --action status|pair-code|push-and-snapshot` 以 `withdraw()` 隐藏窗口、输出 JSON 快照后退出（所有 GUI 调用均带超时），供 `tools/test_phase4.py` 驱动。
+- **可自动化契约**：`--selftest --action status|pair-code|push-and-snapshot` 以 `withdraw()` 隐藏窗口、输出 JSON 快照后退出（所有 GUI 调用均带超时），供 `tests/test_phase4.py` 驱动。
 
 ---
 
@@ -151,7 +162,7 @@
 | 真实窗口 | 8 | Tk 窗口创建并可见、打开期间 daemon 正常、`WM_CLOSE` 后进程退出码 0、daemon 同 pid 存活、IPC 仍鉴权可用 |
 | MCP 独立性 | 4 | GUI 关闭后 MCP stdio 适配器仍可 `initialize` 并 `tools/list` 出三个工具 |
 
-运行方式：`python tools/test_phase4.py`（约 5 s，临时数据目录 + 随机端口，结束自动清理）。
+运行方式：`python tests/test_phase4.py`（约 5 s，临时数据目录 + 随机端口，结束自动清理）。
 
 ---
 
@@ -159,9 +170,9 @@
 
 | 命令 | 结果 |
 |---|---|
-| `python tools/test_phase1.py` | 112 checks, 0 failed |
-| `python tools/test_phase2.py` | 51 checks, 0 failed |
-| `cmd /c build.bat verify` | OK（`tools/verify_win98.exe`） |
+| `python tests/test_phase1.py` | 112 checks, 0 failed |
+| `python tests/test_phase2.py` | 51 checks, 0 failed |
+| `cmd /c build.bat verify` | OK（`build/verify_win98.exe`） |
 | `cmd /c build.bat selftest` | OK（32 位 NT console + NT GUI 探针） |
 | `cmd /c build.bat client` / `clienttest` | OK，0 warnings / 0 errors |
 
@@ -186,12 +197,12 @@ cmd /c build.bat client        # -> client\dsh98.exe (GUI, 0 warnings)
 cmd /c build.bat clienttest    # -> build\dsh98_clienttest.exe (自动化 harness)
 
 # 验收
-python tools/test_phase3.py    # 214 checks (v1.1.0)
-python tools/test_phase4.py    # 75  checks
+python tests/test_phase3.py    # 373 checks (v1.2.1)
+python tests/test_phase4.py    # 161 checks (v1.2.0)
 
 # 回归
-python tools/test_phase1.py
-python tools/test_phase2.py
+python tests/test_phase1.py
+python tests/test_phase2.py
 cmd /c build.bat verify
 cmd /c build.bat selftest
 ```

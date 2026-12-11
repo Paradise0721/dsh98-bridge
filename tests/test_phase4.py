@@ -30,7 +30,7 @@ with a hard timeout, so a hung Tk never blocks this CLI.
 
 Run from the repository root:
 
-    python tools/test_phase4.py
+    python tests/test_phase4.py
 """
 
 from __future__ import annotations
@@ -488,7 +488,7 @@ def test_runtime() -> None:
 
         # ---- v1.2.0 demo/redaction mode -------------------------------
         section("v1.2.0 隐藏敏感信息: UI text and Markdown export are redacted")
-        secret_ip = "192.168.1.77"
+        secret_ip = "203.0.113.77"
         secret_user = "alice"
         secret_path = "C:\\Users\\alice\\secret.txt"
         secret_token = "b" * 64
@@ -668,14 +668,14 @@ def test_redaction_unit() -> None:
     sha_value = "f" * 64
     bare_secret = "1" * 64
     sample = (
-        "IP 192.168.1.77 wildcard 0.0.0.0 broadcast 255.255.255.255 loopback 127.0.0.1 "
+        "IP 203.0.113.77 wildcard 0.0.0.0 broadcast 255.255.255.255 loopback 127.0.0.1 "
         "other-loopback 127.0.0.2 "
         f"token={token_a} device_token=\"{token_b}\" Bearer {token_c} "
         f"X-Bridge-Token: {token_d} secret='{token_e}' sha256={sha_value} "
         "name PRIVATE-PC path C:\\Users\\alice\\x code 654321 dev-abc123"
     )
     once = view.redact(sample)
-    check("192.168.1.77" not in once, "a normal IPv4 address is masked")
+    check("203.0.113.77" not in once, "a normal IPv4 address is masked")
     check("0.0.0.0" in once and "255.255.255.255" in once and "127.0.0.1" in once,
           "0.0.0.0, 255.255.255.255 and 127.0.0.1 are exempt")
     check("127.0.0.2" not in once,

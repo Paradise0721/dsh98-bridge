@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlencode
 
-# Direct execution (as configured in dsh_mcp_config.json) must work from any
+# Direct execution (as configured in docs/legacy_mcp/dsh_mcp_config.json) must work from any
 # working directory.  Add the repository root before importing project modules.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:

@@ -9,7 +9,7 @@ JSON-RPC 2.0.
 
 Run from the repository root:
 
-    python tools/test_phase2.py
+    python tests/test_phase2.py
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ class FakeDevice:
         self._stderr = stderr_path.open("wb")
         command = [
             sys.executable,
-            str(REPO / "tools" / "fake_win98_device.py"),
+            str(REPO / "tests" / "fake_win98_device.py"),
             "--base-url", base_url,
             "--code", code,
             "--name", name,
@@ -250,17 +250,18 @@ def download(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
 
 def test_phase2() -> None:
     section("MCP configuration")
-    config_path = REPO / "dsh_mcp_config.json"
+    config_path = REPO / "docs" / "legacy_mcp" / "dsh_mcp_config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     server = config["mcpServers"]["dsh98-bridge"]
     command = str(server["command"])
     check(Path(command).is_file() or shutil.which(command) is not None,
-          "dsh_mcp_config.json points at a Python executable")
+          "docs/legacy_mcp/dsh_mcp_config.json points at a Python executable")
     script = next((str(arg) for arg in server["args"] if Path(str(arg)).name == "mcp_server.py"), "")
     check(bool(script) and (Path(script).is_file() or (REPO / script).is_file()),
           "config launches dsh98_plugin/mcp_server.py")
-    check((REPO / "dsh98_mcp_bundle" / "package.json").is_file(), "DSH MCP bundle package exists")
-    patch_text = (REPO / "dsh98_mcp_bundle" / "cordis.patch.yml").read_text(encoding="utf-8")
+    check((REPO / "docs" / "legacy_mcp" / "dsh98_mcp_bundle" / "package.json").is_file(),
+          "DSH MCP bundle package exists")
+    patch_text = (REPO / "docs" / "legacy_mcp" / "dsh98_mcp_bundle" / "cordis.patch.yml").read_text(encoding="utf-8")
     check("transport: stdio" in patch_text and "serverName: dsh98" in patch_text,
           "DSH bundle patch declares a stdio MCP server")
 

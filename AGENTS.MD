@@ -16,6 +16,8 @@
 6. **Win98 实机兼容性铁律（Phase 3 Step 3.1 实测）**：
    - **严禁调用 `SetConsoleOutputCP()` / `SetConsoleCP()`**：Win98 未实现这两个 NT 控制台 API，调用返回 **`ERROR_CALL_NOT_IMPLEMENTED (120)`**；Win98 中文系统的 `GetACP()` / `GetOEMCP()` 本身已是 **936**，直接使用系统代码页输出 GBK 字节即可。后续 Step 3.2 正式客户端禁止调用这两个 API。
    - **`CreateThread()` 的最后一个参数 `lpThreadId` 严禁传 `NULL`**：Win98 要求传入有效的 `DWORD dwThreadId` 变量地址（**`&dwThreadId`**），否则返回 **`ERROR_INVALID_PARAMETER (87)`**；正式客户端创建线程必须遵守。
+   - **一旦使用 `CreateThread()` 工作线程，必须显式启用 Watcom 多线程 CRT 初始化**：`client/main.c` 必须保留 `extern unsigned char _imthread;` 与 `state_init()` 中的 `g_crt_mt_startup = (const void *)&_imthread;`，强制链接器从 `clib3r.lib` 拉入 `imthread.obj` 的 XI 启动记录；`__WinMain` 的 `__InitRtns()` 会执行 `__NTThreadInit_` → `__InitMultipleThread_`，安装 `__AccessNHeap` / `__ReleaseNHeap` 等锁。缺失时这些钩子退化为裸 `ret`，UI 线程与工作线程并发 `malloc/free` 会破坏近堆并在 `__MemFree` 崩溃（实测 `0xc0000005` @ `0x0040df55`，v1.2.1 修复）。**`-bm` 不会自动引用 `__imthread`（v2 实测无效），禁止删除该显式引用**；`build\dsh98_clienttest.exe --mt-selftest` 必须输出 `hooks=1 heap=0`。
+   - **`WM_SIZE` 必须忽略 `SIZE_MINIMIZED`**：最小化窗口客户区为 0×0，禁止把 0/负尺寸代入 `gui_layout` / `viewer_layout` 的坐标与宽度计算。
    - **调用 `%COMSPEC%` / 16 位 `command.com` 获取命令输出时，优先使用临时文件重定向**：`"<COMSPEC>" /c <command> > "<temp_file>"`，等待进程结束后读取临时文件并删除；正式客户端不应依赖 `CreatePipe` 匿名管道读取 `command.com` 输出，以避免 Win98 下管道 / Winoldap 兼容性问题。
 
 7. **客户端能力集与构建产物冻结（Phase 3 Step 3.2）**：
@@ -49,13 +51,37 @@ DSH98/
 ├── cordis.patch.yml           # 根 patch：insert dsh98-bridge
 ├── LICENSE                    # MIT
 ├── .gitignore                 # 二进制/构建/缓存/运行时数据/凭据
+├── .gitattributes
 ├── README.md                  # 中英双语安装、架构、安全边界
-├── RELEASE_READINESS.md       # 开源与插件市场发布就绪报告
-├── AGENTS.md
-├── HANDOFF.md                 # 跨会话交接（起点、契约、Next Action）
-├── ACCEPTANCE_PHASE3_4.md     # Phase 3 Step 3.2 & Phase 4 验收报告
-├── ACCEPTANCE_PLUGIN_FINAL.md # 原生插件化结项验收报告
+├── AGENTS.MD                  # 本规范
 ├── build.bat                  # Open Watcom 局部环境变量与编译脚本
+├── docs/                      # 阶段性开发、验收与发版文档（归档，不参与发行包）
+│   ├── HANDOFF.md             # 跨会话交接（起点、契约、Next Action）
+│   ├── ACCEPTANCE_PHASE3_4.md # Phase 3 Step 3.2 & Phase 4 验收报告
+│   ├── ACCEPTANCE_PLUGIN_FINAL.md # 原生插件化结项验收报告
+│   ├── RELEASE_READINESS.md   # 开源与插件市场发布就绪报告
+│   └── legacy_mcp/            # 历史 Phase 2 MCP 兼容残留（可选，不参与发行包）
+│       ├── dsh_mcp_config.json    # 标准 mcpServers 配置示例
+│       └── dsh98_mcp_bundle/      # DSH 配置型 bundle（历史 MCP 方案）
+│           ├── package.json
+│           └── cordis.patch.yml
+├── tests/                     # 自动化测试与验证桩
+│   ├── test_phase1.py         # 241 项核心测试
+│   ├── test_phase2.py         # 51 项 MCP 测试
+│   ├── test_phase3.py         # 373 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
+│   ├── test_phase4.py         # 161 项纯视图验收（含脱敏与 Markdown 导出）
+│   ├── fake_win98_device.py   # Phase 2 测试用模拟设备
+│   └── verify_win98.c         # GBK/C89 Win98 验证程序（build.bat verify）
+├── tools/
+│   ├── make_icon.py           # 纯函数生成未压缩 DIB 帧复古图标
+│   └── watcom/                # Open Watcom v2 便携工具链
+├── assets/
+│   └── dsh98.ico              # 32x32 + 16x16 Win98 兼容复古图标
+├── client/
+│   ├── main.c                 # Win98/XP 通用 C89 瘦客户端（GBK 单一源）
+│   ├── dsh98.rc               # 图标与版本资源脚本
+│   └── dsh98.exe              # 编译产物（build.bat client；被 .gitignore 忽略）
+├── build/                     # 临时构建产物（dsh98_clienttest.exe、verify_win98.exe 等；被忽略）
 ├── dsh98_native_plugin/       # 插件运行源码（根 manifest 指向此处）
 │   ├── package.json           # 仅本地 Junction 兼容入口；不进入发行 zip
 │   ├── cordis.patch.yml       # 仅本地兼容入口；不进入发行 zip
@@ -64,20 +90,6 @@ DSH98/
 │   ├── locale/{en,zh}.json
 │   ├── icon.svg
 │   └── docs/DETAIL.md
-├── tools/
-│   ├── make_icon.py           # 纯函数生成未压缩 DIB 帧复古图标
-│   ├── verify_win98.c         # Phase 3 最小 Win98 API/临时文件/中文显示验证程序
-│   ├── fake_win98_device.py   # Phase 2 模拟设备
-│   ├── test_phase1.py         # 112 项核心测试
-│   ├── test_phase2.py         # 51 项 MCP 测试
-│   ├── test_phase3.py         # 214 项客户端验收（含 GUI 冒烟、发现回填、长文本/落盘/分页与精度断言）
-│   └── test_phase4.py         # 75 项纯视图验收
-├── assets/
-│   └── dsh98.ico              # 32x32 + 16x16 Win98 兼容复古图标
-├── client/
-│   ├── main.c                 # Win98/XP 通用 C89 瘦客户端（GBK 单一源）
-│   ├── dsh98.rc               # 图标与版本资源脚本
-│   └── dsh98.exe              # 编译产物（build.bat client；被 .gitignore 忽略）
 └── dsh98_plugin/
     ├── core/
     │   ├── daemon_manager.py  # 守护进程单例管理与本地 IPC 鉴权

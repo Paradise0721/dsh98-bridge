@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover - Windows
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-DAEMON_VERSION = "1.2.0"
+DAEMON_VERSION = "1.2.1"
 PROTO_VERSION = 1
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 8081

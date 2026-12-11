@@ -31,6 +31,9 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#ifdef DSH98_HEADLESS_TEST
+#include <malloc.h>
+#endif
 
 /* Icon resource id, kept in sync with client\dsh98.rc. */
 #define DSH98_ICON_ID            1
@@ -38,7 +41,7 @@
 /* ------------------------------------------------------------------ */
 /* Constants                                                          */
 /* ------------------------------------------------------------------ */
-#define DSH98_CLIENT_VERSION     "1.2.0"
+#define DSH98_CLIENT_VERSION     "1.2.1"
 #define DSH98_PROTO_VERSION      1
 #define DSH98_DEFAULT_PORT       8765
 #define DSH98_DEFAULT_UDP_PORT   8081
@@ -217,6 +220,30 @@ typedef struct client_state {
 } client_state;
 
 static client_state g_state;
+
+/* ------------------------------------------------------------------ */
+/* Multi-threaded C run-time start-up (critical: heap locking)         */
+/*                                                                    */
+/* The GUI runs the network stack on a worker thread while the UI      */
+/* timer keeps calling malloc()/free() for redacted status/log text.   */
+/* Watcom's clib3r.lib keeps the allocator lock hooks in the data      */
+/* symbols __AccessNHeap / __ReleaseNHeap; mainwnt.c initialises them  */
+/* to __NullAccHeapRtn_ (a bare RET) until __InitMultipleThread_ runs. */
+/* Without that call the near-heap free list is unprotected, so two    */
+/* threads free/coalesce blocks concurrently and eventually corrupt it */
+/* (real v1.2.0 crash: write through a trashed "next free block" link  */
+/* inside __MemFree, offset 0x0040df55).                               */
+/*                                                                    */
+/* imthread.obj (inside clib3r.lib) is the start-up record object that */
+/* __WinMain's __InitRtns() invokes: it runs __NTThreadInit_ and then  */
+/* __InitMultipleThread_, installing the heap / stdio / TDList         */
+/* semaphores before any thread exists.  A library member is only      */
+/* linked when something references it, so take the address of the     */
+/* __imthread (C name _imthread) record here.  The volatile store      */
+/* keeps the reference alive in every optimisation level.              */
+/* ------------------------------------------------------------------ */
+extern unsigned char _imthread;
+static const void *volatile g_crt_mt_startup;
 
 /* ------------------------------------------------------------------ */
 /* Prototypes                                                         */
@@ -2735,6 +2762,9 @@ static int run_comspec_command(const char *command, sbuf *out, int timeout_ms)
 /* ------------------------------------------------------------------ */
 static void state_init(void)
 {
+    /* Anchor the __imthread reference (see the comment above g_state) so the
+     * linker always pulls the multi-threaded run-time start-up record. */
+    g_crt_mt_startup = (const void *)&_imthread;
     ZeroMemory(&g_state, sizeof(g_state));
     InitializeCriticalSection(&g_state.lock);
     g_state.stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -5991,6 +6021,11 @@ static LRESULT CALLBACK viewer_window_proc(HWND hwnd, UINT message,
         viewer_layout(hwnd);
         return 0;
     case WM_SIZE:
+        /* Same guard as the main window: an iconified pager has no client
+         * area to lay the EDIT / buttons out in. */
+        if (wparam == SIZE_MINIMIZED) {
+            return 0;
+        }
         viewer_layout(hwnd);
         return 0;
     case WM_COMMAND:
@@ -7020,6 +7055,12 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
         SetTimer(hwnd, DSH98_TIMER_ID, DSH98_TIMER_MS, NULL);
         return 0;
     case WM_SIZE:
+        /* A minimised window reports a 0x0 client rect.  Never feed those
+         * numbers into the layout maths: with the window iconified the
+         * control positions would all be computed from zero width/height. */
+        if (wparam == SIZE_MINIMIZED) {
+            return 0;
+        }
         gui_layout(hwnd);
         return 0;
     case WM_GETMINMAXINFO:
@@ -7276,7 +7317,7 @@ static int gui_run(HINSTANCE instance, int show_command)
 /* The production build is a Win32 GUI binary (nt_win) so no console   */
 /* code page handling is required or allowed on Windows 98.  The same  */
 /* source file also compiles a console harness (build.bat clienttest)  */
-/* used by tools/test_phase3.py for automated protocol verification.   */
+/* used by tests/test_phase3.py for automated protocol verification.   */
 /* ------------------------------------------------------------------ */
 #ifdef DSH98_HEADLESS_TEST
 
@@ -7315,6 +7356,86 @@ static int run_hash_selftest(void)
     sprintf(crc, "%08lx", (unsigned long)crc32_bytes(binary, sizeof(binary)));
     printf("TESTHASH case=binary sha=%s crc=%s\n", sha, crc);
     fflush(stdout);
+    return 0;
+}
+
+/* Multi-threaded run-time verification used by tests/test_phase3.py.
+ *
+ * The production client runs malloc()/free() from the UI thread and the
+ * network worker thread at the same time.  Watcom only protects the near heap
+ * once __InitMultipleThread_ has installed the __AccessNHeap / __ReleaseNHeap
+ * hooks (see the comment above g_state); before that both point at the same
+ * bare-RET stub.  This mode reports the hook state plus the result of a real
+ * concurrent allocator stress test, so removing the imthread reference fails
+ * the acceptance suite instead of crashing a customer's Windows XP box. */
+#define DSH98_MT_THREADS   4
+#define DSH98_MT_ROUNDS    6000
+
+extern void (*_AccessNHeap)(void);
+extern void (*_ReleaseNHeap)(void);
+
+typedef struct mt_worker {
+    unsigned long errors;
+} mt_worker;
+
+static DWORD WINAPI mt_worker_run(LPVOID parameter)
+{
+    mt_worker *worker;
+    char *block;
+    size_t size;
+    int index;
+
+    worker = (mt_worker *)parameter;
+    for (index = 0; index < DSH98_MT_ROUNDS; index++) {
+        size = (size_t)(((index * 37) % 3900) + 24);
+        block = (char *)malloc(size);
+        if (block == NULL) {
+            worker->errors++;
+            continue;
+        }
+        memset(block, (int)(index & 0x7F), size - 1);
+        free(block);
+    }
+    return 0;
+}
+
+static int run_mt_selftest(void)
+{
+    HANDLE threads[DSH98_MT_THREADS];
+    mt_worker workers[DSH98_MT_THREADS];
+    DWORD thread_id;
+    int created;
+    int index;
+    int locked;
+    int heap_status;
+    unsigned long errors;
+
+    locked = (_AccessNHeap != _ReleaseNHeap) ? 1 : 0;
+    errors = 0;
+    created = 0;
+    for (index = 0; index < DSH98_MT_THREADS; index++) {
+        threads[index] = NULL;
+        workers[index].errors = 0;
+        thread_id = 0;
+        threads[index] = CreateThread(NULL, 0, mt_worker_run, &workers[index], 0,
+                                      &thread_id);
+        if (threads[index] == NULL) {
+            break;
+        }
+        created++;
+    }
+    for (index = 0; index < created; index++) {
+        WaitForSingleObject(threads[index], 60000);
+        CloseHandle(threads[index]);
+        errors += workers[index].errors;
+    }
+    heap_status = _heapchk();
+    printf("TESTMT hooks=%d heap=%d threads=%d rounds=%d errors=%lu\n",
+           locked, (int)heap_status, created, DSH98_MT_ROUNDS, errors);
+    fflush(stdout);
+    if (!locked || heap_status != _HEAPOK || created != DSH98_MT_THREADS || errors != 0) {
+        return 1;
+    }
     return 0;
 }
 
@@ -7383,6 +7504,9 @@ static int headless_run(int argc, char *argv[])
         if (strcmp(argument, "--hash-selftest") == 0) {
             return run_hash_selftest();
         }
+        if (strcmp(argument, "--mt-selftest") == 0) {
+            return run_mt_selftest();
+        }
         if (strcmp(argument, "--host") == 0 && index + 1 < argc) {
             index++;
             str_copy(host, sizeof(host), argv[index]);
@@ -7412,7 +7536,7 @@ static int headless_run(int argc, char *argv[])
         } else if (strcmp(argument, "--help") == 0) {
             printf("dsh98_clienttest --host H --port P [--udp-port U] [--pair-code C]\n");
             printf("                 [--duration SEC] [--name N] [--os O] [--chat TEXT]\n");
-            printf("                 [--discover]\n");
+            printf("                 [--discover] [--mt-selftest]\n");
             return 0;
         }
     }
