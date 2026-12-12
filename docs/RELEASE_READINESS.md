@@ -1,183 +1,179 @@
-# Release Readiness Report - dsh98-bridge v1.2.1
+# Release Readiness Report - dsh98-bridge v1.3.0
 
-Date: 2026-12-11  
-Repository: `<repo>`  
+Date: 2026-12-12
+Repository: `<repo>`
 Package: `dsh98-bridge` (SPDX: `MIT`)
 
-This report covers the **v1.2.1** release: the Open Watcom multithreaded CRT
-heap-lock crash fix, the full-version alignment to `1.2.1`, the rebuilt client,
-the refreshed release assets, and the final pre-push checks. The v1.2.0 feature
-set (multi-turn sessions, conversation workspace, hide-sensitive mode) and the
-earlier v1.0.0–v1.1.0 history are unchanged.
+This report covers the **v1.3.0** release: single-binary runtime OS adaptation
+(Win98 fallback tier vs Win2K/XP enhanced tier), streaming 8 KB writes with
+256 KB ranged downloads up to 25 MiB, two new read-only troubleshooting
+capabilities (`proc.list`, `diag.logs`), tool-memory in the session store and
+three new native tools. It also records the independent audit that rejected the
+first v1.3.0 build and the re-acceptance of the fixed build on real Windows 98 SE
+and Windows XP virtual machines.
 
-## 0. v1.2.1 delta (2026-12-11)
+## 0. v1.3.0 delta (2026-12-12)
 
 | Change | Detail |
 |---|---|
-| Field crash fix | `dsh98.exe` written against a real Windows XP SP3 machine crashed with `0xc0000005` at `0x00400000+0x0000df55` after concurrent `file.download` tasks, with the window minimised. The offset resolves to `__MemFree + 0x35` inside Watcom's near heap (`clib3r.lib`), i.e. the free-list unlink after heap-metadata corruption. |
-| Root cause | The client uses `CreateThread` for its network worker but was linked without Watcom's multi-threaded CRT start-up record. `__AccessNHeap` / `__ReleaseNHeap` therefore stayed at the bare `RET` stub, so the UI timer (redaction/log-rebuild allocations) and the worker (`/poll` JSON/HTTP buffers) called `malloc/free` concurrently without locks. |
-| Fix | `client/main.c` now references `_imthread` (the `imthread.obj` XI start-up record inside `clib3r.lib`); `__WinMain`'s `__InitRtns()` runs `__NTThreadInit_` → `__InitMultipleThread_` before any thread exists and installs the heap / stdio / TDList semaphores. `-bm` alone does **not** pull the record on this toolchain (measured), so the explicit reference is mandatory and documented in `AGENTS.md`. `WM_SIZE` also ignores `SIZE_MINIMIZED` for the main window and the pager. |
-| Real-hardware validation | The v1.2.1 client was validated on a real **Windows XP SP3** machine (2 GB RAM) with long-running concurrent downloads while the window stayed minimised: **0 crashes**. |
-| Versions | Root `package.json`, compatibility `dsh98_native_plugin/package.json`, `DAEMON_VERSION`, `DSH98_CLIENT_VERSION` and `client/dsh98.rc` are now all **1.2.1 / 1.2.1.0**; the client `User-Agent` is `DSH98-Client/1.2.1`. |
-| Regression gate | New `dsh98_clienttest.exe --mt-selftest` asserts the CRT heap locks are installed (`hooks=1`) and a 4-thread `malloc/free` stress leaves `_heapchk()` at `_HEAPOK` (`heap=0`). Phase 3 also replays the crash scenario against the real GUI (hide-sensitive, two `file.download` tasks, six minimise/restore cycles, repeated `WM_TIMER` refreshes and idle `/poll` rounds). |
-| Acceptance | Phase 1/2/3/4 = **241/51/373/161, 0 failed**; `build.bat client` and `build.bat clienttest` are 0 warnings / 0 errors. |
+| Runtime OS adaptation | `detect_runtime_os()` probes `GetVersion()`: 9x (bit31 set) or NT major < 5 stays on `win9x`; NT 5.0/5.1/5.2 selects `nt5`. One binary, no separate builds. `os_tier` and the runtime mode are reported by the startup log, `/pair`, `/register`, `sys.info` and `diag.snapshot`. |
+| Adaptive limits | Reply preview/spill 3,000 -> 16,000 bytes, log EDIT limit 64 KB -> 1 MB, task history 100 -> 200 rows. Win98 keeps the frozen 3,000 / 64 KB / 100 values. |
+| Streaming transfer | `file.download` no longer allocates `Content-Length` bytes: fixed 8,192-byte `recv()` loop, incremental CRC32/SHA-256, `inbox\*.part` + `MoveFileA`; large files are pulled in 256 KB `offset`/`len` ranges and every chunk is verified against `X-Chunk-CRC32`, `X-Content-Size` and the whole-file digest. |
+| Tiered ceilings | nt5 devices may receive 25 MiB (26,214,400 B) with 180 s transfer/poll budgets; win9x or an unreported tier is strictly 2 MiB. Folder pushes are zipped (`ZIP_DEFLATED`) by `/ipc/zipdir`. |
+| Read-only troubleshooting | `proc.list` (ToolHelp32 + main window title, <= 4 KB) and `diag.logs` (NT5 Application/System event log + `ipconfig /all`; Win9x `BOOTLOG.TXT`/`FAULTLOG.TXT` + local IP, <= 6 KB). Event-log APIs are resolved through `GetModuleHandleA` + `GetProcAddress`, never statically imported. |
+| Tool memory | `SessionStore` keeps a <= 300-character summary per tool call, injects `[工具记录]` into history and the system prompt requires a file summary after push/download tools. |
+| Native tools | `retro_processes`, `retro_diagnose`, `retro_session_context`; `plugin_gui.py` gained a "copy diagnostic prompt" button (IPC-only, pure view). |
 
-### v1.2.0 and earlier (unchanged)
+### 0.1 Audit round: REJECT then fix (2026-12-12)
 
-v1.2.0 added the daemon-owned session store (multi-turn context), the Win98/XP
-conversation workspace (new conversation / history archive / 16 KB pager), and
-the two-sided **Hide sensitive info** mode. v1.1.0 added CRLF fidelity,
-spill-to-file and the 16 KB pager; v1.0.1 fixed long-text logging and
-`SPI_GETWORKAREA` bounds; v1.0.0 was the first packaged release.
+An independent reviewer audited the first v1.3.0 build and rejected it. Three
+blocking defects were found and fixed:
+
+| ID | Defect | Fix |
+|---|---|---|
+| B1 | `dl_stream_request()` used a 4,096-byte header buffer against an 8,192-byte `recv()` buffer, so any first segment carrying header **and** body was misread as "下载响应头过大" and aborted. Real Win98 failed every transfer of three or more chunks (300 KB passed, 700 KB / 1.8 MiB failed). | `headers[DSH98_DOWNLOAD_BUF]`, header block parsed only up to `\r\n\r\n`, and the coalesced body bytes are consumed through one shared `dl_consume_body()` helper. Regression now performs a real 900 KiB (4-chunk) end-to-end download. |
+| B2 | `run_comspec_command()` passed creation flags `0` (only `SW_HIDE`), and `diag.logs` also ran `ipconfig` on the win9x branch. On real Win98 the call created a `WINOA386.MOD` DOS box (observed 1 -> 2 during the call). | `creation_flags = runtime_is_nt5() ? CREATE_NO_WINDOW : 0`; the win9x branch never invokes COMSPEC/ipconfig and reports only the `gethostbyname()` address plus BOOTLOG/FAULTLOG. |
+| B3 | The event-log read loop had no hard cap: only per-record counters bound it, so a long log could pin the worker thread. | 64 `ReadEventLogA` calls and 8,000 ms wall-clock cap (outer and inner loop), plus `bounded_strlen()` bounded by `record->Length` / `StringOffset`. |
+
+Medium items fixed in the same round: progress percentage overflow above
+20.48 MiB (now KB-based and clamped), `/ipc/tasks` tier bypass by omitting
+`payload.size` (the staged file size is now authoritative), three-way consistent
+`os_tier` defaulting (`plugin_gui.py` matched to daemon/`index.js`),
+`proc.list` basename + signed PID + finalised `bytes`/`truncated`, tiered
+`downloadBuffer` timeout, `/ipc/zipdir` per-device limit, and
+`/ipc/share/delete` cleanup on over-limit/failed enqueues.
 
 ## 1. Repository normalization
 
 | Item | Status |
 |---|---|
-| Root `package.json` | `name=dsh98-bridge`, `version=1.2.1`, `license=MIT`, `repository`, `dsh.bundle.patch=./cordis.patch.yml`, `dsh.client`, root `exports`/`files` |
-| Root `cordis.patch.yml` | Inserts `id: dsh98-bridge`, `name: dsh98-bridge` |
-| Root `LICENSE` | MIT, matches `package.json` SPDX |
-| Root `.gitignore` | Ignores `*.exe`, `*.obj`, `*.res`, `*.dll`, `*.pdb`, `*.pyc`, `build/`, `dist/`, `release/`, `tools/watcom/`, runtime state (`dsh98_client.ini`, `dsh_bridge.json`, `security.json`, `tasks.json`, `daemon.json`, `audit.log`, `*.log`) and caches |
-| Root `README.md` | Bilingual; download asset name is `dsh98-client-win98-xp-v1.2.1.zip`; test counts 241/51/373/161 (826 total); new v1.2.1 stability section |
-| Plugin source layout | Root manifest points to `dsh98_native_plugin/index.js`, `client.js`, `locale/*.json`, `icon.svg`, `docs/DETAIL.md`; Python backend stays in `dsh98_plugin/` |
+| Root `package.json` | `name=dsh98-bridge`, `version=1.3.0`, `license=MIT`, `repository`, `dsh.bundle.patch=./cordis.patch.yml`, `dsh.client` |
+| Root `cordis.patch.yml` | Inserts `id: dsh98-bridge` |
+| Root `LICENSE` | MIT, matches the `package.json` SPDX |
+| Root `.gitignore` | Ignores `*.exe`/`*.obj`/`*.res`/`*.pdb`/`*.pyc`, `build/`, `dist/`, `release/`, `tools/watcom/`, runtime state and caches |
 | Duplicate manifests | `dsh98_native_plugin/package.json` / `cordis.patch.yml` remain only as a local Junction compatibility entry and are **excluded** from the release plugin zip |
-| Locale detail | `meta.detail` is not in the locales; the plugin detail page falls back to the bilingual README |
-| Documentation archive | `docs/` holds `HANDOFF.md`, both acceptance reports and this report; `docs/legacy_mcp/` keeps the historical MCP samples (`dsh_mcp_config.json`, `dsh98_mcp_bundle/`). None of them is part of a release zip |
-| Test archive | `tests/` holds the four acceptance scripts, `fake_win98_device.py` and `verify_win98.c`; `tools/` keeps only `make_icon.py` and the portable Open Watcom toolchain. `build.bat verify` compiles `tests/verify_win98.c` into `build/verify_win98.exe` |
+| Documentation archive | `docs/` holds `HANDOFF.md`, the Phase 3/4 and plugin acceptance reports and this report; none is part of a release zip |
 
-## 2. Privacy and security pre-scan
+## 2. Acceptance gates
 
-Scanned all tracked text sources/config/docs (excluding `.git/`, `build/`,
-`release/`, `tools/watcom/`, binaries and images):
+| Gate | Result |
+|---|---|
+| `cmd /c build.bat client` | **0 warnings / 0 errors**; `client/dsh98.exe` = 127,488 bytes, PE32 GUI (`subsystem=2`, `machine=0x014c`) |
+| `cmd /c build.bat clienttest` | 0 warnings / 0 errors |
+| PE imports | no static `OpenEventLogA`/`ReadEventLogA`/`CloseEventLog`; no `WS2_32`; `GetProcAddress` present |
+| `dsh98_clienttest.exe --mt-selftest` | `hooks=1 heap=0 threads=4 rounds=6000 errors=0` |
+| `--hash-selftest` | SHA-256 / CRC32 known vectors match `hashlib` / `zlib` |
+| Source encoding | `client/main.c` strict GBK, no BOM, no `//`, no C99 types, 0 GBK trailing-`0x5C` hazards |
+| `python tests/test_phase1.py` | **286 checks, 0 failed** |
+| `python tests/test_phase2.py` | **51 checks, 0 failed** |
+| `python tests/test_phase3.py` | **412 checks, 0 failed** (includes the real 900 KiB multi-chunk download) |
+| `python tests/test_phase4.py` | **165 checks, 0 failed** |
+| Total | **914 checks, 0 failed** |
 
-- **No** personal host paths, no `C:\Users\<real-name>` and no local repo path
-  (the only `C:\Users\` occurrences are the redaction-rule literals in
-  `client/main.c` / `plugin_gui.py`, the documentation of that rule, and
-  synthetic `C:\Users\alice\` test fixtures; `C:\DSH98\` is the recommended
-  *device-side* install directory).
-- **No** private LAN IPs in tracked sources: test fixtures now use documentation
-  ranges (`203.0.113.x`, `192.0.2.x`); only the historical v1.1.0 report quoted
-  the old LAN IPs, and this report is now rewritten.
-- **No** API keys, `Bearer` tokens, live device tokens or `DEEPSEEK_API_KEY`
-  values. The only 64-hex strings in tracked files are release checksums in this
-  report and synthetic test vectors.
-- **No** real device IDs: fixtures use `dev-abc123` / `dev-...` placeholders.
-- Temporary/debug artifacts removed: `clib3r.lst`, `__pycache__/*.pyc`,
-  `build/` (recreated only by tests/builds); `client/inbox/` and
-  `client/share/` are runtime folders ignored by Git.
+## 3. Real-machine acceptance (v1.3.0)
 
-Result: **no secrets, personal paths or private-network addresses remain in the
-repository sources.**
+Both devices ran the same 127,488-byte `client/dsh98.exe` build under test.
 
-## 3. Verification
+### Windows 98 SE 4.10.2222 (512 MB RAM, 40,944 MB disk, ACP 936)
 
 | Check | Result |
 |---|---|
-| `cmd /c build.bat client` | 0 warnings / 0 errors → `client\dsh98.exe`, 110,080 bytes |
-| `cmd /c build.bat clienttest` | 0 warnings / 0 errors → `build\dsh98_clienttest.exe` |
-| `dsh98_clienttest.exe --mt-selftest` | `TESTMT hooks=1 heap=0 threads=4 rounds=6000 errors=0` |
-| `dsh98_clienttest.exe --hash-selftest` | SHA-256 / CRC32 known vectors match `hashlib` / `zlib` |
-| PE version resource | `1.2.1.0` present, no `1.2.0.0` string |
-| Runtime heap locks (real GUI process) | `__AccessNHeap (0x0040f360) != __ReleaseNHeap (0x0040f370)` → real critical-section hooks |
-| `python tests/test_phase1.py` | **241 checks, 0 failed** (`/health` reports `1.2.1`) |
-| `python tests/test_phase2.py` | **51 checks, 0 failed** |
-| `python tests/test_phase3.py` | **373 checks, 0 failed** (includes the v1.2.1 crash replay) |
-| `python tests/test_phase4.py` | **161 checks, 0 failed** |
-| Client zip | exactly `dsh98.exe`, `使用说明_Win98_XP.txt`, `LICENSE`; manual decodes strictly as GBK and is CRLF-only |
-| Plugin zip | exactly 20 source/config/doc/image entries; no `.exe/.obj/.res/.dll/.pyc`, build output, tests, MCP residue or nested compatibility manifest |
-| Packaged manifest | `package.json` inside the zip reports `"version": "1.2.1"`; packaged README points at the v1.2.1 client zip |
-| Release checksums | `release/SHA256SUMS.txt` matches the zips and `client/dsh98.exe` |
+| Tier detection | `os_tier=win9x`, `Win98/9x 保底模式`, 8 capabilities |
+| Download 700 KB (3 chunks) | `COMPLETED`, `verified=true`, SHA-256 matches |
+| Download 1.8 MiB (8 chunks) | `COMPLETED`, `verified=true`, SHA-256 matches |
+| 2.5 MiB push | correctly rejected (`maximum is 2097152 bytes`) |
+| `/ipc/tasks` tier bypass | rejected without `size` and with an understated `size` (`SIZE_INVALID`) |
+| `diag.logs` | 6 calls, 0.43-0.49 s each, 1,613 bytes, 9 BOOTLOG LoadFail entries, network field = local IP only (no ipconfig) |
+| Console-window proof | 10 process samples + 10 screen captures during the calls: peak `WINOA386.MOD` = **0**, peak `COMMAND.COM` = **0**; frame shows a clean desktop |
+| Mixed stress | 195.7 s, **80 cycles, 80 COMPLETED, 0 failures**; 14 `file.download` tasks all `verified=true`; `proc.list`/`diag.logs`/`sys.info`/`chat` interleaved |
+| Minimise/restore | 20 cycles via an in-guest `ShowWindow` helper; client alive in all 26 samples, 0 crashes |
+| `proc.list` shape | basenames (`KERNEL32.DLL`, `VMWARESERVICE.EXE`), signed PIDs (`-1051085`), 857 bytes |
 
-### Local plugin install note
+### Windows XP Professional SP3 (5.1.2600, 2 GB RAM, ACP 936)
 
-The local Desktop profile currently mounts the repository root with a `link:`
-dependency; after replacing the repo content, reload the plugin (or restart DSH)
-so the v1.2.1 manifest and JS modules are picked up. Restart the daemon once to
-let `/health` report `1.2.1`. Neither action is needed for a fresh install from
-the release zip.
+| Check | Result |
+|---|---|
+| Tier detection | `os_tier=nt5`, `Win2K/XP 增强模式`, log EDIT limit 1048576 bytes, reply preview 16000 bytes, 8 capabilities |
+| 22 MiB push | `COMPLETED` in 2.0-2.14 s (~88 x 256 KB chunks), `size=23,068,672`, `verified=true` |
+| Byte identity | delivered file copied back: 23,068,672 bytes, SHA-256 `548f57b0...7a59c4` and CRC32 `5c3f7aa5` both match the source |
+| Progress percentage | captured `正在接收: probe-22MiB.bin (21.2/22.0 MB - 96%)` - past the old 20.48 MiB overflow point, no wrap; task end immediately restores `(待处理任务 0)` |
+| `diag.logs` | 4 calls, 0.93-1.00 s each, 3,142 bytes; `network` contains real `ipconfig /all` output; 11 Application/System Error/Warning records with source, event id, timestamp and summary |
+| Console-window proof | 136 screen grabs during the calls: max dark-area ratio **0.0037**, identical to the idle baseline - no console window ever appeared |
+| `proc.list` | 25 processes, basenames, positive PIDs, 1,272 bytes |
 
-## 4. Release artifacts
-
-`release/` is ignored by Git and must be uploaded manually to the GitHub Release.
+## 4. Release assets
 
 | File | Contents | Size | SHA-256 |
 |---|---|---|---|
-| `dsh98-client-win98-xp-v1.2.1.zip` | `dsh98.exe`, GBK `使用说明_Win98_XP.txt`, `LICENSE` | 65,527 bytes | `dc2eb79106a7ce023b3bc078210b4479907b9afcf9b6cc01afcdb46e244588ea` |
-| `dsh98-bridge-plugin-v1.2.1.zip` | root manifest/patch/README/LICENSE, five Windows 98 demo screenshots, Host/Client JS, locales, icon, detail, Python daemon/GUI source | 1,534,462 bytes | `f50667683df28d0609b2d0306b2da001c69cd609eab0107f9202ccff76779f5d` |
-| `SHA256SUMS.txt` | checksums of both zips and the client exe | 279 bytes | — |
+| `dsh98-client-win98-xp-v1.3.0.zip` | `dsh98.exe`, GBK/CRLF `使用说明_Win98_XP.txt`, `LICENSE` | 74,734 bytes | `280a53b4f2e16bf555f3cbcf0282b4f23d3db7caab4c7e01926389ab21792709` |
+| `dsh98-bridge-plugin-v1.3.0.zip` | root manifest/patch/README/LICENSE, five Windows 98 demo screenshots, Host/Client JS, locales, icon, detail page, Python daemon/GUI source (20 entries) | 1,543,061 bytes | `0844d5226575a8a040fe112ea8eea9929d7b9809875bb85ab34b016af4b30e9a` |
+| `SHA256SUMS.txt` | checksums of both zips and the client exe | 279 bytes | - |
 
-Client executable: `client/dsh98.exe`, 110,080 bytes, SHA-256
-`1e129b4f25041926ecfc6ebe4b6d1c536037c5d1500cb168205c28da1e12c8ad`.
+Client executable: `client/dsh98.exe`, 127,488 bytes, SHA-256
+`cb2163777e7b350df0cd9d4d148a19c61379a414aa97281b5be0658a71ec2665`.
 
-The superseded `v1.2.0` client/plugin zips (the crash build) were removed from
-`release/` so they cannot be uploaded by mistake. Older v1.0.x/v1.1.0 zips are
-left in place as history; only the v1.2.1 files above are the current assets.
+Verification performed on the packaged artifacts: zip integrity `testzip()` =
+OK, entry lists exactly as above (no `.exe`/`.obj`/`.res`/`.pyc`, no `build/`,
+no `tests/`, no nested compatibility manifest), packaged `package.json` reports
+`1.3.0`, and a privacy scan of every text entry found **0** hits for local user
+names, repository paths, private LAN IPv4 addresses, real device ids, 64-hex
+tokens or API keys.
 
-## 5. GitHub push and release steps
+### 4.1 v1.3.0 demo screenshots (2026-12-12)
 
-`git` is not installed on this machine; GitHub Desktop can perform the same
-steps. The repository already contains a `.git` directory and the
-`Paradise0721/dsh98-bridge` remote.
+Three new real-machine screenshots were captured with `vmrun captureScreen` on
+GUI-started virtual machines running the same 127,488-byte client with the
+client's **Hide sensitive info** mode enabled (no post-processing blur):
 
-```powershell
-cd <repo>
-# GitHub Desktop: review the changed files, commit, push origin main
-git add .
-git commit -m "fix: v1.2.1 multithreaded CRT heap locks (0xc0000005)"
-git push origin main
+| Asset | VM / scene | Size |
+|---|---|---|
+| `assets/xp-v130-progress.png` | Windows XP SP3, `os_tier=nt5`: status bar `正在接收: v130-demo-22MiB.bin (17.0/22.0 MB - 77%)` during a 22 MiB ranged transfer | 148,270 B |
+| `assets/win98-v130-diag.png` | Windows 98 SE, `os_tier=win9x`: `diag.logs` + `proc.list` + two chat turns; run log lists the 8 capabilities and a memory/disk health summary | 133,259 B |
+| `assets/host-v130-companion.png` | Host Tkinter companion (redacted): both devices online (win98/winxp) and the **Copy diagnostic prompt** button | 212,845 B |
 
-git tag -a v1.2.1 -m "dsh98-bridge v1.2.1"
-git push origin v1.2.1
+They are referenced by the bilingual **v1.3.0 live demo** section of `README.md`.
+The screenshots are repository-only: the two release zips were **not rebuilt**
+(their checksums above stay authoritative), so the plugin zip's bundled README
+does not yet embed these three images. Include them the next time the plugin zip
+is repackaged.
+
+## 5. Publish steps
+
+```bash
+git add -A
+git commit -m "feat: v1.3.0 runtime OS adaptation, 25 MiB transfers & read-only diagnostics"
+git tag -a v1.3.0 -m "dsh98-bridge v1.3.0"
+git push origin v1.3.0
 ```
 
-Then on GitHub **Releases → Draft a new release**:
+Then, on GitHub:
 
-1. choose tag `v1.2.1`, title `dsh98-bridge v1.2.1`;
-2. upload `release/dsh98-client-win98-xp-v1.2.1.zip` and
-   `release/dsh98-bridge-plugin-v1.2.1.zip`;
-3. paste the bilingual release notes (the summary from
-   `HANDOFF.md` / this report) and mention `SHA256SUMS.txt`;
-4. publish.
+1. choose tag `v1.3.0`, title `dsh98-bridge v1.3.0`;
+2. upload `release/dsh98-client-win98-xp-v1.3.0.zip` and
+   `release/dsh98-bridge-plugin-v1.3.0.zip`;
+3. paste the release notes (see `docs/HANDOFF.md` section 0.3) and mention
+   `SHA256SUMS.txt`.
 
-If the GitHub owner/repository ever changes, update the `repository`,
-`homepage`, `bugs` URLs in `package.json` and the clone URL in `README.md`
-first.
+`release/` is git-ignored, so the assets are uploaded manually.
 
-## 6. dsh.so / dshplugins submission checklist
+## 6. Checklist
 
-- public GitHub repository with an accurate description and install README;
-- MIT license with a recognizable SPDX identifier (**MIT**);
-- valid `package.json` with root `dsh.bundle` / `dsh.client`;
-- scannable source (JS/Python), no docs-only repository;
-- security scan: no secrets, exfiltration endpoints or destructive operations;
-- recommended `dsh-plugin` GitHub topic;
-- submit at <https://www.dsh.so/zh/submit> (English: <https://www.dsh.so/submit>);
-- dshplugins.ai checks `dsh.bundle`, README and license at
-  <https://dshplugins.ai/submit>.
+- [x] root `package.json` with `dsh.bundle.patch` and `dsh.client` (version 1.3.0)
+- [x] `client/main.c` strict GBK/C89, 0 warnings
+- [x] 914 automated checks green (286/51/412/165)
+- [x] real Win98 SE acceptance (0 crashes, 80/80 stress cycles)
+- [x] real Windows XP acceptance (22 MiB byte-identical, 0 console windows)
+- [x] release assets built, checksummed and privacy-scanned
+- [x] release tag/assets prepared (`v1.3.0`)
 
-Pre-submission checklist:
+## 7. Known limits
 
-- [x] root `package.json` with `dsh.bundle.patch` and `dsh.client` (version 1.2.1)
-- [x] MIT `LICENSE` and `license` field
-- [x] bilingual README with install, usage, permissions, security boundary
-- [x] release tag/assets prepared (`v1.2.1`)
-- [x] no secrets, personal paths, or private LAN IPs in source
-- [x] regression tests green (241 / 51 / 373 / 161)
-- [ ] push to GitHub and make the repository public
-- [ ] optional: add the `dsh-plugin` topic and repository description
-- [ ] run the marketplace security scanner and address warning-level findings
-- [ ] submit the repository URL and choose the **DSH-98 Bridge** listing metadata
-
-## 7. Known limitations / follow-ups
-
-- The historical MCP adapter (`dsh98_plugin/mcp_server.py`,
-  `docs/legacy_mcp/dsh98_mcp_bundle/`, `docs/legacy_mcp/dsh_mcp_config.json`) is
-  retained for the Phase 2 tests and is **not** part of the native plugin release
-  zip.
-- The Windows 98/XP client is validated by the C89 harness, the real Win98 VM
-  and the real Windows XP SP3 machine; deploy the v1.2.1 `dsh98.exe` from the
-  release zip to any remaining device still running the v1.2.0 build.
-- Marketplace rendering of the plugin detail page/icon remains to be checked in
-  the marketplace UI; local resource paths were validated.
-- The client zip is intentionally only three files; the plugin zip carries the
-  demo screenshots referenced by the packaged README.
+- The client still declares exactly 8 capabilities and never `fs.push`; the host
+  rejects undeclared capabilities with `OP_NOT_CAPABLE` by design.
+- Cross-restart resume is out of scope for v1; a failed transfer restarts from
+  `offset 0` within the same task.
+- `diag.logs` is bounded (64 reads / 8 s / 6 KB) and may therefore return a
+  partial view of a very large event log; this is intentional to keep the device
+  polling loop responsive.
+- Win98 builds have no DPAPI, so `dsh98_client.ini` stores the device token in
+  plain text inside the client folder; the daemon stores only its SHA-256.

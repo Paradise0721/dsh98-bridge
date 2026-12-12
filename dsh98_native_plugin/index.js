@@ -3,8 +3,9 @@
  *
  * Responsibilities
  *  - keep the Python daemon alive (singleton autostart, same as dsh98_plugin);
- *  - expose retro_status / retro_exec / retro_push_file as native DSH tools
- *    that talk to the daemon's loopback IPC (X-IPC-Secret) instead of MCP;
+ *  - expose retro_status / retro_exec / retro_push_file / retro_processes /
+ *    retro_diagnose / retro_session_context as native DSH tools that talk to
+ *    the daemon's loopback IPC (X-IPC-Secret) instead of MCP;
  *  - register the /dsh98 human command (status, pairing code, management GUI);
  *  - run a loopback chat bridge so the daemon's POST /chat reuses the model
  *    selection of this DSH profile through ctx.llm.stream() - no
@@ -46,6 +47,7 @@ const DATA_DIR = process.env.DSH98_DATA_DIR
 const BRIDGE_FILE = path.join(DATA_DIR, 'dsh_bridge.json')
 const ONLINE_WINDOW_MS = 90 * 1000
 const MAX_PUSH_BYTES = 2 * 1024 * 1024
+const MAX_PUSH_BYTES_NT5 = 25 * 1024 * 1024
 const TERMINAL = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'])
 
 function log(ctx, message) {
@@ -142,6 +144,16 @@ async function ipc(method, requestPath, options = {}) {
   return httpJson(port, method, requestPath, { ...options, secret })
 }
 
+/** Best-effort cleanup of a staged share file (e.g. an over-limit .zip). */
+async function removeShare(name) {
+  if (!name) return
+  try {
+    await ipc('POST', '/ipc/share/delete', { json: { name } })
+  } catch {
+    /* cleanup must never mask the original size/queue error */
+  }
+}
+
 async function daemonReady() {
   try {
     await ipc('GET', '/ipc/status', { timeoutMs: 2500 })
@@ -185,6 +197,35 @@ function isOnline(device) {
   const seen = Date.parse(device?.last_seen || '')
   if (!Number.isFinite(seen)) return false
   return Date.now() - seen <= ONLINE_WINDOW_MS
+}
+
+/** Resolve one paired device record; returns undefined when it disappeared. */
+async function lookupDevice(deviceId) {
+  if (!deviceId) return undefined
+  try {
+    const payload = await ipc('GET', '/ipc/devices')
+    return (payload.devices || []).find((device) => device.device_id === deviceId)
+  } catch {
+    return undefined
+  }
+}
+
+/** v1.3.0 tiering: only an explicit nt5 device gets the 25 MiB ceiling. */
+function devicePushLimit(device) {
+  return device?.os_tier === 'nt5' ? MAX_PUSH_BYTES_NT5 : MAX_PUSH_BYTES
+}
+
+function deviceOsTier(device) {
+  return device?.os_tier === 'nt5' ? 'nt5' : 'win9x'
+}
+
+/** nt5 transfers/polls may take 180 s; win9x keeps a shorter budget. */
+function deviceTimeoutSeconds(device) {
+  return device?.os_tier === 'nt5' ? 180 : 60
+}
+
+function limitLabel(bytes) {
+  return bytes >= 25 * 1024 * 1024 ? '25 MiB' : '2 MiB'
 }
 
 function crc32(buffer) {
@@ -315,14 +356,14 @@ const STATUS_TOOL = {
 const EXEC_TOOL = {
   name: 'retro_exec',
   description:
-    'Dispatch one audited DSH-98 capability operation to a Win98/XP device and wait for a terminal state. Allowed operations: sys.info, diag.snapshot, fs.list, fs.read, fs.push, file.download, chat. Free-form shell commands are rejected by the daemon.',
+    'Dispatch one audited DSH-98 capability operation to a Win98/XP device and wait for a terminal state. Allowed operations: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, fs.push, file.download, chat. Free-form shell commands are rejected by the daemon.',
   parameters: {
     type: 'object',
     properties: {
       device_id: { type: 'string', description: 'Registered device id, e.g. dev-...' },
       operation: {
         type: 'string',
-        description: 'Capability name: sys.info, diag.snapshot, fs.list, fs.read, fs.push, file.download, chat.',
+        description: 'Capability name: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, fs.push, file.download, chat.',
       },
       args: { type: 'object', additionalProperties: true, description: 'Operation arguments (e.g. {path} for fs.list/fs.read).' },
       timeout: { type: 'number', minimum: 1, maximum: 120, description: 'Seconds to wait before cancelling the task (default 15).' },
@@ -369,74 +410,119 @@ const EXEC_TOOL = {
 const PUSH_TOOL = {
   name: 'retro_push_file',
   description:
-    'Stage a local file (max 2 MiB) and push it to a Win98/XP device inbox\\ sandbox. The client verifies SHA-256/CRC32 before writing; remote_name must be a plain filename.',
+    'Stage a local file or folder (max 2 MiB on win9x, 25 MiB on nt5/Win2K-XP) and push it to a Win98/XP device inbox\\ sandbox. Folders are zipped (ZIP_DEFLATED) automatically. The client verifies SHA-256/CRC32 before writing; remote_name must be a plain filename.',
   parameters: {
     type: 'object',
     properties: {
       device_id: { type: 'string', description: 'Registered device id.' },
-      local_path: { type: 'string', description: 'Absolute path of the local file to push.' },
-      remote_name: { type: 'string', description: 'Plain filename written under the device inbox\\ (no path separators).' },
+      local_path: { type: 'string', description: 'Absolute path of the local file or folder to push.' },
+      remote_name: { type: 'string', description: 'Plain filename written under the device inbox\\ (no path separators). Folders get a .zip suffix automatically.' },
       overwrite: { type: 'boolean', description: 'Allow replacing an existing inbox file (default false).' },
     },
     required: ['device_id', 'local_path', 'remote_name'],
     additionalProperties: false,
   },
   output: OBJECT_OUTPUT,
-  timeoutMs: 60000,
+  timeoutMs: 200000,
   async execute(args, exec) {
     const input = args || {}
     const deviceId = String(input.device_id || '').trim()
     if (!deviceId) throw new Error('device_id is required')
-    const cleanName = validateRemoteName(input.remote_name)
     const localPath = path.resolve(String(input.local_path || ''))
-    let data
-    try {
-      data = fs.readFileSync(localPath)
-    } catch (error) {
-      throw new Error(`cannot read local file: ${error.message}`)
-    }
-    if (data.length > MAX_PUSH_BYTES) {
-      throw new Error(`file is ${data.length} bytes; maximum is ${MAX_PUSH_BYTES} bytes`)
-    }
-    const sha256 = crypto.createHash('sha256').update(data).digest('hex')
-    const crc = crc32(data)
     await ensureDaemon()
+    const device = await lookupDevice(deviceId)
+    if (!device) throw new Error(`unknown device: ${deviceId}`)
+    const limit = devicePushLimit(device)
     const overwrite = input.overwrite === true
-    const staged = await ipc(
-      'POST',
-      `/ipc/share?name=${encodeURIComponent(cleanName)}&overwrite=${overwrite ? '1' : '0'}`,
-      { raw: data, contentType: 'application/octet-stream', timeoutMs: 30000 },
-    )
-    if (String(staged.sha256 || '').toLowerCase() !== sha256 || Number(staged.size) !== data.length) {
-      throw new Error('daemon staging digest does not match the local file')
+    let staged
+    let data
+    let cleanName
+    let zipInfo = null
+    let directory = null
+    try {
+      directory = fs.statSync(localPath).isDirectory() ? localPath : null
+    } catch (error) {
+      throw new Error(`cannot read local path: ${error.message}`)
+    }
+    if (directory) {
+      let zipName = validateRemoteName(input.remote_name)
+      if (!zipName.toLowerCase().endsWith('.zip')) zipName = validateRemoteName(`${zipName}.zip`)
+      cleanName = zipName
+      staged = await ipc('POST', '/ipc/zipdir', {
+        json: { local_path: directory, name: cleanName, overwrite, device_id: deviceId },
+        timeoutMs: 120000,
+      })
+      zipInfo = { entries: Number(staged.entries || 0), source_bytes: Number(staged.source_bytes || 0) }
+      if (Number(staged.size) > limit) {
+        await removeShare(cleanName)
+        throw new Error(`zipped folder is ${staged.size} bytes; maximum for ${deviceOsTier(device)} is ${limitLabel(limit)}`)
+      }
+    } else {
+      cleanName = validateRemoteName(input.remote_name)
+      try {
+        data = fs.readFileSync(localPath)
+      } catch (error) {
+        throw new Error(`cannot read local file: ${error.message}`)
+      }
+      if (data.length > limit) {
+        throw new Error(`file is ${data.length} bytes; maximum for ${deviceOsTier(device)} is ${limitLabel(limit)}`)
+      }
+      const sha256 = crypto.createHash('sha256').update(data).digest('hex')
+      const crc = crc32(data)
+      staged = await ipc(
+        'POST',
+        `/ipc/share?name=${encodeURIComponent(cleanName)}&overwrite=${overwrite ? '1' : '0'}&device_id=${encodeURIComponent(deviceId)}`,
+        { raw: data, contentType: 'application/octet-stream', timeoutMs: 180000 },
+      )
+      if (String(staged.sha256 || '').toLowerCase() !== sha256 || Number(staged.size) !== data.length) {
+        throw new Error('daemon staging digest does not match the local file')
+      }
+    }
+    const size = Number(staged.size)
+    const sha256 = String(staged.sha256 || '').toLowerCase()
+    const crc = String(staged.crc32 || '').toLowerCase()
+    if (size > limit) {
+      await removeShare(cleanName)
+      throw new Error(`staged payload is ${size} bytes; maximum for this device is ${limitLabel(limit)}`)
     }
     const download = `/dl/${encodeURIComponent(cleanName)}`
-    const created = await ipc('POST', '/ipc/tasks', {
-      json: {
-        device_id: deviceId,
-        kind: 'file.download',
-        payload: {
-          name: cleanName,
-          path: `inbox\\${cleanName}`,
-          size: data.length,
-          sha256,
-          crc32: crc,
-          download,
-          url: download,
-          overwrite,
+    let created
+    try {
+      created = await ipc('POST', '/ipc/tasks', {
+        json: {
+          device_id: deviceId,
+          kind: 'file.download',
+          payload: {
+            name: cleanName,
+            path: `inbox\\${cleanName}`,
+            size,
+            sha256,
+            crc32: crc,
+            download,
+            url: download,
+            overwrite,
+          },
+          ttl: 3600,
         },
-        ttl: 300,
-      },
-    })
+      })
+    } catch (error) {
+      await removeShare(cleanName)
+      throw error
+    }
     const taskId = created?.task?.task_id
-    if (!taskId) throw new Error('daemon did not return a task id')
+    if (!taskId) {
+      await removeShare(cleanName)
+      throw new Error('daemon did not return a task id')
+    }
     const startedAt = Date.now()
+    const fileInfo = { name: cleanName, size, sha256, crc32: crc, download, zipped: Boolean(zipInfo) }
     if (exec?.queueOnly === true) {
       // A device that is blocked in /chat cannot poll this task.  Queue it and
       // let the device fetch it right after the chat reply.
       return {
         device_id: deviceId,
-        file: { name: cleanName, size: data.length, sha256, crc32: crc, download },
+        file: fileInfo,
+        zip: zipInfo,
         task_id: taskId,
         status: 'QUEUED',
         timed_out: false,
@@ -446,17 +532,18 @@ const PUSH_TOOL = {
         verified: false,
       }
     }
-    const { task, timedOut } = await waitTask(taskId, 30, exec?.signal)
+    const { task, timedOut } = await waitTask(taskId, deviceTimeoutSeconds(device), exec?.signal)
     const result = task.result || {}
     const verified = task.status === 'COMPLETED'
       && String(result.sha256 || '').toLowerCase() === sha256
-      && Number(result.size) === data.length
+      && Number(result.size) === size
     if (!timedOut && !verified) {
       throw new Error(`device did not verify the download (status=${task.status}, error=${task.error || ''})`)
     }
     return {
       device_id: deviceId,
-      file: { name: cleanName, size: data.length, sha256, crc32: crc, download },
+      file: fileInfo,
+      zip: zipInfo,
       task_id: taskId,
       status: task.status,
       timed_out: timedOut,
@@ -468,7 +555,7 @@ const PUSH_TOOL = {
   },
 }
 
-function generateReply(ctx, text, options = {}) {
+async function generateReply(ctx, text, options = {}) {
   const llm = ctx.get('llm')
   const defaults = ctx.get('agentDefaultModel')
   if (!llm || !defaults) {
@@ -484,14 +571,21 @@ function generateReply(ctx, text, options = {}) {
     ? options.deviceSnapshot
     : undefined
   const history = Array.isArray(options.history) ? options.history : []
-  return runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history)
+  // v1.3.0: resolve the device tier so the prompt/tools advertise the exact
+  // per-device ceiling (2 MiB win9x / 25 MiB nt5) instead of a hard-coded one.
+  const device = deviceId ? await lookupDevice(deviceId) : undefined
+  const context = {
+    osTier: deviceOsTier(device),
+    pushLimit: devicePushLimit(device),
+  }
+  return runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history, context)
 }
 
 /** Private bridge-only tool: download on the desktop, then push into inbox\. */
 const DOWNLOAD_TOOL = {
   name: 'retro_download_to_device',
   description:
-    'Download one public http(s) file on this desktop (max 2 MiB) into a temporary directory, then push it to the paired Win98/XP device inbox\\ sandbox. Use this when the user asks to download software or a file to the device. It never installs or runs the file.',
+    'Download one public http(s) file on this desktop (max 2 MiB on win9x, 25 MiB on nt5/Win2K-XP) into a temporary directory, then push it to the paired Win98/XP device inbox\\ sandbox. Use this when the user asks to download software or a file to the device. It never installs or runs the file.',
   parameters: {
     type: 'object',
     properties: {
@@ -503,11 +597,14 @@ const DOWNLOAD_TOOL = {
     required: ['device_id', 'url'],
     additionalProperties: false,
   },
-  timeoutMs: 90000,
+  timeoutMs: 220000,
   async execute(args, exec) {
     const input = args || {}
     const deviceId = String(input.device_id || '').trim()
     if (!deviceId) throw new Error('device_id is required')
+    const device = await lookupDevice(deviceId)
+    if (!device) throw new Error(`unknown device: ${deviceId}`)
+    const limit = devicePushLimit(device)
     const url = parseDownloadUrl(input.url)
     const explicitName = typeof input.remote_name === 'string' ? input.remote_name.trim() : ''
     let remoteName = explicitName
@@ -521,7 +618,8 @@ const DOWNLOAD_TOOL = {
       remoteName = basename
     }
     const cleanName = validateRemoteName(remoteName)
-    const data = await downloadBuffer(url, exec?.signal)
+    const downloadTimeoutMs = device?.os_tier === 'nt5' ? 180000 : 30000
+    const data = await downloadBuffer(url, exec?.signal, limit, downloadTimeoutMs)
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh98-dl-'))
     const localPath = path.join(directory, 'payload.bin')
     try {
@@ -543,7 +641,173 @@ const DOWNLOAD_TOOL = {
   },
 }
 
-const BRIDGE_TOOLS = [STATUS_TOOL, EXEC_TOOL, PUSH_TOOL, DOWNLOAD_TOOL]
+/* ------------------------------------------------------------------ */
+/* v1.3.0 read-only troubleshooting tools                             */
+/* ------------------------------------------------------------------ */
+async function runDeviceCapability(deviceId, operation, timeoutSeconds, signal) {
+  await ensureDaemon()
+  const device = await lookupDevice(deviceId)
+  if (!device) throw new Error(`unknown device: ${deviceId}`)
+  const created = await ipc('POST', '/ipc/tasks', {
+    json: {
+      device_id: deviceId,
+      kind: operation,
+      payload: {},
+      ttl: Math.min(3600, timeoutSeconds + 60),
+    },
+  })
+  const taskId = created?.task?.task_id
+  if (!taskId) throw new Error('daemon did not return a task id')
+  const startedAt = Date.now()
+  const { task, timedOut } = await waitTask(taskId, timeoutSeconds, signal)
+  return {
+    device_id: deviceId,
+    os_tier: deviceOsTier(device),
+    operation,
+    task_id: taskId,
+    status: task.status,
+    timed_out: timedOut,
+    elapsed_ms: Date.now() - startedAt,
+    result: task.result,
+    error: task.error,
+  }
+}
+
+const PROCESSES_TOOL = {
+  name: 'retro_processes',
+  description:
+    'List running processes (name, PID, main window title) on a paired Win98/XP device via the read-only proc.list capability. Useful for diagnosing a hung or crashing application.',
+  parameters: {
+    type: 'object',
+    properties: {
+      device_id: { type: 'string', description: 'Registered device id.' },
+      timeout: { type: 'number', minimum: 1, maximum: 180, description: 'Seconds to wait (default 30).' },
+    },
+    required: ['device_id'],
+    additionalProperties: false,
+  },
+  output: OBJECT_OUTPUT,
+  timeoutMs: 190000,
+  async execute(args, exec) {
+    const deviceId = String(args?.device_id || '').trim()
+    if (!deviceId) throw new Error('device_id is required')
+    const requested = Math.max(1, Math.min(180, Number(args?.timeout) || 30))
+    return runDeviceCapability(deviceId, 'proc.list', requested, exec?.signal)
+  },
+}
+
+const DIAGNOSE_TOOL = {
+  name: 'retro_diagnose',
+  description:
+    'Collect read-only OS troubleshooting data from a paired device via diag.logs: Application/System Error and Warning events plus IP/gateway/DNS on Win2K/XP; on Win98 it reads BOOTLOG.TXT LoadFail / FAULTLOG.TXT and the local IP only (ipconfig is never launched on Win9x). Never shows a console window.',
+  parameters: {
+    type: 'object',
+    properties: {
+      device_id: { type: 'string', description: 'Registered device id.' },
+      timeout: { type: 'number', minimum: 1, maximum: 180, description: 'Seconds to wait (default 45).' },
+    },
+    required: ['device_id'],
+    additionalProperties: false,
+  },
+  output: OBJECT_OUTPUT,
+  timeoutMs: 190000,
+  async execute(args, exec) {
+    const deviceId = String(args?.device_id || '').trim()
+    if (!deviceId) throw new Error('device_id is required')
+    const requested = Math.max(1, Math.min(180, Number(args?.timeout) || 45))
+    return runDeviceCapability(deviceId, 'diag.logs', requested, exec?.signal)
+  },
+}
+
+const SESSION_CONTEXT_TOOL = {
+  name: 'retro_session_context',
+  description:
+    'Read the current conversation summary and latest state snapshot for one paired retro device, so the desktop DSH chat can take over troubleshooting seamlessly. Host-side only; no device task is created.',
+  parameters: {
+    type: 'object',
+    properties: {
+      device_id: { type: 'string', description: 'Registered device id.' },
+      session_id: { type: 'string', description: 'Optional exact session id; defaults to the active session.' },
+    },
+    required: ['device_id'],
+    additionalProperties: false,
+  },
+  output: OBJECT_OUTPUT,
+  timeoutMs: 60000,
+  async execute(args) {
+    const deviceId = String(args?.device_id || '').trim()
+    if (!deviceId) throw new Error('device_id is required')
+    await ensureDaemon()
+    const device = await lookupDevice(deviceId)
+    if (!device) throw new Error(`unknown device: ${deviceId}`)
+    const requested = typeof args?.session_id === 'string' ? args.session_id.trim() : ''
+    let sessionId = requested
+    let sessions = []
+    try {
+      const payload = await ipc('GET', `/ipc/sessions?device_id=${encodeURIComponent(deviceId)}`)
+      sessions = Array.isArray(payload.sessions) ? payload.sessions : []
+    } catch {
+      sessions = []
+    }
+    if (!sessionId) {
+      const active = sessions.find((session) => session.is_active)
+      sessionId = active?.session_id || sessions[0]?.session_id || ''
+    }
+    let session = null
+    if (sessionId) {
+      try {
+        const payload = await ipc('GET', `/ipc/sessions/${encodeURIComponent(sessionId)}`)
+        session = payload.session || null
+      } catch {
+        session = null
+      }
+    }
+    const messages = Array.isArray(session?.messages) ? session.messages.slice(-20) : []
+    const tasks = await ipc('GET', `/ipc/tasks?device_id=${encodeURIComponent(deviceId)}`)
+    const recentTasks = (tasks.tasks || []).slice(-10).map((task) => ({
+      task_id: task.task_id,
+      kind: task.kind,
+      status: task.status,
+      error: task.error,
+      updated_at: task.updated_at,
+    }))
+    return {
+      device: {
+        device_id: device.device_id,
+        name: device.name,
+        os: device.os,
+        generation: device.generation,
+        os_tier: deviceOsTier(device),
+        online: isOnline(device),
+        last_seen: device.last_seen,
+        caps: device.caps,
+        push_limit_bytes: devicePushLimit(device),
+      },
+      session: session
+        ? {
+            session_id: session.session_id,
+            title: session.title,
+            turn_count: session.turn_count,
+            updated_at: session.updated_at,
+            messages: messages.map((item) => ({
+              role: item.role,
+              at: item.at,
+              text: String(item.text || '').slice(0, 1200),
+              tools: item.tools,
+              tool_details: item.tool_details,
+            })),
+          }
+        : null,
+      sessions: sessions.slice(0, 10),
+      recent_tasks: recentTasks,
+    }
+  },
+}
+
+const BRIDGE_TOOLS = [
+  STATUS_TOOL, EXEC_TOOL, PUSH_TOOL, DOWNLOAD_TOOL,
+  PROCESSES_TOOL, DIAGNOSE_TOOL, SESSION_CONTEXT_TOOL,
+]
 
 function isBlockedDownloadHost(hostname) {
   const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
@@ -585,9 +849,11 @@ function parseDownloadUrl(raw) {
   return url
 }
 
-async function downloadBuffer(url, signal) {
+async function downloadBuffer(url, signal, maxBytes = MAX_PUSH_BYTES, timeoutMs = 30000) {
+  const limit = Number.isFinite(maxBytes) ? maxBytes : MAX_PUSH_BYTES
+  const timeoutBudget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000
   if (typeof fetch !== 'function') throw new Error('this DSH runtime has no fetch() for downloads')
-  const abort = AbortSignal.timeout(30000)
+  const abort = AbortSignal.timeout(timeoutBudget)
   const combined = typeof AbortSignal.any === 'function' && signal
     ? AbortSignal.any([signal, abort])
     : abort
@@ -620,24 +886,24 @@ async function downloadBuffer(url, signal) {
   }
   if (!response.ok) throw new Error(`download failed with HTTP ${response.status}`)
   const declared = Number(response.headers.get('content-length') || 0)
-  if (Number.isFinite(declared) && declared > MAX_PUSH_BYTES) {
-    throw new Error(`remote file is ${declared} bytes; maximum is ${MAX_PUSH_BYTES} bytes`)
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new Error(`remote file is ${declared} bytes; maximum is ${limit} bytes`)
   }
   const chunks = []
   let size = 0
   if (response.body) {
     for await (const chunk of response.body) {
       size += chunk.length
-      if (size > MAX_PUSH_BYTES) {
-        throw new Error(`remote file exceeds the ${MAX_PUSH_BYTES}-byte push limit`)
+      if (size > limit) {
+        throw new Error(`remote file exceeds the ${limit}-byte push limit`)
       }
       chunks.push(Buffer.from(chunk))
     }
   } else {
     const buffer = Buffer.from(await response.arrayBuffer())
     size = buffer.length
-    if (size > MAX_PUSH_BYTES) {
-      throw new Error(`remote file exceeds the ${MAX_PUSH_BYTES}-byte push limit`)
+    if (size > limit) {
+      throw new Error(`remote file exceeds the ${limit}-byte push limit`)
     }
     chunks.push(buffer)
   }
@@ -645,35 +911,44 @@ async function downloadBuffer(url, signal) {
   return Buffer.concat(chunks, size)
 }
 
-function buildChatSystemPrompt(deviceId, deviceSnapshot) {
+function buildChatSystemPrompt(deviceId, deviceSnapshot, context = {}) {
   const snapshot = deviceSnapshot && typeof deviceSnapshot === 'object' && !Array.isArray(deviceSnapshot)
     ? JSON.stringify(deviceSnapshot, null, 2)
     : ''
+  const osTier = context.osTier === 'nt5' ? 'nt5' : 'win9x'
+  const pushLimit = Number(context.pushLimit || MAX_PUSH_BYTES)
+  const tierLabel = osTier === 'nt5' ? 'Win2K/XP 增强模式 (nt5)' : 'Win98/9x 保底模式 (win9x)'
+  const limitText = limitLabel(pushLimit)
   const lines = [
     '你是运行在台式机 DeepSeek Harness 上的 DSH-98 Bridge 助手。',
     '你正在通过 DSH-98 Bridge 与一台已配对的 Windows 98/XP 老设备对话。',
     `当前设备 device_id：${deviceId || '（本次请求未提供）'}`,
+    `当前设备运行模式：${tierLabel}；单文件推送上限：${limitText}（${pushLimit} 字节）。`,
     '',
     '你可以直接调用以下工具，不要回答“我无法操作你的电脑”：',
     '- retro_status：查看已配对设备、在线状态和任务。',
-    '- retro_exec：执行受审核的诊断/只读能力（sys.info、diag.snapshot、fs.list、fs.read），不能执行任意 shell 命令，也不要用 chat 操作（会递归回到本对话）。',
-    '- retro_push_file：把台式机上已存在的文件推送到该设备 inbox\\ 沙盒（最大 2 MiB）。',
-    '- retro_download_to_device：从公开 http(s) 地址下载文件到台式机临时目录，再推送到该设备 inbox\\（最大 2 MiB）。',
+    '- retro_exec：执行受审核的诊断/只读能力（sys.info、diag.snapshot、fs.list、fs.read、proc.list、diag.logs），不能执行任意 shell 命令，也不要用 chat 操作（会递归回到本对话）。',
+    `- retro_push_file：把台式机上已存在的文件或文件夹推送到该设备 inbox\\ 沙盒（当前设备上限 ${limitText}；文件夹会自动打包为 .zip）。`,
+    `- retro_download_to_device：从公开 http(s) 地址下载文件到台式机临时目录，再推送到该设备 inbox\\（当前设备上限 ${limitText}）。`,
+    '- retro_processes：只读列出设备进程名、PID 与主窗口标题，用于排查闪退或卡死。',
+    '- retro_diagnose：只读采集排障日志（Win2K/XP 事件日志 + IP/网关/DNS；Win98 BOOTLOG/FAULTLOG + 仅本机 IP，不调用 ipconfig）。',
+    '- retro_session_context：读取该设备当前对话摘要与最新状态快照（宿主侧工具，不发设备任务）。',
     '',
     '规则：',
-    '1. 用户询问设备状态、磁盘或文件时，优先使用随消息附带的设备快照；需要在线状态时调用 retro_status；不要对当前设备调用 retro_exec。',
-    '2. 用户要求下载或推送文件时，用 retro_download_to_device 或 retro_push_file；当前设备正在等待本条回复，工具会立即返回 queued=true，任务在本条回复后由设备执行。告知用户已排队、稍后检查 inbox，不要说已送达。',
+    '1. 用户询问设备状态、磁盘或文件时，优先使用随消息附带的设备快照；需要在线状态时调用 retro_status；不要对当前设备调用 retro_exec、retro_processes 或 retro_diagnose。',
+    `2. 用户要求下载或推送文件时，用 retro_download_to_device 或 retro_push_file；当前设备正在等待本条回复，工具会立即返回 queued=true，任务在本条回复后由设备执行。告知用户已排队、稍后检查 inbox，不要说已送达。超过 ${limitText} 的文件必须明确拒绝并说明原因。`,
     '3. 文件只能进入 inbox\\，严禁写入桌面、系统目录或覆盖系统文件；严禁在设备上静默运行安装程序或脚本，必须让用户自行确认后运行。',
     '4. 不得泄露 device token、IPC secret 或台式机上的敏感路径。',
     '5. 用简体中文回答，简洁直接；设备聊天窗口较窄，避免 Markdown 表格和超长代码块。',
     '6. 目标设备是 Windows 98/XP 纯文本终端：请用空行分段，需要列举时用“1.”“2.”数字序号或“- ”短横线；避免 Markdown 表格、代码围栏和密集的星号/反引号标记，换行会原样保留。',
     '7. 工具结果里的 verified/queued/timed_out 是权威状态：只有 verified=true 才能说“已送达”；queued=true 表示已排队到本条回复之后执行，让用户稍后检查 inbox。',
+    '8. 强制：执行完任何文件推送或下载工具（retro_push_file、retro_download_to_device）后，最终回复必须用简短中文总结已入队或已送达的文件名、字节数与用途，例如“已排队推送 tools.zip（1.2 MB）到 inbox，用于安装驱动”。严禁留空或只回复“完成”直接结束。',
     '',
     snapshot
       ? '设备随本条聊天请求附带的即时快照（权威数据，直接用于回答系统信息问题）：\n' + snapshot
       : '设备未附带系统快照（可能是旧客户端）；系统信息可能不完整。',
     '',
-    '重要：设备正在阻塞等待本条聊天回复，无法同时轮询任务。不要针对当前设备调用 retro_exec；'
+    '重要：设备正在阻塞等待本条聊天回复，无法同时轮询任务。不要针对当前设备调用 retro_exec、retro_processes 或 retro_diagnose；'
       + '文件推送会自动排队并在回复后执行。',
   ]
   return lines.join('\n')
@@ -817,11 +1092,47 @@ export function historyMessages(history, selection) {
   return messages
 }
 
-async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history) {
-  const system = buildChatSystemPrompt(deviceId, deviceSnapshot)
+function makeToolDetail(name, args, value, error) {
+  const safeArgs = {}
+  const parsed = args && typeof args === 'object' ? args : {}
+  for (const key of ['filename', 'remote_name', 'name', 'bytes', 'size', 'device_id', 'url']) {
+    if (parsed[key] !== undefined) safeArgs[key] = parsed[key]
+  }
+  if (error) {
+    return { name, args: safeArgs, result: { status: 'ERROR', summary: String(error).slice(0, 200) } }
+  }
+  const result = {}
+  if (value && typeof value === 'object') {
+    const file = value.file && typeof value.file === 'object' ? value.file : {}
+    if (value.status !== undefined) result.status = value.status
+    if (value.queued !== undefined) result.queued = value.queued
+    if (value.verified !== undefined) result.verified = value.verified
+    if (value.task_id !== undefined) result.task_id = value.task_id
+    if (file.name !== undefined) result.filename = file.name
+    if (file.size !== undefined) result.bytes = file.size
+  }
+  return { name, args: safeArgs, result }
+}
+
+function forcedToolReply(details) {
+  const files = (details || []).filter((item) => item?.result?.filename)
+  if (!files.length) return '工具操作已执行，但模型未返回文字说明；请查看设备任务记录。'
+  return files.slice(0, 3).map((item) => {
+    const filename = item.result.filename
+    const bytes = Number(item.result.bytes || 0)
+    const state = item.result.queued ? '已排队推送' : (item.result.verified ? '已送达' : '已处理')
+    return `${state} ${filename}（${bytes} 字节）到设备 inbox。`
+  }).join('\n')
+}
+
+async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history, context = {}) {
+  const system = buildChatSystemPrompt(deviceId, deviceSnapshot, context)
   const tools = BRIDGE_TOOLS.map((tool) => ({
     name: tool.name,
-    description: tool.description,
+    description: tool.name === 'retro_push_file' || tool.name === 'retro_download_to_device'
+      ? tool.description.replace(/max 2 MiB on win9x, 25 MiB on nt5\/Win2K-XP/g,
+        `max ${limitLabel(Number(context.pushLimit || MAX_PUSH_BYTES))} for this device`)
+      : tool.description,
     parameters: tool.parameters,
   }))
   // Previous turns are plain user/assistant text supplied by the daemon.  They
@@ -839,6 +1150,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
   let reply = ''
   let executedTools = false
   const usedTools = new Set()
+  const toolDetails = []
   for (let round = 0; round < 4; round += 1) {
     const remaining = deadline - Date.now()
     if (remaining < 2000) break
@@ -878,7 +1190,8 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
         }
         const targetId = String(parsed.device_id || '').trim()
         const sameDevice = Boolean(deviceId && targetId === deviceId)
-        if (sameDevice && call.name === 'retro_exec') {
+        if (sameDevice && (call.name === 'retro_exec'
+          || call.name === 'retro_processes' || call.name === 'retro_diagnose')) {
           throw new Error('设备正在等待本条聊天回复，无法同时执行需要设备轮询的诊断任务；'
             + '请直接使用随消息附带的设备快照和 retro_status 回答。')
         }
@@ -891,9 +1204,16 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
             && (call.name === 'retro_push_file' || call.name === 'retro_download_to_device'),
         }, remainingForTool)
         resultText = boundedJson(value, 8000)
+        toolDetails.push(makeToolDetail(call.name, parsed, value))
       } catch (error) {
         isError = true
         resultText = `TOOL_ERROR: ${error.message || error}`
+        try {
+          toolDetails.push(makeToolDetail(call.name, JSON.parse(call.arguments || '{}'), null,
+            error.message || error))
+        } catch {
+          toolDetails.push(makeToolDetail(call.name, {}, null, error.message || error))
+        }
         logError(ctx, `chat tool ${call.name} failed: ${error.message || error}`)
       }
       messages.push({
@@ -908,9 +1228,16 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
   }
   if (!reply.trim()) {
     if (!executedTools) throw Object.assign(new Error('model returned an empty reply'), { code: 'EMPTY_REPLY' })
-    reply = '工具操作已执行，但模型未返回文字说明；请查看设备任务记录。'
+    // Mandatory post-tool summary: never end a tool turn with an empty reply.
+    reply = forcedToolReply(toolDetails)
   }
-  return { reply, provider: selection.provider, model: selection.model, tools: [...usedTools] }
+  return {
+    reply,
+    provider: selection.provider,
+    model: selection.model,
+    tools: [...usedTools],
+    tool_details: toolDetails,
+  }
 }
 
 function startChatBridge(ctx) {
@@ -974,6 +1301,7 @@ function startChatBridge(ctx) {
           provider: result.provider,
           model: result.model,
           tools: result.tools || [],
+          tool_details: result.tool_details || [],
         }),
         (error) => {
           logError(ctx, `chat bridge failed: ${error.code || ''} ${error.message}`)
@@ -1202,6 +1530,9 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(STATUS_TOOL))
   ctx.effect(() => ctx.tools.register(EXEC_TOOL))
   ctx.effect(() => ctx.tools.register(PUSH_TOOL))
+  ctx.effect(() => ctx.tools.register(PROCESSES_TOOL))
+  ctx.effect(() => ctx.tools.register(DIAGNOSE_TOOL))
+  ctx.effect(() => ctx.tools.register(SESSION_CONTEXT_TOOL))
 
   ctx.effect(() => ctx.commands.register({
     name: 'dsh98',

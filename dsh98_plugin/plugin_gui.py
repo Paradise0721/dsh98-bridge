@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""DSH-98 Bridge - Tkinter management view (Phase 4 / v1.2.1).
+"""DSH-98 Bridge - Tkinter management view (Phase 4 / v1.3.0).
 
 This module is a **pure view**.  It owns no device registry, no task table, no
 pairing state and no conversation store:
@@ -64,6 +64,16 @@ WINDOW_TITLE = "DSH-98 Bridge 管理视图"
 REFRESH_INTERVAL_MS = 2000
 ONLINE_WINDOW_SECONDS = 90.0
 MAX_PUSH_BYTES = 2 * 1024 * 1024
+MAX_PUSH_BYTES_NT5 = 25 * 1024 * 1024
+
+
+def push_limit_for(device: Any) -> int:
+    """v1.3.0: only an explicit nt5 device gets the 25 MiB ceiling."""
+    if isinstance(device, dict) and str(device.get("os_tier") or "").lower() == "nt5":
+        return MAX_PUSH_BYTES_NT5
+    return MAX_PUSH_BYTES
+
+
 TASK_STATUS_FILTERS = (
     "全部", "QUEUED", "DELIVERED", "ACKED", "RUNNING",
     "CANCEL_REQUESTED", "COMPLETED", "FAILED", "CANCELLED", "EXPIRED",
@@ -272,6 +282,9 @@ class ManagementView:
         buttons = ttk.Frame(frame)
         buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(buttons, text="撤销选中设备", command=self._on_revoke).pack(side="left")
+        self.diagnostic_button = ttk.Button(buttons, text="复制诊断提示词",
+                                            command=self._on_copy_diagnostic_prompt)
+        self.diagnostic_button.pack(side="left", padx=(6, 0))
         ttk.Label(buttons, text="撤销后设备必须重新配对（daemon 只保存 Token 的 SHA-256）").pack(
             side="left", padx=(10, 0))
         frame.rowconfigure(0, weight=1)
@@ -573,24 +586,30 @@ class ManagementView:
             raise ValueError(f"本地文件不存在：{local_path}") from exc
         if not resolved.is_file():
             raise ValueError(f"不是普通文件：{local_path}")
-        size = resolved.stat().st_size
-        if size > MAX_PUSH_BYTES:
-            raise ValueError(f"文件 {size} 字节，超过 {MAX_PUSH_BYTES} 字节上限")
-        data = resolved.read_bytes()
-        if len(data) != size:
-            raise ValueError("读取文件时文件发生变化，请重试")
-        clean_name = sec.validate_inbox_name(remote_name.strip())
-        sha256 = hashlib.sha256(data).hexdigest()
-        crc32 = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
         devices = self.ipc("GET", "/ipc/devices").get("devices", [])
         target = next((item for item in devices if item.get("device_id") == device_id), None)
         if target is None or target.get("revoked_at"):
             raise ValueError("目标设备未注册或已被撤销")
         if "file.download" not in (target.get("caps") or []):
             raise ValueError("目标设备未声明 file.download 能力")
+        limit = push_limit_for(target)
+        size = resolved.stat().st_size
+        if size > limit:
+            raise ValueError(f"文件 {size} 字节，超过该设备 {limit} 字节上限")
+        data = resolved.read_bytes()
+        if len(data) != size:
+            raise ValueError("读取文件时文件发生变化，请重试")
+        clean_name = sec.validate_inbox_name(remote_name.strip())
+        sha256 = hashlib.sha256(data).hexdigest()
+        crc32 = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
         staged = self.ipc(
-            "POST", "/ipc/share?" + urlencode({"name": clean_name, "overwrite": "1" if overwrite else "0"}),
-            raw_body=data, content_type="application/octet-stream", timeout=30.0,
+            "POST", "/ipc/share?" + urlencode({
+                "name": clean_name,
+                "overwrite": "1" if overwrite else "0",
+                "device_id": device_id,
+            }),
+            raw_body=data, content_type="application/octet-stream",
+            timeout=180.0 if limit > MAX_PUSH_BYTES else 30.0,
         )
         if str(staged.get("sha256", "")).lower() != sha256:
             raise RuntimeError("daemon 暂存 SHA-256 与本地文件不一致")
@@ -732,6 +751,17 @@ class ManagementView:
         if not path_text:
             self.push_info.configure(text="（选择文件后自动计算 SHA-256 / CRC32）")
             return
+        limit_bytes = MAX_PUSH_BYTES
+        try:
+            index = self.push_device_combo.current()
+            if 0 <= index < len(self._push_device_ids):
+                device_id = self._push_device_ids[index]
+                selected = next(
+                    (item for item in self._devices
+                     if str(item.get("device_id")) == device_id), None)
+                limit_bytes = push_limit_for(selected)
+        except (ValueError, tk.TclError):
+            limit_bytes = MAX_PUSH_BYTES
         path = Path(path_text).expanduser()
         try:
             resolved = path.resolve(strict=True)
@@ -747,7 +777,8 @@ class ManagementView:
                         break
                     digest.update(chunk)
                     crc = zlib.crc32(chunk, crc)
-            limit = "（超出 2 MiB 上限）" if size > MAX_PUSH_BYTES else ""
+            limit = (f"（超出 {limit_bytes // (1024 * 1024)} MiB 上限）"
+                     if size > limit_bytes else "")
             info = f"{size} 字节{limit}  SHA-256 {digest.hexdigest()[:16]}…  CRC32 {crc & 0xFFFFFFFF:08x}"
             self.push_info.configure(text=self.redact(info))
         except OSError:
@@ -799,6 +830,98 @@ class ManagementView:
         except (DaemonError, ValueError) as exc:
             messagebox.showerror(WINDOW_TITLE, self.redact(f"撤销失败：{exc}"))
         self.refresh()
+
+    def _on_copy_diagnostic_prompt(self) -> None:
+        selected = self.device_tree.selection()
+        if not selected:
+            messagebox.showinfo(WINDOW_TITLE, "请先在设备列表中选择一台设备。")
+            return
+        device_id = str(selected[0])
+        try:
+            text = self.diagnostic_prompt(device_id)
+        except ValueError as exc:
+            messagebox.showerror(WINDOW_TITLE, str(exc))
+            return
+        try:
+            self.root.clipboard_clear()  # type: ignore[union-attr]
+            self.root.clipboard_append(text)  # type: ignore[union-attr]
+            self.root.update()  # type: ignore[union-attr]
+        except tk.TclError as exc:
+            messagebox.showerror(WINDOW_TITLE, f"复制到剪贴板失败：{exc}")
+            return
+        messagebox.showinfo(
+            WINDOW_TITLE,
+            "诊断提示词已复制到剪贴板。\n\n粘贴到 DSH 原生聊天框即可让模型接管这台设备的排查。",
+        )
+
+    def diagnostic_prompt(self, device_id: str) -> str:
+        """Format the selected device's live state as a paste-ready prompt.
+
+        Pure view: every field comes from the IPC snapshot already loaded by
+        ``refresh()``; no state file is read and nothing is cached.
+        """
+        device = next(
+            (item for item in self._devices if str(item.get("device_id")) == device_id),
+            None,
+        )
+        if device is None:
+            raise ValueError("设备不在当前刷新结果中，请先点击「立即刷新」。")
+        raw_tier = str(device.get("os_tier") or "").strip().lower()
+        # Match daemon/index.js: only an explicit nt5 may exceed 2 MiB; an
+        # unreported tier is always treated as win9x.
+        tier = raw_tier if raw_tier in ("nt5", "win9x") else "win9x"
+        mode = "Win2K/XP 增强模式 (nt5)" if tier == "nt5" else "Win98/9x 保底模式 (win9x)"
+        limit = ("25 MiB (26,214,400 字节)" if tier == "nt5"
+                 else "2 MiB (2,097,152 字节)")
+        tasks = [
+            item for item in self._tasks_filtered
+            if str(item.get("device_id")) == device_id
+        ]
+        tasks.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        lines = [
+            "请接管这台 DSH-98 老设备的排障（宿主机 DSH 原生聊天框）。",
+            "",
+            f"设备名称：{device.get('name', '')}",
+            f"设备 ID：{device.get('device_id', '')}",
+            f"系统：{device.get('os', '')}",
+            f"代际：{device.get('generation', '')}",
+            f"运行模式：{mode}",
+            f"单文件推送上限：{limit}",
+            f"在线状态：{online_label(device.get('last_seen'), device.get('revoked_at'))}",
+            f"最后心跳：{format_iso(device.get('last_seen'))}",
+            f"能力：{short_list(device.get('caps'), limit=12)}",
+            "",
+        ]
+        if tasks:
+            lines.append(f"近期任务（{len(tasks)} 条，最新 8 条）：")
+            for task in tasks[:8]:
+                error = str(task.get("error") or "").strip()
+                suffix = f" 错误：{error[:120]}" if error else ""
+                lines.append(
+                    f"- {task.get('kind', '')} [{task.get('status', '')}] "
+                    f"{format_iso(task.get('updated_at'))}{suffix}"
+                )
+        else:
+            lines.append("近期任务：无")
+        errors = [task for task in tasks if str(task.get("error") or "").strip()]
+        lines.append("")
+        if errors:
+            lines.append("近期报错摘要：")
+            for task in errors[:5]:
+                lines.append(
+                    f"- {task.get('kind', '')} {task.get('status', '')}: "
+                    f"{str(task.get('error') or '')[:160]}"
+                )
+        else:
+            lines.append("近期报错摘要：无")
+        lines.extend([
+            "",
+            f"请调用 retro_status 与 retro_session_context 读取设备 {device.get('device_id', '')} 的当前状态，"
+            "必要时使用 retro_processes / retro_diagnose 收集只读排障信息，"
+            "然后给出可执行的下一步。不要执行自由 shell，也不要声称未验证的送达。",
+        ])
+        text = "\n".join(lines)
+        return self.redact(text) if self.hide_active() else text
 
     def _on_cancel(self) -> None:
         selected = self.task_tree.selection()

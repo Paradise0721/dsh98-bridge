@@ -196,6 +196,17 @@ def test_source_static() -> None:
           "the view imports DaemonManager from the core package")
     check("daemon_status" not in source or True, "status objects come from DaemonManager")
 
+    from dsh98_plugin.plugin_gui import push_limit_for
+    check(push_limit_for({}) == 2 * 1024 * 1024
+          and push_limit_for({"os_tier": "win9x"}) == 2 * 1024 * 1024,
+          "an unreported/win9x os_tier defaults to the 2 MiB ceiling")
+    check(push_limit_for({"os_tier": "nt5"}) == 25 * 1024 * 1024,
+          "only an explicit nt5 os_tier gets the 25 MiB ceiling")
+    check(push_limit_for({"generation": "winxp"}) == 2 * 1024 * 1024,
+          "generation alone is not used to infer nt5 (matches daemon/index.js)")
+    check('raw_tier in ("nt5", "win9x") else "win9x"' in source,
+          "the diagnostic prompt also defaults a missing os_tier to win9x")
+
     calls_tk_root: list[int] = []
 
     class Visitor(ast.NodeVisitor):

@@ -25,6 +25,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +35,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from dsh98_plugin.core import security as sec  # noqa: E402
+from dsh98_plugin.core.daemon import SessionStore, valid_session_id  # noqa: E402
 from dsh98_plugin.core.daemon_manager import DaemonError, DaemonManager  # noqa: E402
 
 PASS = 0
@@ -371,7 +373,7 @@ def test_integration() -> None:
         health = json_body(body, "utf-8")
         check(code == 200 and health["pid"] == status.pid and health["instance_id"] == status.instance_id,
               "GET /health reports the live singleton pid/instance")
-        check(health.get("version") == "1.2.1", "daemon /health reports version 1.2.1")
+        check(health.get("version") == "1.3.0", "daemon /health reports version 1.3.0")
 
         # -- IPC auth / health ------------------------------------------
         code, headers, body = http(port, "POST", "/shutdown", payload={}, timeout=5)
@@ -648,10 +650,101 @@ def test_integration() -> None:
         code, _, body = http(port, "GET", "/dl/%E4%B8%AD%E6%96%87.txt")
         check(code == 200 and body == "中文内容\n".encode("gbk"), "percent-encoded non-ASCII share name downloads")
 
+        # -- v1.3.0 ranged /dl with per-chunk CRC metadata -----------------
+        full = b"hello DSH-98\n"
+        chunk = full[6:11]
+        code, headers, body = http(port, "GET", "/dl/readme.txt?offset=6&len=5")
+        check(code == 200 and body == chunk, "/dl honours offset/len range queries")
+        check(headers.get("x-chunk-crc32") == f"{zlib.crc32(chunk) & 0xFFFFFFFF:08x}",
+              "ranged /dl advertises X-Chunk-CRC32 for the returned slice")
+        check(headers.get("x-chunk-offset") == "6" and headers.get("x-chunk-length") == "5",
+              "ranged /dl reports its offset and length")
+        check(headers.get("x-content-size") == str(len(full)),
+              "ranged /dl still reports the full file size")
+        check(headers.get("x-content-sha256") == hashlib.sha256(full).hexdigest(),
+              "ranged /dl carries the whole-file SHA-256")
+        code, _, _ = http(port, "GET", "/dl/readme.txt?offset=999&len=1")
+        check(code == 416, "an out-of-range /dl offset is rejected with 416")
+
+        # -- v1.3.0 folder push: daemon zips with ZIP_DEFLATED ------------
+        source_dir = Path(root, "zip-src")
+        source_dir.mkdir()
+        (source_dir / "a.txt").write_text("alpha", encoding="utf-8")
+        (source_dir / "b.txt").write_text("beta", encoding="utf-8")
+        code, _, body = http(
+            port, "POST", "/ipc/zipdir",
+            payload={"local_path": str(source_dir), "name": "bundle.zip", "overwrite": True},
+            secret=secret, encoding="utf-8",
+        )
+        zipped = json_body(body, "utf-8")
+        check(code == 200 and zipped.get("ok") and zipped.get("zipped") is True,
+              "POST /ipc/zipdir packages a folder transparently")
+        check(zipped.get("entries") == 2 and zipped.get("name") == "bundle.zip",
+              "the folder zip reports its entry count and name")
+        zip_path = share / "bundle.zip"
+        check(zip_path.is_file() and zip_path.stat().st_size == zipped.get("size"),
+              "the folder zip landed in the daemon share")
+        with zipfile.ZipFile(zip_path) as archive:
+            names = sorted(archive.namelist())
+            check(names == ["a.txt", "b.txt"] and archive.read("a.txt") == b"alpha",
+                  "the folder zip contains the expected relative entries")
+        code, _, _ = http(
+            port, "POST", "/ipc/zipdir",
+            payload={"local_path": str(share), "name": "self.zip", "overwrite": True},
+            secret=secret, encoding="utf-8",
+        )
+        check(code == 400, "zipping the share directory into itself is rejected")
+
         traversal = raw_http(port, b"GET /dl/%2e%2e%2fsecurity.json HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
         check(traversal.startswith(b"HTTP/1.0 400"), " /dl path traversal is rejected with 400")
         absolute = raw_http(port, b"GET /dl/C:%5CWindows%5Cwin.ini HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
         check(absolute.startswith(b"HTTP/1.0 400"), " /dl absolute Windows path is rejected")
+
+        # -- v1.3.0 M7: explicit share cleanup endpoint -------------------
+        code, _, body = http(port, "POST", "/ipc/share/delete",
+                             payload={"name": "bundle.zip"}, secret=secret, encoding="utf-8")
+        deleted = json_body(body, "utf-8")
+        check(code == 200 and deleted.get("removed") is True and not zip_path.exists(),
+              "POST /ipc/share/delete removes a staged file (zip cleanup path)")
+
+        # -- v1.3.0 M2: task size is derived from the staged file ----------
+        code, _, body = http(port, "POST", "/ipc/pairing/new", payload={},
+                             secret=secret, encoding="utf-8")
+        size_code = json_body(body, "utf-8")["code"]
+        code, _, body = http(
+            port, "POST", "/pair",
+            payload={"code": size_code, "name": "size-dev", "os": "Win98SE", "proto": 1,
+                     "caps": ["file.download"]},
+            encoding="gbk",
+        )
+        size_device = json_body(body, "gbk")["device"]["device_id"]
+        big_share = share / "too-big.bin"
+        big_share.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        code, _, body = http(
+            port, "POST", "/ipc/tasks",
+            payload={"device_id": size_device, "kind": "file.download",
+                     "payload": {"name": "too-big.bin", "path": "inbox/too-big.bin"}},
+            secret=secret, encoding="utf-8",
+        )
+        oversized = json_body(body, "utf-8")
+        check(code == 400 and oversized.get("error") == "SIZE_INVALID",
+              "a win9x download without payload.size is rejected from the real share size")
+        small_share = share / "auto-size.bin"
+        small_share.write_bytes(b"abc")
+        code, _, body = http(
+            port, "POST", "/ipc/tasks",
+            payload={"device_id": size_device, "kind": "file.download",
+                     "payload": {"name": "auto-size.bin", "path": "inbox/auto-size.bin"}},
+            secret=secret, encoding="utf-8",
+        )
+        auto_task = json_body(body, "utf-8").get("task") or {}
+        check(code == 200 and auto_task.get("payload", {}).get("size") == 3,
+              "a missing payload.size is filled from the staged byte count")
+        if auto_task.get("task_id"):
+            http(port, "POST", f"/ipc/tasks/{auto_task['task_id']}/cancel",
+                 payload={}, secret=secret, encoding="utf-8")
+        big_share.unlink(missing_ok=True)
+        small_share.unlink(missing_ok=True)
 
         # -- pairing rate limit (last: blocks pairing from 127.0.0.1) -----
         code, _, body = http(port, "POST", "/ipc/pairing/new", payload={}, secret=secret, encoding="utf-8")
@@ -1295,6 +1388,124 @@ console.log(JSON.stringify({
           "the character-limited bridge history keeps strict user/assistant alternation")
 
 
+def test_v130_tiering_unit() -> None:
+    section("v1.3.0 runtime OS tiers, 25 MiB push policy, ranged /dl and tool memory")
+
+    check(sec.MAX_PUSH_BYTES_NT5 == 26214400 and sec.MAX_PUSH_BYTES_NT5 == 25 * 1024 * 1024,
+          "nt5 push ceiling is exactly 26,214,400 bytes (25 MiB)")
+    check(sec.MAX_MCP_PUSH_BYTES == 2 * 1024 * 1024,
+          "the win9x/unknown default ceiling stays at 2 MiB")
+    check(sec.normalize_os_tier("nt5") == sec.OS_TIER_NT5
+          and sec.normalize_os_tier("NT5") == sec.OS_TIER_NT5,
+          "an explicit nt5 tier is accepted")
+    check(sec.normalize_os_tier("win9x") == sec.OS_TIER_WIN9X
+          and sec.normalize_os_tier(None) == sec.OS_TIER_WIN9X
+          and sec.normalize_os_tier("garbage") == sec.OS_TIER_WIN9X,
+          "win9x, absent and unknown tiers all fall back to the strict branch")
+    check(sec.normalize_generation("Windows 2000") == "winxp",
+          "Windows 2000 maps to the enhanced winxp generation")
+
+    capabilities = {
+        "sys.info", "fs.list", "fs.read", "file.download", "chat", "diag.snapshot",
+        "proc.list", "diag.logs",
+    }
+    nt5_device = {"caps": sorted(capabilities), "os_tier": "nt5"}
+    win9x_device = {"caps": sorted(capabilities)}
+    check(sec.device_push_limit(nt5_device) == 26214400,
+          "an nt5 device gets the 25 MiB single-file limit")
+    check(sec.device_push_limit(win9x_device) == 2 * 1024 * 1024,
+          "a device without os_tier is capped at 2 MiB")
+    check(sec.device_push_timeout(nt5_device) == 180.0
+          and sec.device_push_timeout(win9x_device) < 180.0,
+          "nt5 transfers get a 180 s budget while win9x keeps the shorter one")
+
+    caps98 = set(sec.capability_names("win98", 1))
+    capsxp = set(sec.capability_names("winxp", 1))
+    check({"proc.list", "diag.logs"} <= caps98 and {"proc.list", "diag.logs"} <= capsxp,
+          "proc.list/diag.logs are advertised to both generations")
+    check(len(caps98 - {"fs.push", "screen.capture", "process.list"}) == 8,
+          "the retro client negotiates exactly 8 implemented capabilities")
+    manifest98 = {item["name"] for item in sec.capability_manifest("win98", 1)}
+    check({"proc.list", "diag.logs"} <= manifest98,
+          "the capability manifest exposes the two read-only troubleshooting ops")
+
+    sec.validate_operation(nt5_device, "file.download",
+                           {"name": "big.zip", "size": 26214400})
+    check(True, "a 25 MiB file.download is accepted for nt5")
+    try:
+        sec.validate_operation(win9x_device, "file.download",
+                               {"name": "big.zip", "size": 26214400})
+    except sec.ParameterError as exc:
+        check(exc.code == "SIZE_INVALID", "a 25 MiB download is rejected for a 2 MiB device")
+    else:
+        raise AssertionError("win9x accepted a 25 MiB download")
+    try:
+        sec.validate_operation(nt5_device, "file.download",
+                               {"name": "huge.zip", "size": 26214401})
+    except sec.ParameterError:
+        check(True, "a file one byte over 25 MiB is rejected")
+    else:
+        raise AssertionError("nt5 accepted a file above 25 MiB")
+    sec.validate_operation(nt5_device, "proc.list", {})
+    sec.validate_operation(win9x_device, "diag.logs", {})
+    check(True, "proc.list/diag.logs pass operation validation on both tiers")
+
+    # -- tool-call memory: parameter/result summary persists ---------------
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SessionStore(Path(tmp))
+        session = store.create("dev-mem", title="内存测试")
+        details = [{
+            "name": "retro_push_file",
+            "args": {"remote_name": "drivers.zip", "bytes": 1234567},
+            "result": {"status": "QUEUED", "queued": True, "task_id": "task-mem"},
+        }]
+        store.append_turn("dev-mem", session["session_id"], "推个驱动包",
+                          "已排队", tools=["retro_push_file"], tool_details=details)
+        stored = store.get(session["session_id"])
+        assistant = [item for item in stored["messages"] if item["role"] == "assistant"][-1]
+        check(assistant.get("tool_details") and assistant["tool_details"][0]["name"] == "retro_push_file",
+              "SessionStore persists per-tool parameter/result details")
+        summary = assistant["tool_details"][0]["summary"]
+        check(len(summary) <= 300, "each tool summary is capped at 300 characters")
+        check("drivers.zip" in summary and "1234567" in summary,
+              "the time summary keeps the file name and byte count")
+        history = store.history(session["session_id"])
+        check("[工具记录]" in history[-1]["text"] and "drivers.zip" in history[-1]["text"],
+              "the summary is injected into the next turn's history context")
+
+    # -- native bridge / daemon / GUI wiring for the new tools ------------
+    index_text = (REPO / "dsh98_native_plugin" / "index.js").read_text(encoding="utf-8")
+    daemon_text = (REPO / "dsh98_plugin" / "core" / "daemon.py").read_text(encoding="utf-8")
+    gui_text = (REPO / "dsh98_plugin" / "plugin_gui.py").read_text(encoding="utf-8")
+    check(all(name in index_text for name in
+              ("retro_processes", "retro_diagnose", "retro_session_context")),
+          "index.js registers retro_processes / retro_diagnose / retro_session_context")
+    check("MAX_PUSH_BYTES_NT5" in index_text and "devicePushLimit" in index_text
+          and "deviceTimeoutSeconds" in index_text,
+          "index.js applies the per-tier 25 MiB / 180 s policy")
+    check("tool_details" in index_text and "forcedToolReply" in index_text,
+          "the bridge returns tool_details and enforces a post-tool summary")
+    check("/ipc/zipdir" in daemon_text and "ZIP_DEFLATED" in daemon_text,
+          "daemon zips folder pushes transparently with ZIP_DEFLATED")
+    check("X-Chunk-CRC32" in daemon_text and "X-Content-Size" in daemon_text
+          and "task_id" in daemon_text,
+          "daemon /dl serves ranged chunks with X-Chunk-CRC32 and task-id lookup")
+    check("MAX_STAGE_BODY" in daemon_text and "device_push_limit" in daemon_text,
+          "daemon staging honours the device tier limit")
+    check("actual_size" in daemon_text and "payload[\"size\"] = actual_size" in daemon_text,
+          "daemon derives file.download size from the staged file before tier validation")
+    check("/ipc/share/delete" in daemon_text and "removed" in daemon_text,
+          "daemon exposes a share-file delete endpoint for zip cleanup")
+    check("downloadTimeoutMs" in index_text and "180000 : 30000" in index_text,
+          "index.js gives nt5 downloads 180 s while win9x stays at 30 s")
+    check("removeShare" in index_text and "device_id: deviceId" in index_text,
+          "index.js cleans staged zips/over-limit files and passes the device tier to zipdir")
+    check("复制诊断提示词" in gui_text and "diagnostic_prompt" in gui_text,
+          "the Tkinter view exposes the copy-diagnostic-prompt button")
+    check('raw_tier in ("nt5", "win9x") else "win9x"' in gui_text,
+          "the GUI defaults an unreported os_tier to win9x (2 MiB)")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1302,7 +1513,8 @@ def main() -> int:
     global PASS, FAIL
     started = time.time()
     tests = [test_security_unit, test_singleton, test_restart_persistence, test_integration,
-             test_sessions_unit, test_sessions_integration, test_native_bridge_history]
+             test_sessions_unit, test_sessions_integration, test_native_bridge_history,
+             test_v130_tiering_unit]
     for test in tests:
         try:
             test()

@@ -8,9 +8,9 @@
 *Real Windows 98 SE running the client with the built-in "Hide sensitive info" mode: IP addresses, device IDs and pairing codes are redacted automatically — no manual blurring required.*
 
 Native **DeepSeek Harness (DSH)** bridge for **Windows 98 SE / Windows XP** retro
-devices. The v1.2.1 plugin exposes audited device tools, manages a local daemon,
-and lets the Win98/XP chat box reuse your DSH account model with real tool calling
-and persistent multi-turn context.
+devices. The v1.3.0 plugin exposes audited device tools, manages a local daemon,
+streams large downloads safely, and lets the Win98/XP chat box reuse your DSH
+account model with real tool calling and persistent multi-turn context.
 
 ---
 
@@ -50,7 +50,9 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
 ### 核心特性
 
 - **原生工具**：`retro_status`（设备/在线/任务）、`retro_exec`（白名单能力）、
-  `retro_push_file`（本地文件 → 设备 `inbox\`，SHA-256/CRC32 校验）。
+  `retro_push_file`（本地文件/文件夹 → 设备 `inbox\`，SHA-256/CRC32 校验）；
+  v1.3.0 新增 `retro_processes`、`retro_diagnose` 与 `retro_session_context`
+  （在台式机原生聊天框直接读取老机器会话摘要与状态快照）。
 - **带工具的聊天桥**：Win98 聊天框中的模型可查询设备、使用即时系统快照，并把
   文件排队推送到 `inbox\`；聊天阻塞期间不会等待同一设备的轮询任务。
 - **守护进程静默自启**：Windows 下使用 `pythonw.exe`、`CREATE_NO_WINDOW` 和隐藏
@@ -79,6 +81,20 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   `WM_SIZE` 不再把最小化窗口的 0×0 客户区代入布局计算。已在真实 Windows XP SP3
   上完成长时间并发下载与最小化后台静默运行验证（0 崩溃）。
 - **可审计**：操作只接受能力名，不接受自由拼接 Shell；所有任务有状态机与终态。
+- **单二进制运行时自适应（v1.3.0）**：同一份 `dsh98.exe` 启动时用 `GetVersion()`
+  判定 `win9x` / `nt5`。Win2K/XP 下回复预览放宽到 16,000 字节、EDIT 上限 1 MB、
+  任务历史翻倍；Win98 SE/Me 严格保持 3,000 字节 / 64 KB / 100 条。运行模式与
+  `os_tier` 随注册载荷、`sys.info` 快照一起上报。
+- **低内存安全的大文件传输（v1.3.0）**：`file.download` 不再按 `Content-Length`
+  一次性分配整块内存，改为 8 KB `recv()` 流式写 `inbox\*.part` 并增量计算
+  CRC32/SHA-256；大文件按 256 KB 分块拉取，状态栏实时显示
+  `正在接收: xxx (4.2/18.0 MB - 23%)`，完成后原子改名。nt5 设备单文件上限
+  25 MiB、传输/轮询超时 180 s；Win98 或未上报 `os_tier` 严格 2 MiB。文件夹推送
+  由 daemon 自动打包为 `.zip`。
+- **只读系统排障（v1.3.0）**：新增 `proc.list`（进程名/PID/主窗口标题，≤4 KB）与
+  `diag.logs`（Win2K/XP 事件日志 + IP/网关/DNS；Win98 BOOTLOG/FAULTLOG + 仅本机 IP，
+  不调用 ipconfig，≤6 KB），全部只读、无控制台黑框、不开放自由 Shell；Tkinter 管理窗口新增
+  「复制诊断提示词」按钮，可一键粘贴进 DSH 原生聊天框接管排障。
 
 ### 环境要求
 
@@ -125,7 +141,7 @@ cd dsh98-bridge
 
 #### Win98 / XP 客户端
 
-从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.2.1.zip`，解压得到：
+从 GitHub Releases 下载 `dsh98-client-win98-xp-v1.3.0.zip`，解压得到：
 
 ```text
 dsh98.exe
@@ -177,6 +193,28 @@ build.bat client
 | ![新建对话开启独立会话](assets/win98-v120-new-session.png) |
 | 点击「新建对话」开启独立会话：旧会话的暗号不再被带入，模型明确回答“不知道”，验证上下文隔离。 |
 
+### v1.3.0 实机演示（OS 自适应 · 25 MiB 分块传输 · 只读排障）
+
+以下截图来自真实虚拟机（Windows 98 SE 4.10.2222 与 Windows XP SP3 5.1.2600），
+运行的是同一枚 127,488 字节的 `dsh98.exe` 单二进制；全部开启客户端内置
+「隐藏敏感信息」模式，IP、设备 ID 与配对码在界面内自动遮蔽为
+`[IP已隐藏]` / `dev-****`，没有后期手工打码。
+
+| Windows XP：增强模式 + 22 MiB 分块传输实时进度 |
+|---|
+| ![Windows XP 客户端推送 22 MiB 时的实时进度](assets/xp-v130-progress.png) |
+| 同一二进制在 XP 上识别为 `os_tier=nt5`（日志 EDIT 1048576 字节、回复预览 16000 字节）；顶部状态栏实时显示 `正在接收: v130-demo-22MiB.bin (17.0/22.0 MB - 77%)`，后台按 256 KB 分块拉取、逐块校验 CRC32，整文件 SHA-256 一致后由 `.part` 原子改名。 |
+
+| Windows 98：保底模式 + 8 项能力 + 只读排障 |
+|---|
+| ![Windows 98 客户端显示保底模式、8 项能力与健康摘要](assets/win98-v130-diag.png) |
+| 同一二进制在 Win98 SE 上识别为 `os_tier=win9x`（EDIT 65535 字节、预览 3000 字节）；任务记录可见 `diag.logs`、`proc.list` 与两轮问答，主日志的回答里列出 8 项白名单能力，并给出内存/磁盘健康摘要与下一步排障建议。 |
+
+| 宿主机管理 companion（Tkinter 纯视图，脱敏） |
+|---|
+| ![脱敏的管理视图显示双设备与「复制诊断提示词」按钮](assets/host-v130-companion.png) |
+| `/dsh98 gui` 管理视图：设备 ID/名称自动脱敏、配对码未生成，两台在线设备的代际（win98/winxp）与能力一览，并提供「复制诊断提示词」按钮把当前设备状态整理成可粘贴的排障提示词（仅经 loopback IPC 只读获取）。 |
+
 ### 端口、权限与安全边界
 
 - **只用于局域网**：daemon 监听 `0.0.0.0:8765`（HTTP）与 `0.0.0.0:8081`（UDP
@@ -185,11 +223,13 @@ build.bat client
 - **配对**：六位一次性码，默认 600 秒；每 IP 每分钟最多 5 次失败；设备 Token 为
   32 字节随机值，服务端只保存 SHA-256，不存明文。
 - **本地 IPC**：管理视图与 MCP 只经 `127.0.0.1` + 随机 `IPC_SECRET` 访问 daemon。
-- **白名单操作**：客户端只声明 6 项能力：`sys.info`、`fs.list`、`fs.read`、
-  `file.download`、`chat`、`diag.snapshot`；不声明 `fs.push`。不接受任意 Shell。
+- **白名单操作**：客户端只声明 8 项能力：`sys.info`、`fs.list`、`fs.read`、
+  `file.download`、`chat`、`diag.snapshot`、`proc.list`、`diag.logs`；不声明
+  `fs.push`。不接受任意 Shell。
 - **文件沙盒**：`file.download` 只能写入客户端同目录 `inbox\`，先写 `.part` 再
   `MoveFileA`；拒绝路径穿越、绝对路径、盘符、UNC、ADS、保留设备名与敏感系统文件名；
-  单文件上限 2 MiB，并校验 SHA-256/CRC32。
+  默认单文件上限 2 MiB，设备显式上报 `os_tier=nt5` 时放宽到 25 MiB，并校验
+  SHA-256/CRC32 与分块 CRC。
 - **聊天桥**：只监听 `127.0.0.1`，使用每次启动随机 Token；系统信息用客户端快照回答；
   同设备 `retro_exec` 在聊天阻塞期间直接拒绝，文件推送 queue-only，回复后设备才下载。
 - **不执行下载物**：桥内下载工具只接受公开 http(s)（拒绝回环/私网/链路本地/凭据
@@ -203,11 +243,11 @@ build.bat client
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe（自动化 harness）
 cmd /c build.bat verify        # build\verify_win98.exe
-python tests/test_phase1.py    # daemon/security/core   241 checks
+python tests/test_phase1.py    # daemon/security/core   286 checks
 python tests/test_phase2.py    # MCP stdio               51 checks
-python tests/test_phase3.py    # C89/GBK client         373 checks
-python tests/test_phase4.py    # Tkinter pure view      161 checks
-# 合计 826 checks，0 failed
+python tests/test_phase3.py    # C89/GBK client         412 checks
+python tests/test_phase4.py    # Tkinter pure view      165 checks
+# 合计 914 checks，0 failed
 ```
 
 ### 许可证
@@ -254,8 +294,10 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
 ### Features
 
 - **Native tools**: `retro_status` (devices/online/tasks), `retro_exec`
-  (whitelisted capabilities), and `retro_push_file` (local file → device `inbox\`,
-  SHA-256/CRC32 verified).
+  (whitelisted capabilities), and `retro_push_file` (local file/folder → device
+  `inbox\`, SHA-256/CRC32 verified). v1.3.0 adds `retro_processes`,
+  `retro_diagnose`, and `retro_session_context` (read a device's conversation
+  summary and latest snapshot from the desktop DSH chat).
 - **Tool-calling chat bridge**: the model in the Win98 chat can inspect devices,
   answer from a fresh device snapshot, and queue file pushes to `inbox\` without
   deadlocking on the device's own polling loop.
@@ -296,6 +338,23 @@ Win98 / XP client (client/dsh98.exe, C89 + GBK, pure Win32 GUI)
   long concurrent downloads while minimised (zero crashes).
 - **Auditable**: only capability names, never free-form shell; every task has a
   state machine and a terminal state.
+- **Single-binary runtime adaptation (v1.3.0)**: the same `dsh98.exe` probes the
+  OS with `GetVersion()` and selects `win9x` or `nt5`. Win2K/XP lifts the reply
+  preview to 16,000 bytes, the EDIT limit to 1 MB and doubles task history;
+  Win98 SE/Me keeps 3,000 bytes / 64 KB / 100 rows. The mode and `os_tier` are
+  reported in the registration payload and `sys.info` snapshot.
+- **Low-memory large transfers (v1.3.0)**: `file.download` no longer allocates
+  the whole `Content-Length`; it streams 8 KB `recv()` blocks into
+  `inbox\*.part` while updating CRC32/SHA-256, pulls large files in 256 KB
+  ranges, shows live progress in the status bar and atomically renames on
+  completion. nt5 devices get a 25 MiB / 180 s budget; win9x or missing
+  `os_tier` stays at 2 MiB. Folder pushes are zipped transparently.
+- **Read-only troubleshooting (v1.3.0)**: new `proc.list` (process name/PID/main
+  window title, ≤4 KB) and `diag.logs` (Win2K/XP event log + IP/gateway/DNS;
+  Win98 BOOTLOG/FAULTLOG + local IP only, no ipconfig, ≤6 KB) capabilities. Both
+  are read-only, use
+  no console window, and never expose a free-form shell. The Tkinter view adds a
+  **Copy diagnostic prompt** button for the desktop DSH chat.
 
 ### Requirements
 
@@ -342,7 +401,7 @@ Optional environment variables:
 
 #### Windows 98 / XP client
 
-Download `dsh98-client-win98-xp-v1.2.1.zip` from GitHub Releases. It contains:
+Download `dsh98-client-win98-xp-v1.3.0.zip` from GitHub Releases. It contains:
 
 ```text
 dsh98.exe
@@ -398,6 +457,29 @@ was applied.
 | ![New conversation starts an isolated session](assets/win98-v120-new-session.png) |
 | **New conversation** starts an isolated session: the previous session's test code is no longer in context and the model explicitly answers that it does not know it, proving context isolation. |
 
+### v1.3.0 live demo (runtime OS adaptation · 25 MiB ranged transfers · read-only diagnostics)
+
+Screenshots below come from real virtual machines (Windows 98 SE 4.10.2222 and
+Windows XP SP3 5.1.2600) running the **same 127,488-byte `dsh98.exe`**. The
+client's built-in **Hide sensitive info** mode is on, so IPs, device ids and the
+pairing code are masked in the UI (`[IP已隐藏]` / `dev-****`); nothing was
+blurred afterwards.
+
+| Windows XP: enhanced tier + live 22 MiB transfer progress |
+|---|
+| ![Live progress while pushing 22 MiB to the XP client](assets/xp-v130-progress.png) |
+| The same binary probes as `os_tier=nt5` on XP (1048576-byte log EDIT, 16000-byte reply preview); the status bar shows `正在接收: v130-demo-22MiB.bin (17.0/22.0 MB - 77%)` while the client pulls 256 KB ranges, verifies each chunk CRC32 and the whole-file SHA-256, then renames `.part` atomically. |
+
+| Windows 98: fallback tier + 8 capabilities + read-only diagnostics |
+|---|
+| ![Win98 client showing the fallback tier, 8 capabilities and a health summary](assets/win98-v130-diag.png) |
+| The same binary probes as `os_tier=win9x` on Win98 SE (65535-byte log EDIT, 3000-byte preview); the task list shows `diag.logs`, `proc.list` and two chat turns, and the run log lists the eight whitelisted capabilities plus a memory/disk health summary with next-step advice. |
+
+| Host management companion (pure-view Tkinter, redacted) |
+|---|
+| ![Redacted management view with both devices and the copy-diagnostic-prompt button](assets/host-v130-companion.png) |
+| `/dsh98 gui` shows both online devices with their generation (win98/winxp) and capability lists, masks ids/names automatically, and offers **Copy diagnostic prompt** to turn the current device state into a paste-ready troubleshooting prompt (read-only over loopback IPC). |
+
 ### Ports, permissions, and security boundary
 
 - **LAN only**: the daemon listens on `0.0.0.0:8765` (HTTP) and `0.0.0.0:8081`
@@ -409,13 +491,15 @@ was applied.
   SHA-256 is stored.
 - **Local IPC**: the management view and MCP use `127.0.0.1` plus a random
   `IPC_SECRET`.
-- **Whitelisted operations**: the client declares exactly six capabilities:
-  `sys.info`, `fs.list`, `fs.read`, `file.download`, `chat`, `diag.snapshot`; it
-  does **not** declare `fs.push`. Free-form shell commands are rejected.
+- **Whitelisted operations**: the client declares exactly eight capabilities:
+  `sys.info`, `fs.list`, `fs.read`, `file.download`, `chat`, `diag.snapshot`,
+  `proc.list`, `diag.logs`; it does **not** declare `fs.push`. Free-form shell
+  commands are rejected.
 - **File sandbox**: `file.download` writes only to the client's `inbox\` (`.part`
   then `MoveFileA`); traversal, absolute paths, drive letters, UNC, ADS, reserved
-  device names, and sensitive system filenames are rejected. Limit: 2 MiB, verified
-  with SHA-256/CRC32.
+  device names, and sensitive system filenames are rejected. Default limit: 2 MiB,
+  raised to 25 MiB only when the device reports `os_tier=nt5`, verified with
+  SHA-256/CRC32 and per-chunk CRC.
 - **Chat bridge**: loopback-only, per-launch random token; system information comes
   from the client snapshot; same-device `retro_exec` is rejected while the device is
   waiting for a reply, and file pushes are queue-only.
@@ -431,11 +515,11 @@ was applied.
 cmd /c build.bat client        # client\dsh98.exe
 cmd /c build.bat clienttest    # build\dsh98_clienttest.exe (automation harness)
 cmd /c build.bat verify        # build\verify_win98.exe
-python tests/test_phase1.py    # daemon/security/core   241 checks
+python tests/test_phase1.py    # daemon/security/core   286 checks
 python tests/test_phase2.py    # MCP stdio               51 checks
-python tests/test_phase3.py    # C89/GBK client         373 checks
-python tests/test_phase4.py    # Tkinter pure view      161 checks
-# total: 826 checks, 0 failed
+python tests/test_phase3.py    # C89/GBK client         412 checks
+python tests/test_phase4.py    # Tkinter pure view      165 checks
+# total: 914 checks, 0 failed
 ```
 
 ### License

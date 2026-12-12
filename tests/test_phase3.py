@@ -179,6 +179,7 @@ FAKE_PRELUDE = r"""
 typedef unsigned int size_t;
 typedef int ptrdiff_t;
 typedef unsigned long DWORD;
+typedef unsigned long *LPDWORD;
 typedef unsigned long ULONG;
 typedef unsigned int UINT;
 typedef unsigned short WORD;
@@ -238,6 +239,17 @@ typedef struct _WNDCLASSA { UINT style; LRESULT (*lpfnWndProc)(HWND, UINT, WPARA
     HBRUSH hbrBackground; LPCSTR lpszMenuName; LPCSTR lpszClassName; } WNDCLASSA;
 typedef struct _OPENFILENAMEA { DWORD lStructSize; HWND hwndOwner; LPCSTR lpstrFilter;
     LPSTR lpstrFile; DWORD nMaxFile; LPCSTR lpstrInitialDir; DWORD Flags; } OPENFILENAMEA;
+typedef long time_t;
+struct tm { int tm_sec; int tm_min; int tm_hour; int tm_mday; int tm_mon;
+    int tm_year; int tm_wday; int tm_yday; int tm_isdst; };
+typedef struct _PROCESSENTRY32 { DWORD dwSize; DWORD cntThreads;
+    DWORD th32ParentProcessID; long pcPriClassBase; DWORD dwFlags;
+    char szExeFile[260]; DWORD th32ProcessID; } PROCESSENTRY32;
+typedef struct _EVENTLOGRECORD { DWORD Length; DWORD Reserved; DWORD RecordNumber;
+    DWORD TimeGenerated; DWORD TimeWritten; DWORD EventID; WORD EventType;
+    WORD NumStrings; WORD EventCategory; WORD ReservedFlags; DWORD ClosingRecordNumber;
+    DWORD StringOffset; DWORD UserSidLength; DWORD UserSidOffset; DWORD DataLength;
+    DWORD DataOffset; } EVENTLOGRECORD;
 """
 
 
@@ -620,8 +632,9 @@ def test_source_static() -> str:
           "client normalises lone LF/CR to CRLF before display")
     check("client_log_chat_reply" in code and "write_reply_file" in code,
           "long replies are spilled to inbox via the spill-aware logger")
-    check(re.search(r"#define\s+DSH98_REPLY_SPILL_AT\s+3000", code) is not None,
-          "spill threshold is 3,000 bytes")
+    check(re.search(r"#define\s+DSH98_REPLY_SPILL_WIN9X\s+3000", code) is not None
+          and re.search(r"#define\s+DSH98_REPLY_SPILL_NT5\s+16000", code) is not None,
+          "reply spill threshold is 3,000 bytes on win9x and 16,000 on nt5")
     check(re.search(r"#define\s+DSH98_VIEW_PAGE\s+16384", code) is not None
           and "viewer_render" in code and "page_start" in code,
           "16 KB paged reader is implemented")
@@ -634,8 +647,8 @@ def test_source_static() -> str:
           "the reader window exposes prev/next controls")
 
     # --- v1.2.0: new conversation, archive dialog, session transcript ----
-    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.2\.1"', code) is not None,
-          "client version constant is 1.2.1 (crash-fix rebuild)")
+    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.3\.0"', code) is not None,
+          "client version constant is 1.3.0 (runtime OS adaptation release)")
     check("1.1.0" not in code and "1.1.0.0" not in resource_text,
           "no stale 1.1.0 version string remains")
     check("IDC_NEWCHAT" in code and "IDC_ARCHIVE" in code
@@ -656,8 +669,8 @@ def test_source_static() -> str:
           "worker results return to the UI thread through WM_APP messages")
     check("open_viewer" in code and "session_" in code and "chat_inbox_latest" in code,
           "查看全文 prefers the continuous session transcript with a chat_*.txt fallback")
-    check("1,2,1,0" in resource_text and "1.2.1.0" in resource_text,
-          "client/dsh98.rc carries version 1.2.1.0")
+    check("1,3,0,0" in resource_text and "1.3.0.0" in resource_text,
+          "client/dsh98.rc carries version 1.3.0.0")
 
     # --- v1.2.1: thread-safe CRT heap and minimised layout guards --------
     check("_imthread" in code and "g_crt_mt_startup" in code,
@@ -666,6 +679,74 @@ def test_source_static() -> str:
           "WM_SIZE ignores SIZE_MINIMIZED for the main window and the pager")
     check("CreateThread" in code and "&thread_id" in code,
           "worker thread still created with a valid lpThreadId (Win98 rule)")
+
+    # --- v1.3.0: runtime OS adaptation, streaming download, 2 new caps ----
+    check("detect_runtime_os" in code and "GetVersion()" in code
+          and "g_is_nt_2k_plus" in code and '"nt5"' in text and '"win9x"' in text,
+          "client detects win9x vs nt5 at startup with GetVersion()")
+    check(re.search(r"#define\s+DSH98_REPLY_SPILL_WIN9X\s+3000", code) is not None
+          and re.search(r"#define\s+DSH98_REPLY_SPILL_NT5\s+16000", code) is not None
+          and "reply_spill_limit" in code,
+          "reply preview/spill limit adapts 3,000 (win9x) / 16,000 (nt5) bytes")
+    check(re.search(r"#define\s+DSH98_EDIT_LIMIT_WIN9X\s+0x0000FFFF", code) is not None
+          and re.search(r"#define\s+DSH98_EDIT_LIMIT_NT5\s+0x00100000", code) is not None
+          and "edit_limit_bytes" in code,
+          "EM_SETLIMITTEXT adapts 64 KB (win9x) / 1 MB (nt5)")
+    check(re.search(r"#define\s+DSH98_TASK_HISTORY_WIN9X\s+100", code) is not None
+          and re.search(r"#define\s+DSH98_TASK_HISTORY_NT5\s+200", code) is not None
+          and "task_history_limit" in code,
+          "task history list limit doubles on nt5")
+    check("os_tier" in text and "runtime_mode" in text
+          and code.count("g_os_tier") >= 6,
+          "startup log, /register payload and sys.info snapshot report os_tier")
+    check(re.search(r"#define\s+DSH98_DOWNLOAD_BUF\s+8192", code) is not None
+          and re.search(r"#define\s+DSH98_DOWNLOAD_CHUNK\s+262144L", code) is not None,
+          "download uses an 8 KB receive buffer and 256 KB ranged chunks")
+    check("dl_stream_request" in code and "crc32_update" in code
+          and "sha256_update" in code and 'fopen(part, "ab")' in code,
+          "download streams to .part while updating CRC32/SHA-256 incrementally")
+    check("X-Chunk-CRC32" in code and "X-Content-Size" in code
+          and "X-Chunk-Offset" in code and "task_id=%s" in text,
+          "ranged download validates per-chunk CRC and task-id addressing")
+    check(".part" in text and "MoveFileA" in code,
+          "download completes through .part + MoveFileA atomic rename")
+    check("proc.list" in text and "diag.logs" in text
+          and '\\"proc.list\\"' in text and '\\"diag.logs\\"' in text,
+          "the client advertises exactly the two new read-only capabilities")
+    check("CreateToolhelp32Snapshot" in code and "Process32First" in code
+          and "Process32Next" in code and "EnumWindows" in code,
+          "proc.list enumerates processes and main window titles via ToolHelp32")
+    check("OpenEventLogA" in text and "ReadEventLogA" in text
+          and "GetProcAddress" in code and "BOOTLOG.TXT" in text
+          and "FAULTLOG.TXT" in text,
+          "diag.logs uses dynamically resolved event log APIs and win9x BOOTLOG/FAULTLOG")
+    check("LoadLibraryA" in code and "advapi32.dll" in text,
+          "NT-only event log imports are resolved at run time for Win98 safety")
+    check("shell32" not in code and "WinExec" not in code and "system(" not in code,
+          "v1.3.0 troubleshooting capabilities add no free-form shell execution")
+
+    # --- v1.3.0 audit reject fixes (B1/B2/B3/M1/M4/M5) --------------------
+    check("dl_consume_body" in code and "body_in_headers" in code
+          and "headers[DSH98_DOWNLOAD_BUF]" in code,
+          "B1: coalesced response header/body bytes are split and written as body")
+    check("CREATE_NO_WINDOW" in code and "creation_flags" in code
+          and "runtime_is_nt5() ? CREATE_NO_WINDOW : 0" in code,
+          "B2: NT5 COMSPEC children use CREATE_NO_WINDOW (Win9x keeps SW_HIDE only)")
+    check("Win9x 仅报告本机 IP" in text
+          and code.count('run_comspec_command("ipconfig') == 1,
+          "B2: win9x diag.logs never launches ipconfig (only Win2K/XP does)")
+    check("read_calls >= 64" in code and "8000UL" in code and "read_calls++" in code,
+          "B3: event-log reads are capped at 64 calls and 8,000 ms")
+    check("written_kb" in code and "total_kb" in code
+          and "written * 100L" not in code,
+          "M1: progress percent divides before multiplying (22-25 MiB safe)")
+    check("proc_row_set_name" in code and "gbk_chunk_length" in code
+          and '\\"pid\\":%ld' in text,
+          "M4/M5: proc.list extracts the basename with GBK-safe truncation and signed PID")
+    check("bounded_strlen" in code and "source_limit" in code and "string_limit" in code,
+          "M7: event-log strings are bounded by record->Length")
+    check("truncated = 1" in code and '\\"truncated\\":%d' in text,
+          "M4/M5: proc/diag output sets truncated before closing the JSON")
 
     # --- v1.2.0 demo/redaction mode --------------------------------------
     check("IDC_HIDE" in code and '"隐藏敏感信息"' in text and "BS_AUTOCHECKBOX" in code,
@@ -1923,10 +2004,14 @@ def test_end_to_end() -> None:
         device = next(d for d in devices if d["device_id"] == device_id)
         check(device["os"] == "Windows 98", "client reported its OS string as GBK")
         check(device["generation"] == "win98", "daemon mapped the device to the win98 generation")
-        check(len(device["caps"]) == 6 and "fs.push" not in device["caps"],
-              "client negotiated its 6 implemented capabilities")
+        check(len(device["caps"]) == 8 and "fs.push" not in device["caps"],
+              "client negotiated its 8 implemented capabilities")
         check("chat" in device["caps"] and "file.download" in device["caps"],
               "capabilities include chat and file.download")
+        check("proc.list" in device["caps"] and "diag.logs" in device["caps"],
+              "v1.3.0 read-only proc.list / diag.logs capabilities are negotiated")
+        check(device.get("os_tier") == "nt5",
+              "the client reported its runtime os_tier as nt5 on this Windows host")
 
         # baseline public endpoints untouched by the client
         status_code, headers, body = download(port, "/ping")
@@ -1937,6 +2022,14 @@ def test_end_to_end() -> None:
         payload = "你好 DSH-98 文件下发测试\n".encode("gbk") * 3
         staged = stage_share(manager, port, "hello.txt", payload)
         check(staged["size"] == len(payload), "daemon staged the download file")
+
+        # v1.3.0 B1 regression: a 900 KiB file spans four 256 KiB ranges and
+        # forces the first recv() to carry the 500-byte header plus body bytes
+        # in one TCP segment.  This is a real end-to-end transfer, not a regex.
+        chunked_payload = bytes((index * 37) % 256 for index in range(900 * 1024))
+        chunked_staged = stage_share(manager, port, "chunked.bin", chunked_payload)
+        check(chunked_staged["size"] == len(chunked_payload),
+              "daemon staged a 900 KiB file for the multi-chunk download")
 
         tasks: dict[str, str] = {}
 
@@ -1952,6 +2045,10 @@ def test_end_to_end() -> None:
         add("fs.read", {"path": "notes.txt"}, key="fs_read")
         add("chat", {"text": "任务测试：你好"}, key="chat_task")
         add("file.download", {"name": "hello.txt", "path": "inbox/hello.txt"}, key="download")
+        add("file.download", {"name": "chunked.bin", "path": "inbox/chunked.bin"},
+            key="download_chunked")
+        add("proc.list", {}, key="proc_list")
+        add("diag.logs", {}, key="diag_logs")
 
         # fs.push is outside this client's negotiated capability set; the
         # daemon must refuse to queue it rather than black-holing the task.
@@ -1984,7 +2081,7 @@ def test_end_to_end() -> None:
         check(sys_result.get("os") and sys_result.get("computer") is not None,
               "sys.info result carries OS and computer name")
         check(sys_result.get("proto") == 1, "sys.info result reports protocol version 1")
-        check(isinstance(sys_result.get("caps"), list) and len(sys_result["caps"]) == 6,
+        check(isinstance(sys_result.get("caps"), list) and len(sys_result["caps"]) == 8,
               "sys.info result echoes the negotiated capability set")
 
         # data precision: memory bytes -> MB, real build, >2 GB disk capacity
@@ -2064,6 +2161,45 @@ def test_end_to_end() -> None:
         check(inbox_file.is_file(), "download landed in the client inbox directory")
         check(inbox_file.read_bytes() == payload, "downloaded bytes are byte-identical")
         check(download_result.get("path") == "inbox/hello.txt", "download result records the inbox path")
+
+        # v1.3.0 B1: four ranged chunks (256+256+256+132 KiB) must survive
+        # header/body coalescing in the first recv() with exact bytes.
+        chunked_task = get_task(manager, port, tasks["download_chunked"])
+        check(chunked_task["status"] == "COMPLETED",
+              "a 900 KiB multi-chunk download reached COMPLETED")
+        chunked_result = chunked_task.get("result") or {}
+        check(chunked_result.get("verified") is True and
+              chunked_result.get("size") == len(chunked_payload),
+              "the multi-chunk download reports the exact 900 KiB size and verified=true")
+        chunked_inbox = CLIENT_INBOX / "chunked.bin"
+        check(chunked_inbox.is_file(), "the multi-chunk file landed in inbox\\")
+        check(chunked_inbox.read_bytes() == chunked_payload,
+              "all four ranges are byte-identical after header/body coalescing")
+        check(chunked_result.get("sha256") == hashlib.sha256(chunked_payload).hexdigest(),
+              "the multi-chunk download's SHA-256 matches the staged file")
+
+        proc_task = get_task(manager, port, tasks["proc_list"])
+        check(proc_task["status"] == "COMPLETED", "proc.list reached COMPLETED")
+        proc_result = proc_task.get("result") or {}
+        check(isinstance(proc_result.get("count"), int) and proc_result["count"] > 0,
+              "proc.list reports a positive process count")
+        check(isinstance(proc_result.get("processes"), list) and proc_result["processes"],
+              "proc.list returns process rows")
+        check(all("name" in row and "pid" in row and "title" in row
+                  for row in proc_result["processes"][:5]),
+              "proc.list rows carry name, pid and main window title")
+        check(int(proc_result.get("bytes") or 0) <= 4096,
+              "proc.list output is capped at 4 KB")
+
+        diag_task = get_task(manager, port, tasks["diag_logs"])
+        check(diag_task["status"] == "COMPLETED", "diag.logs reached COMPLETED")
+        diag_result = diag_task.get("result") or {}
+        check(isinstance(diag_result.get("events"), list),
+              "diag.logs returns an events list")
+        check(isinstance(diag_result.get("network"), str) and diag_result["network"].strip(),
+              "diag.logs includes local network configuration")
+        check(int(diag_result.get("bytes") or 0) <= 6400,
+              "diag.logs output is capped at 6 KB")
 
         push_task = get_task(manager, port, tasks.get("fs_push", "")) if "fs_push" in tasks else None
         check(push_task is None, "no fs.push task exists for a non-negotiated capability")

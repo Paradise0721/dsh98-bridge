@@ -13,6 +13,70 @@
 - Phase 4（Tkinter 纯视图）已通过：`dsh98_plugin/plugin_gui.py`，**75 项自动化检查 0 失败**（含真实 Tk 窗口、daemon/MCP 存活验证）。
 - **原生插件化交付已完成并通过结项验收**：`dsh98_native_plugin/` 安装到本机 Desktop profile（`application: applied`），三个原生工具在本会话直接可用；真实 Win98 设备（`4.10.2222` / Build 2222 / 535,719,936 字节内存 / inbox SHA-256+CRC32）实测通过；`POST /chat` 走 DSH 桌面账号模型（`deepseek-account` / `deepseek-flash`），**不再需要 `DEEPSEEK_API_KEY`**。Phase 5 的 headless 方案已被原生桥取代。
 - 完整验收细节：[ACCEPTANCE_PLUGIN_FINAL.md](ACCEPTANCE_PLUGIN_FINAL.md)、[ACCEPTANCE_PHASE3_4.md](ACCEPTANCE_PHASE3_4.md)。
+- **2026-12-12 v1.3.0 单二进制自适应 / 25 MiB 传输 / 只读排障（Maker 交付 → 独立复审 PASS → 已发版）**：
+  - `client/main.c`（GBK/C89）新增 `detect_runtime_os()`：`GetVersion()` 非 9x 且 NT
+    主版本 `>=5` → `g_is_nt_2k_plus=1` / `os_tier="nt5"`，否则 `"win9x"`（Win98 SE/Me
+    严格走原保底分支）。启动日志、`/pair`、`/register`、`sys.info`、`diag.snapshot`
+    均上报 `os_tier` 与运行模式（`Win98/9x 保底模式` / `Win2K/XP 增强模式`）。
+  - nt5 自适应：回复预览/落盘 3,000→16,000 字节；`EM_SETLIMITTEXT`
+    `0xFFFF`→`0x100000`；任务历史列表 100→200。Win98 保持 3,000 / 64 KB / 100。
+  - `file.download` 改为**流式接收**：固定 8,192 字节 `recv()` + 增量 CRC32/SHA-256
+    直写 `inbox\*.part`，不再按 `Content-Length` 一次性 `malloc`；大文件按 256 KB
+    `/dl?offset=...&len=262144`（或 `?task_id=...`）分块拉取，校验
+    `X-Chunk-CRC32`/`X-Content-SIZE`/整文件摘要后 `MoveFileA` 原子改名；顶部状态栏
+    实时显示 `正在接收: name (4.2/18.0 MB - 23%)`。任务终态后立即刷新
+    `(待处理任务 X)`，不等待下一次 `/poll`。
+  - `security.py`/`daemon.py`/`index.js`：设备显式 `os_tier=="nt5"` 时单文件上限
+    25 MiB（26,214,400 字节）、下载/轮询超时 180 s；win9x 或未上报严格 2 MiB。
+    `/dl` 支持 `offset`/`len`/`task_id` 并返回 `X-Chunk-CRC32` 等头（HTTP/1.0）；
+    `/ipc/share` 按设备 tier 放宽；新增 `/ipc/zipdir`，文件夹推送由 daemon 用
+    `zipfile(ZIP_DEFLATED)` 透明打包为 `.zip`；注入模型的设备上下文提示词动态
+    携带实际 2 MiB / 25 MiB 上限。
+  - 客户端能力集 **6 → 8**：新增只读 `proc.list`（ToolHelp32 + 主窗口标题，≤4 KB）
+    与 `diag.logs`（NT5 事件日志/网络配置，Win9x `BOOTLOG.TXT`/`FAULTLOG.TXT` + 仅本机 IP（不调用 ipconfig），
+    ≤6 KB）。事件日志 API 通过 `GetModuleHandleA`+`GetProcAddress` 动态解析，
+    **不静态导入**，避免 Win98 `advapi32.dll` 缺导出导致单二进制无法加载；全程
+    不弹控制台黑框、不执行自由 shell。
+  - 原生工具新增 `retro_processes`、`retro_diagnose`、`retro_session_context`；
+    `SessionStore` 保存每轮工具参数/结果摘要（单条 ≤300 字符），历史上下文附带
+    `[工具记录]`，系统提示词强制文件工具后总结文件名/用途且禁止空回复；
+    `plugin_gui.py` 新增「复制诊断提示词」按钮（纯视图，仅 IPC 数据）。
+  - 版本统一 **1.3.0**（根/兼容 manifest、`DAEMON_VERSION`、客户端、
+    `dsh98.rc` 1.3.0.0）。
+  - 自检：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；
+    `--mt-selftest` 输出 `hooks=1 heap=0`；回归 **Phase 1/2/3/4 = 286/51/412/165
+    （合计 914 项）0 失败**；测试套件含真实 900 KiB（4×256 KB 分块）下载断言，
+    另以 3 MiB/13 分块手工验证逐字节一致（SHA-256 校验通过）。
+  - **本阶段只实现代码与基础单测，未生成 `release/` 发行包**；等待独立审查官
+    与虚拟机压测 Agent 做真机极端压测与 `git diff` 审计。
+  - **结论（2026-12-12 复审后）**：首版被独立审计 **REJECT**（B1-B3 + M1-M7），
+    修复后复审 **PASS**，Win98 SE + Windows XP SP3 双真机全项通过，
+    `v1.3.0` 发行资产已生成，详见本文件第 0 节第 10 条与
+    [RELEASE_READINESS.md](RELEASE_READINESS.md)。
+- **2026-12-12 v1.3.0 审查打回修复（B1-B3 / M1-M7，已完成）**：
+  - **B1**：`dl_stream_request` 修复首包 header+body 合包误判。`headers` 扩到
+    `DSH98_DOWNLOAD_BUF`，找到 `\r\n\r\n` 后把头部缓冲内 body 段与本次 `recv()`
+    剩余字节一并经 `dl_consume_body()` 写入 `.part` 并更新 CRC32/SHA-256；
+    解析头部时临时截断边界，避免 body 被当成 header。`test_phase3.py` 新增真实
+    网络 900 KiB（4×256 KB 分块）端到端下载断言。
+  - **B2**：`run_comspec_command` 使用 `creation_flags = runtime_is_nt5() ?
+    CREATE_NO_WINDOW : 0`（保留 `STARTF_USESHOWWINDOW + SW_HIDE`）；`diag.logs`
+    的 win9x 分支彻底移除 `ipconfig`，仅 `gethostbyname` + `BOOTLOG.TXT`/
+    `FAULTLOG.TXT`，避免 `WINOA386.MOD` DOS 窗口；`index.js` 描述同步。
+  - **B3**：`diag_read_nt5_events` 增加 64 次 `ReadEventLogA` / 8,000 ms 双硬上限，
+    内外层均检查；字符串读取以 `record->Length`/`StringOffset` 为边界。
+  - **M1**：进度百分比改为 KB 先除后乘（`written_kb * 100 / total_kb`），22–25 MiB
+    不再溢出。
+  - **M2**：`/ipc/tasks` 的 `file.download` 以 `share\` 实际字节数覆盖/补全
+    `payload.size` 后再按 tier 校验。
+  - **M3**：GUI 未上报 `os_tier` 时默认 win9x（不再用 generation=winxp 推断）。
+  - **M4/M5**：`proc.list` 对 Win9x 完整路径取 basename、GBK 双字节安全截断、
+    PID 用 `%ld`；`truncated`/`bytes` 在闭合 JSON 前定稿（`diag.logs` 同步）。
+  - **M6/M7**：`downloadBuffer` 超时按 tier（30 s / 180 s）；`/ipc/zipdir` 按
+    `device_id` 限制；新增 `/ipc/share/delete` 并在超限/入队失败时清理 `.zip`；
+    事件日志字符串越界读已加边界。
+  - 重编译 0 warnings / 0 errors，`--mt-selftest` 仍 `hooks=1 heap=0`；
+    回归 **Phase 1/2/3/4 = 286/51/412/165（合计 914 项）0 失败**。
 - **2026-12-09 实机体验修复（已构建/已验证）**：
   - `client/main.c` 的“运行日志”从 LISTBOX 改为只读多行 EDIT，样式严格为
     `WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL`
@@ -380,9 +444,10 @@
      open("client/main.c", "wb").write(open("main_u8.c", encoding="utf-8").read().encode("gbk", "strict"))
      ```
 
-7. **客户端能力集冻结为 6 项**
-   - `sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`。
+7. **客户端能力集冻结为 8 项（v1.3.0）**
+   - `sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs`。
    - **不声明 `fs.push`**：冻结的 HTTP 面只有 loopback `/ipc/share`，没有 client→host 上传通道；文件推送走 `retro_push_file → file.download → /dl`。
+   - `proc.list` / `diag.logs` 为纯只读排障能力，输出分别限制在 4 KB / 6 KB；NT 事件日志 API 必须动态解析。
    - host 侧对未声明能力排队任务会返回 `OP_NOT_CAPABLE`（这是正确行为，不要放宽）。
 
 ---
@@ -411,10 +476,10 @@
 │           ├── package.json           # DSH 配置型 bundle（历史 MCP 方案）
 │           └── cordis.patch.yml       # @deepseek-ai/dsh-mcp-client stdio
 ├── tests/                             # 自动化测试与验证桩
-│   ├── test_phase1.py                 # 241 项核心测试
+│   ├── test_phase1.py                 # 286 项核心测试
 │   ├── test_phase2.py                 # 51 项 MCP 测试
-│   ├── test_phase3.py                 # 373 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
-│   ├── test_phase4.py                 # 161 项纯视图验收（含脱敏与 Markdown 导出）
+│   ├── test_phase3.py                 # 412 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
+│   ├── test_phase4.py                 # 165 项纯视图验收（含脱敏与 Markdown 导出）
 │   ├── fake_win98_device.py           # Phase 2 测试用模拟设备
 │   └── verify_win98.c                 # GBK/C89 Win98 验证程序（build.bat verify 编译到 build\）
 ├── assets/                            # 图标与实机演示截图
@@ -455,8 +520,8 @@
 | `GET /health` | 无 | daemon 健康、pid、instance_id、端口、版本 |
 | `GET /ping` | 无 | 轻量探测，GBK JSON |
 | `GET /` | 无 | GBK HTML 状态页 |
-| `GET /dl` | 无 | GBK HTML 下载列表 |
-| `GET /dl/<file>` | 无 | 文件下发；`X-Content-SHA256` / `X-Content-CRC32` |
+| `GET /dl` | 无 | GBK HTML 下载列表；支持 `?task_id=&offset=&len=` 分块 |
+| `GET /dl/<file>` | 无 | 文件下发；`X-Content-SHA256`/`CRC32`/`SIZE` + `X-Chunk-CRC32`（v1.3.0） |
 | `POST /pair` | 配对码 | 6 位码换 token；每 IP 5 次/分钟失败限流 |
 | `POST /register` | Device Token | 更新 OS/PROTO/CAPS |
 | `POST /heartbeat` | Device Token | 心跳 + 任务计数 |
@@ -541,10 +606,12 @@ Win98 与 WinXP 共有：
 sys.info
 fs.list
 fs.read
-fs.push
+fs.push            # host 能力表可见；v1.3.0 客户端仍不声明
 file.download
 chat
 diag.snapshot
+proc.list          # v1.3.0 新增（ToolHelp32，只读）
+diag.logs          # v1.3.0 新增（事件日志 / BOOTLOG，只读）
 ```
 
 仅 WinXP：
@@ -554,9 +621,10 @@ screen.capture
 process.list
 ```
 
+- v1.3.0 客户端实际声明 8 项（不含 `fs.push`）。
 - `fs.push` 的 MVP 上限是 1 MiB。
 - `file.download` 强制目标路径为 `inbox/<name>`。
-- MCP 文件推送默认上限 2 MiB。
+- 文件推送默认上限 2 MiB；设备显式上报 `os_tier=="nt5"` 时放宽到 25 MiB，超时 180 s。
 - 不允许自由拼接 Shell；只接受能力表操作名。
 
 ### 3.6 安全契约
@@ -632,7 +700,13 @@ mcp__dsh98__retro_push_file
   - `dsh98_client.ini`：`host/port/udp_port/device_name/os_name/device_id/token`（token 明文，Win98 无 DPAPI；daemon 只存 SHA-256）；
   - `share\`：`fs.list` / `fs.read` 的暂存区；
   - `inbox\`：`file.download` 唯一写入位置（先写 `.part` 再 `MoveFileA`）。
-- 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot`（6 项，不含 `fs.push`）。
+- 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs`（v1.3.0 共 8 项，不含 `fs.push`）。
+- v1.3.0 运行时自适应：`detect_runtime_os()` 用 `GetVersion()` 判定 `win9x`/`nt5`；
+  nt5 下回复预览 16,000 字节、`EM_SETLIMITTEXT` 1 MB、任务历史 200 条，Win98 保持
+  3,000 / 64 KB / 100。`os_tier` 随 `/pair`、`/register`、`sys.info` 上报。
+- v1.3.0 下载：8,192 字节 `recv()` 流式写 `.part`，增量 CRC32/SHA-256；按 256 KB
+  `/dl?offset=&len=` 分块，校验 `X-Chunk-CRC32`/整文件摘要后 `MoveFileA`；状态栏
+  显示进度；任务终态后立即刷新待处理计数。
 - **多线程运行库（v1.2.1 起强制）**：v1.2.1 全仓版本统一（客户端 1.2.1 / rc
   1.2.1.0，daemon 与插件同为 1.2.1）。
   `CreateThread` 工作线程必须配 Watcom 多线程 CRT 初始化：`client/main.c` 通过
@@ -674,13 +748,18 @@ mcp__dsh98__retro_push_file
 - 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
   `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
   插入行 `id: dsh98-bridge`。
-- 版本：`1.2.1`（公开发行版；根 `package.json` 的 `license` 为 MIT）。
+- 版本：`1.3.0`（当前开发版；根 `package.json` 的 `license` 为 MIT）。
 - 环境变量（均可选）：
   - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
   - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
   - `DSH98_DATA_DIR`：daemon 数据目录（默认 `%LOCALAPPDATA%\DSH98`）。
-- 原生工具（`ctx.tools.register`）：`retro_status`、`retro_exec`、`retro_push_file`；
+- 原生工具（`ctx.tools.register`）：`retro_status`、`retro_exec`、`retro_push_file`，
+  v1.3.0 新增 `retro_processes`、`retro_diagnose`、`retro_session_context`；
   参数与 MCP 版本一致，但**不经过 MCP client**，直接走 daemon loopback IPC。
+- v1.3.0 推送策略：设备显式 `os_tier=="nt5"` → 25 MiB / 180 s；win9x 或未上报 →
+  2 MiB。文件夹源由 daemon `/ipc/zipdir` 以 `zipfile(ZIP_DEFLATED)` 打包后推送。
+  聊天桥返回 `tool_details`（≤300 字符/条），daemon 持久化并在下一轮历史注入
+  `[工具记录]`。
 - 命令：`/dsh98`（`status` / `code` / `gui`）；`gui` 与 `status` 行为见 README。
 - 左侧栏入口（Client 半边）：
   - `dsh.client`（`platform: web`、`immediately: true`、`inject: ["@deepseek-ai/dsh-client-ui-sidebar"]`）；
@@ -772,10 +851,10 @@ dsh --profile headless --json --permission-mode read-only --approval-policy neve
 ### 测试
 
 ```powershell
-python tests/test_phase1.py    # 112 checks, 0 failed
+python tests/test_phase1.py    # 286 checks, 0 failed
 python tests/test_phase2.py    #  51 checks, 0 failed
-python tests/test_phase3.py    # 214 checks, 0 failed
-python tests/test_phase4.py    #  75 checks, 0 failed
+python tests/test_phase3.py    # 412 checks, 0 failed
+python tests/test_phase4.py    # 165 checks, 0 failed
 cmd /c build.bat verify        # build/verify_win98.exe
 cmd /c build.bat selftest      # toolchain probe
 ```
@@ -854,6 +933,72 @@ retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", r
    - 部署：替换设备 `dsh98.exe`（保留 ini 与 `inbox\`）；发版后的 daemon/插件
      也是 1.2.1，重启 daemon 一次即可让 `/health` 显示 1.2.1。
 
+8. **v1.3.0 单二进制自适应 + 25 MiB 传输 + 只读排障（2026-12-12，Maker 交付）**：
+   - 客户端：`detect_runtime_os()`、nt5 阈值放宽、`proc.list`/`diag.logs`、
+     8 KB 流式下载 + 256 KB 分块 + 进度栏 + 任务计数即时刷新。
+   - 宿主：`security.py` 能力表/tier、`daemon.py` `/dl` 分块与 `/ipc/zipdir`、
+     `index.js` 动态 2/25 MiB 提示与 3 个新原生工具、`plugin_gui.py`
+     「复制诊断提示词」。
+   - 版本统一 **1.3.0**；`tests/test_phase1.py` 新增 25 MiB 分级、`/dl` 分块、
+     工具记忆与接线断言，`tests/test_phase3.py` 新增 `detect_runtime_os`、
+     流式下载、8 项能力与 `proc.list`/`diag.logs` 端到端断言。
+   - **未生成 `release/` 发行包**；等待独立审查官与虚拟机压测 Agent 验收。
+
+9. **v1.3.0 审查打回修复（2026-12-12，B1-B3 / M1-M7）**：
+   - 客户端：头体合包拆分、`CREATE_NO_WINDOW`、win9x 移除 `ipconfig`、事件日志
+     64 次 / 8 s 上限、进度百分比防溢出、`proc.list` basename/GBK/PID 规范化、
+     事件日志边界读。
+   - 宿主：`file.download` 以 share 实际大小二次校验、GUI 未上报 tier 默认 win9x、
+     `downloadBuffer` tier 超时、`/ipc/zipdir` 按设备限制、`/ipc/share/delete`
+     清理暂存文件。
+   - 新增真实 900 KiB（4 分块）下载回归；重编译 0 warnings / 0 errors；
+     回归 **Phase 1/2/3/4 = 286/51/412/165（914 项）0 失败**。
+   - **仍未生成 `release/` 发行包**，等待复审与 Win98 虚拟机复测。
+
+10. **v1.3.0 独立复审 + 双真机验收：PASS，正式发版（2026-12-12）**：
+    - 源码复核：B1（`headers[DSH98_DOWNLOAD_BUF]` + `dl_consume_body` 头体拆分）、
+      B2（`runtime_is_nt5() ? CREATE_NO_WINDOW : 0`；win9x 分支彻底移除 `ipconfig`）、
+      B3（64 次 / 8,000 ms 双上限 + `bounded_strlen`）、M1（KB 先除后乘 + <=100 夹取）、
+      M2（`/ipc/tasks` 以 share 实际大小二次校验）、M3（GUI/daemon/index.js 三端
+      默认 win9x）、M4/M5（basename + 有符号 PID + `bytes`/`truncated` 定稿）、
+      M6/M7（tier 超时、`/ipc/zipdir` 按设备限制、`/ipc/share/delete` 清理）全部核销。
+    - 构建与回归：`build.bat client` / `clienttest` **0 warnings / 0 errors**
+      （`client/dsh98.exe` = 127,488 B）；`--mt-selftest` = `hooks=1 heap=0`；
+      Phase 1/2/3/4 = **286/51/412/165 = 914 项，0 失败**。
+    - **Win98 SE 4.10.2222 真机**：`os_tier=win9x`、8 项能力；700 KB（3 分块）与
+      1.8 MiB（8 分块）下载均 `verified=true` 且 SHA-256 一致；2.5 MiB 被正确拦截；
+      `diag.logs` 6 次调用 0.43-0.49 s，期间 10 次进程采样 + 10 帧屏幕抓图
+      **`WINOA386.MOD` / `COMMAND.COM` 峰值均为 0（无任何 DOS 黑框）**；
+      195.7 s 混合压测 **80/80 完成、0 失败、0 崩溃**，含 20 轮最小化/还原。
+    - **Windows XP SP3 真机**：`os_tier=nt5`（日志 EDIT 1048576 B、预览 16000 B）；
+      **22 MiB 推送 2.0-2.14 s 完成**（约 88 个 256 KB 分块），回传文件
+      23,068,672 B 逐字节一致、SHA-256/CRC32 全等；进度栏实测
+      `(21.2/22.0 MB - 96%)` 无符号溢出；`diag.logs` 0.93-1.00 s，含真实
+      `ipconfig /all` 与 11 条事件日志记录，136 帧抓图黑区占比与基线相同（无黑框）；
+      `proc.list` 25 进程（basename + 正 PID）。
+    - **发行资产已生成**：`release/dsh98-client-win98-xp-v1.3.0.zip`
+      （74,734 B，SHA-256 `280a53b4…792709`）、
+      `release/dsh98-bridge-plugin-v1.3.0.zip`
+      （1,543,061 B，SHA-256 `0844d522…b30e9a`）、`release/SHA256SUMS.txt`
+      （含 `client/dsh98.exe` = 127,488 B / `cb216377…ec2665`）。
+      zip 完整性、条目清单、打包 manifest 版本与隐私扫描（0 命中）均已核验。
+    - 详见 [RELEASE_READINESS.md](RELEASE_READINESS.md)。
+
+11. **v1.3.0 双系统实机演示截图（2026-12-12）**：
+    - 用 VMware Workstation **带 GUI** 拉起 Win98 SE 与 Windows XP SP3（虚拟显卡
+      帧缓冲实时刷新），两台虚拟机均运行同一枚 127,488 字节的 v1.3.0 客户端，并开启
+      客户端内置「隐藏敏感信息」模式（IP / 设备 ID / 配对码在界面内遮蔽）。
+    - 新增三张实机截图（`vmrun captureScreen` 直出，未后期打码）：
+      - `assets/xp-v130-progress.png`：XP `os_tier=nt5` 增强模式下推送 22 MiB，顶部
+        状态栏 `正在接收: v130-demo-22MiB.bin (17.0/22.0 MB - 77%)`；
+      - `assets/win98-v130-diag.png`：Win98 `os_tier=win9x` 保底模式，任务记录含
+        `diag.logs` / `proc.list` + 两轮问答，主日志列出 8 项能力与内存/磁盘健康摘要；
+      - `assets/host-v130-companion.png`：脱敏的 Tkinter 管理视图，双设备在线
+        （win98/winxp）+「复制诊断提示词」按钮。
+    - `README.md` 中英双语新增 **v1.3.0 实机演示** 图文对照章节（v1.2.0 章节保留）。
+    - 说明：本次只更新仓库文档与 `assets/`，**未改动任何 C89/Python/JS 源码，也未重建
+      `release/` 发行 zip**；因此 zip 内的 README 暂不包含这三张新图（下次打包时一并纳入）。
+
 ### 后续可选（不阻塞交付）
 
 - 在 Win98 实机再走一遍完整 GUI 交互（`/dsh98` 命令、配对码输入、任务/日志面板）作为人工复测；
@@ -865,5 +1010,5 @@ retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", r
 - 修改 `dsh98_native_plugin/index.js` 后需重启 DSH 以加载新模块代际；仅改 Python/客户端不必重启插件。
 - 插件安装使用 `link:` 目录，仓库文件即生效；卸载插件不会删除 daemon 数据与已配对设备。
 - 不创建独立状态源；设备/任务状态只经 daemon。
-- 不放宽 `fs.push`：能力集冻结为 6 项，host 拒绝未声明能力是预期行为。
+- 不放宽 `fs.push`：客户端能力集为 8 项（v1.3.0 含 `proc.list` / `diag.logs`），host 拒绝未声明能力是预期行为。
 - 不把 `DEEPSEEK_API_KEY` 写进仓库或测试脚本；原生路径不再需要它。

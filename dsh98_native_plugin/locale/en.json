@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-98 bridge",
-    "description": "Native retro_status, retro_exec and retro_push_file tools for Win98/XP devices, with daemon management, a /dsh98 management entry and a chat bridge that uses your DSH account model."
+    "description": "Native retro_status, retro_exec, retro_push_file, retro_processes, retro_diagnose and retro_session_context tools for Win98/XP devices, with daemon management, tier-aware 25 MiB transfers, read-only diagnostics, a /dsh98 management entry and a chat bridge that uses your DSH account model."
   }
 }

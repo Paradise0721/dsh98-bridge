@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 import zlib
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,7 +63,7 @@ except ImportError:  # pragma: no cover - Windows
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-DAEMON_VERSION = "1.2.1"
+DAEMON_VERSION = "1.3.0"
 PROTO_VERSION = 1
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 8081
@@ -71,7 +72,10 @@ DISCOVERY_PREFIX = "DSH98_HOST|"
 BRIDGE_FILE_NAME = "dsh_bridge.json"
 BRIDGE_TOKEN_HEADER = "X-Bridge-Token"
 MAX_HTTP_BODY = 2 * 1024 * 1024
-MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+# v1.3.0: nt5 devices may stage/serve up to 25 MiB; everything else stays at
+# the 2 MiB safety ceiling.  /ipc/share picks the tier from ?device_id=.
+MAX_STAGE_BODY = sec.MAX_PUSH_BYTES_NT5
+MAX_DOWNLOAD_BYTES = sec.MAX_PUSH_BYTES_NT5
 MAX_TASK_TTL = 3600.0
 HTTP_HOST = "0.0.0.0"
 LOOPBACK = "127.0.0.1"
@@ -101,6 +105,60 @@ SESSION_HISTORY_CHARS = 16000       # ... and at most 16,000 characters
 SESSION_LIST_LIMIT = 30
 SESSION_TITLE_CHARS = 24
 SESSION_TITLE_MAX = 80
+TOOL_DETAIL_MAX = 300
+TOOL_DETAIL_FIELDS = (
+    "filename", "remote_name", "name", "bytes", "size", "status",
+    "queued", "verified", "task_id",
+)
+
+
+def summarize_tool_detail(item: Any) -> Optional[dict[str, str]]:
+    """Compress one bridge tool record to <=300 chars of context.
+
+    The history window only carries plain text, so the durable summary is what
+    keeps the model aware of which file was queued in an earlier turn.
+    """
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or item.get("tool") or "").strip()
+    if not name:
+        return None
+    args = item.get("args") if isinstance(item.get("args"), dict) else {}
+    result = item.get("result") if isinstance(item.get("result"), dict) else {}
+    parts: list[str] = []
+    for key in TOOL_DETAIL_FIELDS:
+        value: Any = None
+        if key in args:
+            value = args.get(key)
+        if value is None and key in result:
+            value = result.get(key)
+        if value is None and key in item:
+            value = item.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        parts.append(f"{key}={value}")
+    summary = f"{name}: {', '.join(parts)}" if parts else f"{name}: 已执行"
+    if len(summary) > TOOL_DETAIL_MAX:
+        summary = summary[: TOOL_DETAIL_MAX - 3] + "..."
+    return {"name": name, "summary": summary}
+
+
+def normalize_tool_details(tools: Optional[list[str]],
+                           tool_details: Any = None) -> list[dict[str, str]]:
+    """Validate bridge-provided details, synthesizing one per tool name."""
+    cleaned: list[dict[str, str]] = []
+    if isinstance(tool_details, list):
+        for item in tool_details[:24]:
+            summary = summarize_tool_detail(item)
+            if summary is not None:
+                cleaned.append(summary)
+    if not cleaned and tools:
+        for name in tools[:24]:
+            if isinstance(name, str) and name:
+                cleaned.append({"name": name[:64], "summary": f"{name[:64]}: 已执行"})
+    return cleaned
 
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -914,8 +972,14 @@ class SessionStore:
         assistant_text: str,
         *,
         tools: Optional[list[str]] = None,
+        tool_details: Any = None,
     ) -> dict[str, Any]:
-        """Atomically persist one user/assistant pair plus the tool summary."""
+        """Atomically persist one user/assistant pair plus the tool summary.
+
+        ``tool_details`` keeps a <=300-character summary of what each tool
+        actually did (file name, byte count, queued/completed state) so the
+        next turn's history does not lose the thread after a tool call.
+        """
         if not valid_session_id(session_id):
             raise SessionError("SESSION_ID_INVALID", "session_id has an illegal format")
         with self._lock:
@@ -927,9 +991,11 @@ class SessionStore:
             now = self._now()
             stamp = self._iso(now)
             tool_names = [str(name) for name in (tools or []) if isinstance(name, str) and name]
+            details = normalize_tool_details(tool_names, tool_details)
             session["messages"].append({"role": "user", "text": user_text, "at": stamp, "tools": []})
             session["messages"].append({
-                "role": "assistant", "text": assistant_text, "at": self._iso(now), "tools": tool_names,
+                "role": "assistant", "text": assistant_text, "at": self._iso(now),
+                "tools": tool_names, "tool_details": details,
             })
             session["turn_count"] = int(session.get("turn_count") or 0) + 1
             session["updated_at"] = stamp
@@ -986,7 +1052,19 @@ class SessionStore:
             result: list[dict[str, str]] = []
             for user, assistant in selected:
                 result.append({"role": "user", "text": str(user["text"])})
-                result.append({"role": "assistant", "text": str(assistant["text"])})
+                history_text = str(assistant["text"])
+                details = assistant.get("tool_details")
+                if isinstance(details, list) and details:
+                    summaries = [
+                        str(item.get("summary"))
+                        for item in details
+                        if isinstance(item, dict) and item.get("summary")
+                    ]
+                    if summaries:
+                        history_text += "\n[工具记录] " + " | ".join(summaries[:6])
+                        if len(history_text) > 20000:
+                            history_text = history_text[:20000]
+                result.append({"role": "assistant", "text": history_text})
             return result
 
     def list_sessions(self, device_id: Optional[str] = None,
@@ -1077,6 +1155,11 @@ class SessionStore:
             tools = item.get("tools")
             if role == "assistant" and isinstance(tools, list) and tools:
                 lines.append("工具调用：" + ", ".join(str(name) for name in tools))
+            details = item.get("tool_details")
+            if role == "assistant" and isinstance(details, list):
+                for detail in details[:6]:
+                    if isinstance(detail, dict) and detail.get("summary"):
+                        lines.append("工具记录：" + str(detail["summary"]))
             lines.append("")
         return _normalize_crlf("\n".join(lines))
 
@@ -1143,6 +1226,9 @@ class Dsh98Daemon:
         )
         self.sessions = SessionStore(self.paths.sessions_dir)
         self.ipc_secret = ""
+        # v1.3.0: whole-file digest cache so a 256 KB ranged download does not
+        # re-hash a 25 MiB file on every chunk request.
+        self._digest_cache: dict[tuple[str, int, int], tuple[str, str]] = {}
         self._http_thread: Optional[threading.Thread] = None
         self._udp_thread: Optional[threading.Thread] = None
         self._sweeper_thread: Optional[threading.Thread] = None
@@ -1448,15 +1534,18 @@ class Dsh98Daemon:
         tools_raw = value.get("tools")
         tools = [str(name) for name in tools_raw if isinstance(name, str) and name] \
             if isinstance(tools_raw, list) else []
-        return {"reply": reply, "tools": tools}
+        details_raw = value.get("tool_details")
+        tool_details = normalize_tool_details(tools, details_raw)
+        return {"reply": reply, "tools": tools, "tool_details": tool_details}
 
     def chat_reply(self, text: str, *, session_id: Optional[str] = None,
                    device_id: Optional[str] = None,
                    device_snapshot: Optional[dict[str, Any]] = None,
-                   history: Optional[list[dict[str, str]]] = None) -> tuple[str, str, list[str]]:
+                   history: Optional[list[dict[str, str]]] = None
+                   ) -> tuple[str, str, list[str], list[dict[str, str]]]:
         backend = self.config.chat_backend.lower()
         if backend == "echo":
-            return f"ECHO: {text}", "echo", []
+            return f"ECHO: {text}", "echo", [], []
         if backend not in ("dsh", "native"):
             raise HttpError("CHAT_BACKEND_INVALID", f"unknown chat backend {backend!r}", http_status=500)
         # Native DSH plugin bridge first: it reuses the running Desktop account
@@ -1464,7 +1553,8 @@ class Dsh98Daemon:
         bridged = self._bridge_chat(text, session_id=session_id, device_id=device_id,
                                     device_snapshot=device_snapshot, history=history)
         if bridged is not None:
-            return str(bridged["reply"]), "dsh-native", list(bridged.get("tools") or [])
+            return (str(bridged["reply"]), "dsh-native", list(bridged.get("tools") or []),
+                    list(bridged.get("tool_details") or []))
         if backend == "native":
             raise HttpError(
                 "DSH_BRIDGE_UNAVAILABLE",
@@ -1483,7 +1573,7 @@ class Dsh98Daemon:
                 f"{exc.code}: {exc.message}",
                 http_status=504 if exc.code == "DSH_TIMEOUT" else 503,
             ) from exc
-        return answer.text, "dsh", []
+        return answer.text, "dsh", [], []
 
 
 # ---------------------------------------------------------------------------
@@ -1562,7 +1652,7 @@ def _make_handler(daemon: Dsh98Daemon):
             self._send_bytes(status, body, f"application/json; charset={enc}", headers=extra)
 
         # -- request helpers ----------------------------------------------
-        def _read_body(self) -> bytes:
+        def _read_body(self, max_length: int = MAX_HTTP_BODY) -> bytes:
             transfer = self.headers.get("Transfer-Encoding")
             if transfer and transfer.strip().lower() != "identity":
                 raise HttpError("CHUNKED_NOT_SUPPORTED", "Transfer-Encoding is not supported (HTTP/1.0 only)",
@@ -1576,8 +1666,8 @@ def _make_handler(daemon: Dsh98Daemon):
                 raise HttpError("CONTENT_LENGTH_INVALID", "Content-Length must be an integer", http_status=400) from None
             if length < 0:
                 raise HttpError("CONTENT_LENGTH_INVALID", "Content-Length must be non-negative", http_status=400)
-            if length > MAX_HTTP_BODY:
-                raise HttpError("BODY_TOO_LARGE", f"request body exceeds {MAX_HTTP_BODY} bytes", http_status=413)
+            if length > max_length:
+                raise HttpError("BODY_TOO_LARGE", f"request body exceeds {max_length} bytes", http_status=413)
             data = self.rfile.read(length)
             if len(data) != length:
                 raise HttpError("BODY_TRUNCATED", "request body ended early", http_status=400)
@@ -1746,6 +1836,7 @@ def _make_handler(daemon: Dsh98Daemon):
                 os_name=body.get("os"),
                 proto=body.get("proto", 1),
                 caps=body.get("caps"),
+                os_tier=body.get("os_tier"),
             )
             device = result.device
             manifest = sec.capability_manifest(device["generation"], device["proto"])
@@ -1768,6 +1859,7 @@ def _make_handler(daemon: Dsh98Daemon):
                 os_name=body.get("os"),
                 proto=body.get("proto"),
                 caps=body.get("caps"),
+                os_tier=body.get("os_tier"),
             )
             self._json(200, {
                 "ok": True,
@@ -1910,12 +2002,13 @@ def _make_handler(daemon: Dsh98Daemon):
             # receives it separately, while history is plain text with no
             # stale snapshots attached.
             history = daemon.sessions.history(session_id, device_id=device_id)
-            reply, backend, tools = daemon.chat_reply(
+            reply, backend, tools, tool_details = daemon.chat_reply(
                 text, session_id=session_id, device_id=device_id,
                 device_snapshot=device_snapshot, history=history,
             )
             session = daemon.sessions.append_turn(
                 device_id, session_id, text, reply, tools=tools,
+                tool_details=tool_details,
             )
             self._json(200, {
                 "ok": True,
@@ -1926,6 +2019,7 @@ def _make_handler(daemon: Dsh98Daemon):
                 "title": session.get("title") or "新对话",
                 "turn_count": int(session.get("turn_count") or 0),
                 "tool_calls": tools,
+                "tool_details": tool_details,
                 "server_time": sec.utc_iso(),
             })
 
@@ -1977,11 +2071,18 @@ def _make_handler(daemon: Dsh98Daemon):
                 name = query.get("name", [""])[0]
                 clean_name = sec.validate_inbox_name(name)
                 overwrite = query.get("overwrite", ["0"])[0].strip().lower() in ("1", "true", "yes")
-                body = self._read_body()
-                if len(body) > sec.MAX_MCP_PUSH_BYTES:
+                requested_device = query.get("device_id", [""])[0]
+                limit = sec.MAX_MCP_PUSH_BYTES
+                if requested_device:
+                    device = daemon.security.get_device(requested_device)
+                    if device is None:
+                        raise HttpError("DEVICE_UNKNOWN", "device not found", http_status=404)
+                    limit = sec.device_push_limit(device)
+                body = self._read_body(max_length=min(limit, MAX_STAGE_BODY))
+                if len(body) > limit:
                     raise HttpError(
                         "FILE_TOO_LARGE",
-                        f"file exceeds {sec.MAX_MCP_PUSH_BYTES} bytes",
+                        f"file exceeds the {limit}-byte limit for this device tier",
                         http_status=413,
                     )
                 target = sec.safe_join(daemon.paths.share_dir, clean_name)
@@ -1991,13 +2092,125 @@ def _make_handler(daemon: Dsh98Daemon):
                 sha = hashlib.sha256(body).hexdigest()
                 crc = zlib.crc32(body) & 0xFFFFFFFF
                 daemon.security.audit_event("file_staged", name=clean_name, size=len(body), sha256=sha,
-                                            overwrite=overwrite)
+                                            overwrite=overwrite, limit=limit)
                 self._json(200, {
                     "ok": True,
                     "name": clean_name,
                     "size": len(body),
                     "sha256": sha,
                     "crc32": f"{crc:08x}",
+                    "limit_bytes": limit,
+                    "download": "/dl/" + quote(clean_name),
+                }, encoding="utf-8")
+                return
+            if method == "POST" and path == "/ipc/share/delete":
+                body = self._json_body(encoding="utf-8")
+                name = body.get("name")
+                clean_name = sec.validate_inbox_name(name)
+                target = sec.safe_join(daemon.paths.share_dir, clean_name)
+                removed = False
+                if target.is_file() and not target.is_symlink():
+                    try:
+                        target.unlink()
+                        removed = True
+                    except OSError:
+                        removed = False
+                daemon.security.audit_event("file_removed", name=clean_name, removed=removed)
+                self._json(200, {"ok": True, "name": clean_name, "removed": removed},
+                           encoding="utf-8")
+                return
+            if method == "POST" and path == "/ipc/zipdir":
+                body = self._json_body(encoding="utf-8")
+                source = body.get("local_path")
+                if not isinstance(source, str) or not source.strip():
+                    raise HttpError("PATH_REQUIRED", "local_path is required", http_status=400)
+                root = Path(source).expanduser()
+                try:
+                    root = root.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    raise HttpError("PATH_NOT_FOUND", "local_path does not exist", http_status=404) from None
+                if not root.is_dir():
+                    raise HttpError("NOT_A_DIRECTORY", "local_path must be a folder", http_status=400)
+                if sec.is_sensitive_path(root):
+                    raise HttpError("PATH_SENSITIVE", "sensitive directories are read-only", http_status=403)
+                default_name = root.name + ".zip"
+                clean_name = sec.validate_inbox_name(body.get("name") or default_name)
+                overwrite = body.get("overwrite") is True
+                target = sec.safe_join(daemon.paths.share_dir, clean_name)
+                if str(target).startswith(str(root) + os.sep):
+                    raise HttpError("PATH_INVALID",
+                                    "cannot zip a folder into a file inside itself", http_status=400)
+                if target.exists() and (target.is_dir() or not overwrite):
+                    raise HttpError("SHARE_EXISTS", "a file with this name already exists", http_status=409)
+                requested_device = body.get("device_id")
+                limit = sec.MAX_PUSH_BYTES_NT5
+                if requested_device:
+                    device = daemon.security.get_device(str(requested_device))
+                    if device is None or device.get("revoked_at"):
+                        raise HttpError("DEVICE_UNKNOWN", "device not found or revoked", http_status=404)
+                    limit = sec.device_push_limit(device)
+                temp = target.with_name(f".{clean_name}.{secrets.token_hex(4)}.tmp")
+                entries = 0
+                total_bytes = 0
+                try:
+                    with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive:
+                        for current, dirs, names in os.walk(root):
+                            dirs[:] = [d for d in dirs if not d.startswith(".")]
+                            for entry_name in sorted(names):
+                                if entry_name.startswith("."):
+                                    continue
+                                full = Path(current) / entry_name
+                                if full.is_symlink() or not full.is_file():
+                                    continue
+                                relative = full.relative_to(root).as_posix()
+                                try:
+                                    size = full.stat().st_size
+                                except OSError:
+                                    continue
+                                total_bytes += size
+                                if total_bytes > 200 * 1024 * 1024 or entries >= 2000:
+                                    raise HttpError("DIRECTORY_TOO_LARGE",
+                                                    "folder exceeds the zip limit (200 MiB / 2000 files)",
+                                                    http_status=413)
+                                archive.write(full, arcname=relative)
+                                entries += 1
+                    if temp.stat().st_size > limit:
+                        raise HttpError(
+                            "FILE_TOO_LARGE",
+                            f"zipped folder is {temp.stat().st_size} bytes; maximum is {limit}",
+                            http_status=413,
+                        )
+                    os.replace(temp, target)
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
+                except HttpError:
+                    try:
+                        temp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                except (OSError, zipfile.BadZipFile) as exc:
+                    try:
+                        temp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise HttpError("ZIP_FAILED", f"folder could not be zipped: {exc}", http_status=500) from exc
+                data = target.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                crc = zlib.crc32(data) & 0xFFFFFFFF
+                daemon.security.audit_event("folder_zipped", name=clean_name, size=len(data),
+                                            entries=entries, sha256=sha)
+                self._json(200, {
+                    "ok": True,
+                    "name": clean_name,
+                    "size": len(data),
+                    "sha256": sha,
+                    "crc32": f"{crc:08x}",
+                    "entries": entries,
+                    "source_bytes": total_bytes,
+                    "zipped": True,
                     "download": "/dl/" + quote(clean_name),
                 }, encoding="utf-8")
                 return
@@ -2013,6 +2226,24 @@ def _make_handler(daemon: Dsh98Daemon):
                 device = daemon.security.get_device(device_id)
                 if not device or device.get("revoked_at"):
                     raise HttpError("DEVICE_UNKNOWN", "device not found or revoked", http_status=404)
+                if kind == "file.download":
+                    if not isinstance(payload, dict):
+                        raise HttpError("PARAMS_INVALID", "payload must be an object", http_status=400)
+                    payload = dict(payload)
+                    name = payload.get("name")
+                    if not isinstance(name, str) or not name:
+                        raise HttpError("NAME_INVALID", "file.download requires a name", http_status=400)
+                    target = sec.safe_join(daemon.paths.share_dir, name)
+                    if not target.is_file():
+                        raise HttpError("FILE_NOT_FOUND", "staged file not found", http_status=404)
+                    # The size field is optional on the IPC surface; the real
+                    # staged byte count is authoritative so a caller cannot
+                    # bypass the win9x 2 MiB limit by omitting/misstating it.
+                    try:
+                        actual_size = int(target.stat().st_size)
+                    except OSError:
+                        raise HttpError("FILE_NOT_FOUND", "staged file not found", http_status=404) from None
+                    payload["size"] = actual_size
                 sec.validate_operation(device, kind, payload)
                 task = daemon.tasks.enqueue(
                     device_id, kind, payload,
@@ -2132,19 +2363,44 @@ def _make_handler(daemon: Dsh98Daemon):
             self._html(200, page)
 
         def _handle_download(self, method: str) -> None:
-            path = unquote(urlsplit(self.path).path)
-            query = parse_qs(urlsplit(self.path).query)
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            query = parse_qs(parts.query)
+            offset: Optional[int] = None
+            length: Optional[int] = None
+            if "offset" in query:
+                try:
+                    offset = int(query["offset"][0])
+                except (TypeError, ValueError):
+                    raise HttpError("RANGE_INVALID", "offset must be an integer", http_status=400) from None
+            if "len" in query:
+                try:
+                    length = int(query["len"][0])
+                except (TypeError, ValueError):
+                    raise HttpError("RANGE_INVALID", "len must be an integer", http_status=400) from None
+            task_id = query.get("task_id", [""])[0]
             if path in ("/dl", "/dl/"):
-                rel = query.get("file", [""])[0]
-                if not rel:
-                    self._dl_listing()
-                    return
+                if task_id:
+                    # The v1.3.0 client can address a staged file by task id;
+                    # only file.download tasks may resolve a share name.
+                    task = daemon.tasks.get(task_id)
+                    if task is None or task.get("kind") != "file.download":
+                        raise HttpError("FILE_NOT_FOUND", "download task not found", http_status=404)
+                    payload = task.get("payload") if isinstance(task.get("payload"), dict) else {}
+                    rel = str(payload.get("name") or "")
+                    if not rel:
+                        raise HttpError("FILE_NOT_FOUND", "download task has no file name", http_status=404)
+                else:
+                    rel = query.get("file", [""])[0]
+                    if not rel:
+                        self._dl_listing()
+                        return
             else:
                 rel = path[len("/dl/"):]
             if not rel:
                 self._dl_listing()
                 return
-            self._dl_file(rel)
+            self._dl_file(rel, offset=offset, length=length)
 
         def _share_files(self) -> list[tuple[str, Path, int]]:
             root = daemon.paths.share_dir
@@ -2185,7 +2441,36 @@ def _make_handler(daemon: Dsh98Daemon):
             )
             self._html(200, body)
 
-        def _dl_file(self, rel: str) -> None:
+        def _dl_digests(self, target: Path, size: int) -> tuple[str, str]:
+            """Whole-file SHA-256/CRC32, cached per (path, mtime, size)."""
+            try:
+                stat = target.stat()
+            except OSError:
+                raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404) from None
+            key = (str(target), int(stat.st_mtime_ns), int(stat.st_size))
+            cached = daemon._digest_cache.get(key)
+            if cached is not None:
+                return cached
+            digest = hashlib.sha256()
+            crc = 0
+            try:
+                with target.open("rb") as handle:
+                    while True:
+                        block = handle.read(1024 * 1024)
+                        if not block:
+                            break
+                        digest.update(block)
+                        crc = zlib.crc32(block, crc)
+            except OSError:
+                raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404) from None
+            value = (digest.hexdigest(), f"{crc & 0xFFFFFFFF:08x}")
+            if len(daemon._digest_cache) > 32:
+                daemon._digest_cache.clear()
+            daemon._digest_cache[key] = value
+            return value
+
+        def _dl_file(self, rel: str, *, offset: Optional[int] = None,
+                     length: Optional[int] = None) -> None:
             target = sec.safe_join(daemon.paths.share_dir, rel)
             if target.is_symlink() or not target.is_file():
                 raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404)
@@ -2194,17 +2479,33 @@ def _make_handler(daemon: Dsh98Daemon):
             except OSError:
                 raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404) from None
             if size > MAX_DOWNLOAD_BYTES:
-                raise HttpError("FILE_TOO_LARGE", "file is too large for the MVP download channel", http_status=413)
+                raise HttpError("FILE_TOO_LARGE", "file is too large for the download channel", http_status=413)
+            sha, crc = self._dl_digests(target, size)
+            start = 0 if offset is None else offset
+            if start < 0 or start > size:
+                raise HttpError("RANGE_INVALID", "offset is outside the file", http_status=416)
+            if length is None or length <= 0:
+                wanted = size - start
+                if wanted > MAX_DOWNLOAD_BYTES:
+                    wanted = MAX_DOWNLOAD_BYTES
+            else:
+                wanted = min(length, size - start, MAX_DOWNLOAD_BYTES)
             try:
-                data = target.read_bytes()
+                with target.open("rb") as handle:
+                    handle.seek(start)
+                    data = handle.read(wanted)
             except OSError:
                 raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404) from None
-            sha = hashlib.sha256(data).hexdigest()
-            crc = zlib.crc32(data) & 0xFFFFFFFF
+            chunk_crc = zlib.crc32(data) & 0xFFFFFFFF
             fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", target.name) or "download.bin"
             headers = {
                 "X-Content-SHA256": sha,
-                "X-Content-CRC32": f"{crc:08x}",
+                "X-Content-CRC32": crc,
+                "X-Content-Size": str(size),
+                "X-Chunk-Offset": str(start),
+                "X-Chunk-Length": str(len(data)),
+                "X-Chunk-CRC32": f"{chunk_crc:08x}",
+                "Accept-Ranges": "bytes",
                 "Content-Disposition": f'attachment; filename="{fallback}"',
             }
             self._send_bytes(200, data, "application/octet-stream", headers=headers)

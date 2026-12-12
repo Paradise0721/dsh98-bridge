@@ -44,10 +44,18 @@ MAX_DEVICE_NAME = 64
 MAX_OS_NAME = 64
 MAX_CHAT_CHARS = 32768
 MAX_PUSH_BYTES = 1024 * 1024         # MVP: small files only
-MAX_MCP_PUSH_BYTES = 2 * 1024 * 1024  # Phase 2 retro_push_file default ceiling
+MAX_MCP_PUSH_BYTES = 2 * 1024 * 1024  # default ceiling (win9x / unknown tier)
+# v1.3.0: a device that reports the nt5 tier (Windows 2000/XP) may receive up
+# to 25 MiB through retro_push_file / retro_download_to_device.
+MAX_PUSH_BYTES_NT5 = 25 * 1024 * 1024  # 26,214,400 bytes
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_PATH_CHARS = 240
 SUPPORTED_PROTOCOLS = frozenset({1})
+
+# Runtime OS tiers reported by the v1.3.0 client's detect_runtime_os().
+OS_TIER_WIN9X = "win9x"
+OS_TIER_NT5 = "nt5"
+OS_TIERS = frozenset({OS_TIER_WIN9X, OS_TIER_NT5})
 
 SENSITIVE_INBOX_NAMES = frozenset({
     "autoexec.bat", "config.sys", "win.ini", "system.ini", "boot.ini",
@@ -164,10 +172,47 @@ def normalize_generation(os_name: Any) -> str:
         return GENERATION_WIN98
     if "xp" in compact:
         return GENERATION_WINXP
+    # Windows 2000 is NT 5.0 and belongs to the same enhanced tier as XP; the
+    # client reports it by name, so accept it instead of rejecting the pairing.
+    if "2000" in compact:
+        return GENERATION_WINXP
     raise CapabilityError(
         f"unsupported OS generation {os_name!r}; expected Win98 or WinXP",
         code="OS_UNSUPPORTED",
     )
+
+
+def normalize_os_tier(os_tier: Any) -> str:
+    """Coerce a client-reported runtime tier; unknown/absent means win9x.
+
+    The conservative default is deliberate: only a device that explicitly
+    reports ``nt5`` is allowed past the 2 MiB push ceiling, so an old client
+    without the field can never be mistaken for an enhanced-tier machine.
+    """
+    if isinstance(os_tier, str):
+        compact = os_tier.strip().lower()
+        if compact in ("nt5", "win2k", "win2000", "nt"):
+            return OS_TIER_NT5
+        if compact in ("win9x", "win98", "win95", "winme", "9x"):
+            return OS_TIER_WIN9X
+    return OS_TIER_WIN9X
+
+
+def device_os_tier(device: Mapping[str, Any]) -> str:
+    """Resolved tier for a stored device record (missing field -> win9x)."""
+    if not isinstance(device, Mapping):
+        return OS_TIER_WIN9X
+    return normalize_os_tier(device.get("os_tier"))
+
+
+def device_push_limit(device: Mapping[str, Any]) -> int:
+    """Per-device single-file ceiling: 25 MiB for nt5, 2 MiB otherwise."""
+    return MAX_PUSH_BYTES_NT5 if device_os_tier(device) == OS_TIER_NT5 else MAX_MCP_PUSH_BYTES
+
+
+def device_push_timeout(device: Mapping[str, Any]) -> float:
+    """Transfer/poll budget: 180 s for nt5, the historical value otherwise."""
+    return 180.0 if device_os_tier(device) == OS_TIER_NT5 else 60.0
 
 
 @dataclass(frozen=True)
@@ -228,6 +273,14 @@ _CAPABILITY_LIST: tuple[Capability, ...] = (
     Capability(
         "diag.snapshot", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1, {},
         "Request a structured diagnostic snapshot.",
+    ),
+    Capability(
+        "proc.list", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1, {},
+        "List running processes (name, PID, main window title); read-only.",
+    ),
+    Capability(
+        "diag.logs", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1, {},
+        "Collect read-only OS troubleshooting logs (event log on NT5, BOOTLOG/FAULTLOG on win9x).",
     ),
     Capability(
         "screen.capture", frozenset({GENERATION_WINXP}), 1,
@@ -369,7 +422,16 @@ def validate_operation(device: Mapping[str, Any], operation: str, params: Any) -
         overwrite = params.get("overwrite")
         if overwrite is not None and not isinstance(overwrite, bool):
             raise ParameterError("overwrite must be a boolean", code="OVERWRITE_INVALID")
-    elif operation in ("sys.info", "diag.snapshot", "process.list"):
+        size = params.get("size")
+        if size is not None:
+            limit = device_push_limit(device)
+            if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= limit:
+                raise ParameterError(
+                    f"size must be 0..{limit} for this device tier (os_tier={device_os_tier(device)})",
+                    code="SIZE_INVALID",
+                )
+    elif operation in ("sys.info", "diag.snapshot", "process.list",
+                       "proc.list", "diag.logs"):
         pass
     else:
         raise ParameterError(f"unknown operation {operation!r}", code="OP_UNKNOWN")
@@ -553,6 +615,7 @@ def _public_device(device: Mapping[str, Any]) -> dict[str, Any]:
         "name": device["name"],
         "os": device["os"],
         "generation": device["generation"],
+        "os_tier": device_os_tier(device),
         "proto": device["proto"],
         "caps": list(device["caps"]),
         "created_at": device["created_at"],
@@ -712,6 +775,7 @@ class SecurityManager:
         os_name: Any,
         proto: Any,
         caps: Any,
+        os_tier: Any = None,
     ) -> PairResult:
         with self._lock:
             self._check_rate_limit(ip)
@@ -752,6 +816,7 @@ class SecurityManager:
             if proto_int not in SUPPORTED_PROTOCOLS:
                 raise CapabilityError("proto must be 1", code="PROTO_UNSUPPORTED", http_status=426)
             clean_caps = validate_capabilities(generation, proto_int, caps)
+            clean_tier = normalize_os_tier(os_tier)
 
             token = secrets.token_hex(DEVICE_TOKEN_BYTES)
             token_hash = hash_device_token(token)
@@ -762,6 +827,7 @@ class SecurityManager:
                 "name": clean_name,
                 "os": clean_os,
                 "generation": generation,
+                "os_tier": clean_tier,
                 "proto": proto_int,
                 "caps": clean_caps,
                 "token_hash": token_hash,
@@ -831,14 +897,17 @@ class SecurityManager:
         os_name: Any = None,
         proto: Any = None,
         caps: Any = None,
+        os_tier: Any = None,
     ) -> dict[str, Any]:
-        """Update a paired device's OS / PROTO / CAPS declaration."""
+        """Update a paired device's OS / PROTO / CAPS / tier declaration."""
         with self._lock:
             device = self._state["devices"].get(device_id)
             if not device or device.get("revoked_at"):
                 raise AuthenticationError("device not found or revoked", code="DEVICE_UNKNOWN", http_status=401)
             if name is not None:
                 device["name"] = validate_device_name(name)
+            if os_tier is not None:
+                device["os_tier"] = normalize_os_tier(os_tier)
             if os_name is not None or proto is not None or caps is not None:
                 clean_os = validate_os_name(os_name) if os_name is not None else device["os"]
                 generation = normalize_generation(clean_os)
