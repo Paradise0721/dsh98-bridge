@@ -18,6 +18,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
@@ -254,7 +255,7 @@ const SENSITIVE_NAMES = new Set([
   'hiberfil.sys', 'swapfile.sys', 'desktop.ini',
 ])
 const RESERVED_NAMES = new Set([
-  'con', 'prn', 'aux', 'nul',
+  'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
   'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
   'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
 ])
@@ -356,14 +357,14 @@ const STATUS_TOOL = {
 const EXEC_TOOL = {
   name: 'retro_exec',
   description:
-    'Dispatch one audited DSH-98 capability operation to a Win98/XP device and wait for a terminal state. Allowed operations: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, fs.push, file.download, chat. Free-form shell commands are rejected by the daemon.',
+    'Dispatch one audited DSH-98 capability operation to a Win98/XP device and wait for a terminal state. Allowed operations: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, screen.capture, fs.push, file.download, chat. Free-form shell commands are rejected by the daemon.',
   parameters: {
     type: 'object',
     properties: {
       device_id: { type: 'string', description: 'Registered device id, e.g. dev-...' },
       operation: {
         type: 'string',
-        description: 'Capability name: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, fs.push, file.download, chat.',
+        description: 'Capability name: sys.info, diag.snapshot, fs.list, fs.read, proc.list, diag.logs, screen.capture, fs.push, file.download, chat.',
       },
       args: { type: 'object', additionalProperties: true, description: 'Operation arguments (e.g. {path} for fs.list/fs.read).' },
       timeout: { type: 'number', minimum: 1, maximum: 120, description: 'Seconds to wait before cancelling the task (default 15).' },
@@ -555,6 +556,645 @@ const PUSH_TOOL = {
   },
 }
 
+/* ------------------------------------------------------------------ */
+/* v1.4.0 controlled device -> host pull (fs.pull)                    */
+/* ------------------------------------------------------------------ */
+const SENSITIVE_LOCAL_NAMES = new Set([
+  'ipc.secret', 'security.json', 'dsh_bridge.json',
+])
+
+/** Canonicalise a path even when its leaf does not exist yet.
+ *
+ * Every existing ancestor is resolved through fs.realpathSync (which
+ * follows junctions/symlinks and normalises 8.3 names on Windows), then the
+ * missing tail is appended.  This defeats case-only and symlink aliases that
+ * would otherwise slip past a lexical path comparison. */
+function canonicalizeLocalPath(target) {
+  const absolute = path.resolve(String(target))
+  let current = absolute
+  const tail = []
+  for (;;) {
+    try {
+      const real = typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current)
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real
+    } catch {
+      const parent = path.dirname(current)
+      if (parent === current) return absolute
+      tail.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+function localPathKey(value) {
+  const normalized = path.normalize(value)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function localPathInside(child, root) {
+  const childKey = localPathKey(child)
+  const rootKey = localPathKey(root)
+  if (childKey === rootKey) return true
+  const prefix = rootKey.endsWith(path.sep) ? rootKey : rootKey + path.sep
+  return childKey.startsWith(prefix)
+}
+
+function localDestProtectedRoots() {
+  const roots = []
+  roots.push(DATA_DIR, REPO_ROOT)
+  if (process.platform === 'win32') {
+    const sysroot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+    roots.push(sysroot, 'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData')
+    for (const name of ['ProgramFiles', 'ProgramFiles(x86)', 'ProgramData']) {
+      const value = process.env[name]
+      if (value) roots.push(value)
+    }
+    try {
+      roots.push(path.join(os.homedir(), '.ssh'))
+    } catch {
+      /* homedir unavailable */
+    }
+    try {
+      roots.push(path.join(os.homedir(), '.dsh'))
+    } catch {
+      /* homedir unavailable */
+    }
+    if (process.env.DSH_HOME) roots.push(process.env.DSH_HOME)
+    if (process.env.LOCALAPPDATA) {
+      roots.push(
+        path.join(process.env.LOCALAPPDATA, 'DSH98'),
+        path.join(process.env.LOCALAPPDATA, 'DeepSeek Harness'),
+        path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'),
+      )
+    }
+    if (process.env.APPDATA) {
+      roots.push(
+        path.join(process.env.APPDATA, 'DSH98'),
+        path.join(process.env.APPDATA, 'DeepSeek Harness'),
+      )
+    }
+    if (process.env.USERPROFILE) roots.push(path.join(process.env.USERPROFILE, '.dsh'))
+  } else {
+    roots.push('/etc', '/usr', '/bin', '/sbin', '/boot', '/dev', '/proc', '/sys', '/var', '/root')
+    try {
+      roots.push(path.join(os.homedir(), '.ssh'), path.join(os.homedir(), '.config'))
+    } catch {
+      /* homedir unavailable */
+    }
+  }
+  return roots
+}
+
+function isSensitiveLocalPath(target) {
+  const lexical = path.resolve(String(target))
+  const canonical = canonicalizeLocalPath(lexical)
+  const basename = path.basename(lexical).toLowerCase()
+  if (SENSITIVE_LOCAL_NAMES.has(basename)) return true
+  const roots = localDestProtectedRoots()
+  for (const root of roots) {
+    if (!root) continue
+    let lexicalRoot
+    let canonicalRoot
+    try {
+      lexicalRoot = path.resolve(root)
+      canonicalRoot = canonicalizeLocalPath(root)
+    } catch {
+      continue
+    }
+    if (localPathInside(lexical, lexicalRoot)
+        || localPathInside(lexical, canonicalRoot)
+        || localPathInside(canonical, lexicalRoot)
+        || localPathInside(canonical, canonicalRoot)) return true
+  }
+  return false
+}
+
+/** Validate an explicit retro_pull_file local_dest.
+ *
+ * Rejects the daemon data directory, the plugin repository/source tree,
+ * DSH installation/config directories, Windows/POSIX system trees, and the
+ * three bridge secret files by name.  Both the lexical path and the
+ * realpath-resolved path are compared case-insensitively on Windows. */
+export function validateLocalDest(target) {
+  if (typeof target !== 'string' || target.trim() === '') {
+    throw new Error('local_dest must be a non-empty path string')
+  }
+  const text = target.trim()
+  if (text.length > 1024) throw new Error('local_dest is too long')
+  if (/\x00/.test(text)) throw new Error('local_dest contains an illegal character')
+  // Windows UNC and device-namespace paths must never be accepted as
+  // local_dest: \\server\share, //server/share, \\?\..., \\.\..., //?/...,
+  // //./... are all network/device aliases that can bypass a lexical check.
+  // Reject the raw input *and* the resolved form before any realpath work.
+  const rejectNamespace = (value) => {
+    const slashes = String(value).replace(/\//g, '\\')
+    if (slashes.startsWith('\\\\') || slashes.startsWith('\\?\\') || slashes.startsWith('\\.\\')) {
+      throw new Error('local_dest must be a local drive path; UNC/device namespace paths are rejected')
+    }
+  }
+  rejectNamespace(text)
+  const dest = path.resolve(text)
+  rejectNamespace(dest)
+  if (process.platform === 'win32' && !/^[A-Za-z]:\\/.test(dest.replace(/\//g, '\\'))) {
+    throw new Error('local_dest must be a local drive path such as C:\\... or D:\\...')
+  }
+  const canonical = canonicalizeLocalPath(dest)
+  if (SENSITIVE_LOCAL_NAMES.has(path.basename(dest).toLowerCase())
+      || SENSITIVE_LOCAL_NAMES.has(path.basename(canonical).toLowerCase())) {
+    throw new Error('local_dest must not overwrite bridge secret or state files')
+  }
+  if (isSensitiveLocalPath(dest) || isSensitiveLocalPath(canonical)) {
+    throw new Error('local_dest points into a protected directory (daemon data, repository, DSH install/config or a system directory)')
+  }
+  return dest
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.4.0 Milestone 2: controlled pulls attachment reading + BMP->PNG */
+/* ------------------------------------------------------------------ */
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const typeBuffer = Buffer.from(type, 'ascii')
+  const body = Buffer.concat([typeBuffer, data])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(parseInt(crc32(body), 16) >>> 0, 0)
+  return Buffer.concat([length, body, crc])
+}
+
+function bitfieldChannel(value, mask) {
+  const m = mask >>> 0
+  if (!m) return 0
+  let shift = 0
+  let temp = m
+  while ((temp & 1) === 0) {
+    temp >>>= 1
+    shift += 1
+  }
+  let bits = 0
+  while ((temp & 1) === 1) {
+    bits += 1
+    temp >>>= 1
+  }
+  if (bits === 0) return 0
+  const max = 2 ** bits - 1
+  const channel = ((value >>> 0) & m) >>> shift
+  return Math.round(channel * 255 / max)
+}
+
+/**
+ * Convert a standard uncompressed BMP (8/16/24/32-bit, bottom-up or top-down)
+ * into an 8-bit RGB PNG.  DSH's multimodal attachment path accepts PNG/JPEG/
+ * WebP/GIF only, so the Win98 client's BMP screenshot is transcoded here
+ * before its base64 bytes are admitted through ctx.attachments.
+ */
+export function bmpToPng(input) {
+  const bmp = Buffer.isBuffer(input) ? input : Buffer.from(input || [])
+  if (bmp.length < 54 || bmp[0] !== 0x42 || bmp[1] !== 0x4D) {
+    throw new Error('not a BMP file')
+  }
+  const pixelOffset = bmp.readUInt32LE(10)
+  const dibSize = bmp.readUInt32LE(14)
+  if (dibSize < 40) throw new Error('unsupported BMP header')
+  const width = bmp.readInt32LE(18)
+  const rawHeight = bmp.readInt32LE(22)
+  const bpp = bmp.readUInt16LE(28)
+  const compression = bmp.readUInt32LE(30)
+  if (width <= 0 || rawHeight === 0 || width > 20000 || Math.abs(rawHeight) > 20000) {
+    throw new Error('BMP dimensions are invalid')
+  }
+  if (![8, 16, 24, 32].includes(bpp)) throw new Error(`unsupported BMP bit depth ${bpp}`)
+  let redMask = 0
+  let greenMask = 0
+  let blueMask = 0
+  let bitfields = false
+  if (compression === 3) {
+    if (![16, 32].includes(bpp)) {
+      throw new Error('BI_BITFIELDS is only supported for 16/32-bit BMP')
+    }
+    bitfields = true
+    if (dibSize >= 52) {
+      if (bmp.length < 14 + 52) throw new Error('BMP bitfield header is truncated')
+      redMask = bmp.readUInt32LE(14 + 40)
+      greenMask = bmp.readUInt32LE(14 + 44)
+      blueMask = bmp.readUInt32LE(14 + 48)
+    } else {
+      const maskOffset = 14 + dibSize
+      if (maskOffset + 12 > bmp.length) {
+        throw new Error('BMP bitfield masks are truncated')
+      }
+      redMask = bmp.readUInt32LE(maskOffset)
+      greenMask = bmp.readUInt32LE(maskOffset + 4)
+      blueMask = bmp.readUInt32LE(maskOffset + 8)
+    }
+    if (!redMask || !greenMask || !blueMask) {
+      throw new Error('BMP bitfield masks are invalid')
+    }
+  } else if (compression !== 0) {
+    throw new Error('compressed BMP is not supported')
+  }
+  const height = Math.abs(rawHeight)
+  const topDown = rawHeight < 0
+  const rowStride = Math.floor((bpp * width + 31) / 32) * 4
+  if (pixelOffset + rowStride * height > bmp.length) {
+    throw new Error('BMP pixel data is truncated')
+  }
+  let palette = null
+  if (bpp === 8) {
+    const paletteOffset = 14 + dibSize
+    const declared = bmp.readUInt32LE(46)
+    const paletteCount = Math.max(1, Math.min(256, declared || 256))
+    if (paletteOffset + paletteCount * 4 > bmp.length) {
+      throw new Error('BMP palette is truncated')
+    }
+    palette = Buffer.alloc(paletteCount * 3)
+    for (let index = 0; index < paletteCount; index += 1) {
+      const base = paletteOffset + index * 4
+      palette[index * 3] = bmp[base + 2]
+      palette[index * 3 + 1] = bmp[base + 1]
+      palette[index * 3 + 2] = bmp[base]
+    }
+  }
+  const rgb = Buffer.alloc(width * height * 3)
+  for (let y = 0; y < height; y += 1) {
+    const sourceRow = topDown ? y : height - 1 - y
+    const rowStart = pixelOffset + sourceRow * rowStride
+    for (let x = 0; x < width; x += 1) {
+      let red
+      let green
+      let blue
+      if (bpp === 24) {
+        const base = rowStart + x * 3
+        blue = bmp[base]
+        green = bmp[base + 1]
+        red = bmp[base + 2]
+      } else if (bpp === 32) {
+        if (bitfields) {
+          const value = bmp.readUInt32LE(rowStart + x * 4)
+          red = bitfieldChannel(value, redMask)
+          green = bitfieldChannel(value, greenMask)
+          blue = bitfieldChannel(value, blueMask)
+        } else {
+          const base = rowStart + x * 4
+          blue = bmp[base]
+          green = bmp[base + 1]
+          red = bmp[base + 2]
+        }
+      } else if (bpp === 16) {
+        const value = bmp.readUInt16LE(rowStart + x * 2)
+        if (bitfields) {
+          red = bitfieldChannel(value, redMask)
+          green = bitfieldChannel(value, greenMask)
+          blue = bitfieldChannel(value, blueMask)
+        } else {
+          red = Math.round(((value >> 10) & 0x1F) * 255 / 31)
+          green = Math.round(((value >> 5) & 0x1F) * 255 / 31)
+          blue = Math.round((value & 0x1F) * 255 / 31)
+        }
+      } else {
+        const index = bmp[rowStart + x]
+        if (palette && index * 3 + 2 < palette.length) {
+          red = palette[index * 3]
+          green = palette[index * 3 + 1]
+          blue = palette[index * 3 + 2]
+        } else {
+          red = index
+          green = index
+          blue = index
+        }
+      }
+      const target = (y * width + x) * 3
+      rgb[target] = red
+      rgb[target + 1] = green
+      rgb[target + 2] = blue
+    }
+  }
+  const raw = Buffer.alloc(height * (1 + width * 3))
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (1 + width * 3)
+    raw[row] = 0
+    rgb.copy(raw, row + 1, y * width * 3, (y + 1) * width * 3)
+  }
+  const signature = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  return Buffer.concat([
+    signature,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+/** Resolve one attachment path and prove it is a regular file inside pulls/<device_id>/. */
+export function resolvePullAttachmentPath(deviceId, rawPath) {
+  const device = String(deviceId || '').trim()
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(device)) {
+    throw new Error('invalid device_id for attachment lookup')
+  }
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw new Error('attachment path must be a non-empty string')
+  }
+  const text = rawPath.trim()
+  if (text.length > 2048 || /\x00/.test(text)) {
+    throw new Error('attachment path is invalid')
+  }
+  const slashes = text.replace(/\//g, '\\')
+  if (slashes.startsWith('\\\\') || slashes.startsWith('\\?\\') || slashes.startsWith('\\.\\')) {
+    throw new Error('attachment path must be a local path inside the pulls directory')
+  }
+  const candidate = path.resolve(text)
+  if (process.platform === 'win32' && !/^[A-Za-z]:\\/.test(candidate.replace(/\//g, '\\'))) {
+    throw new Error('attachment path must be a local drive path')
+  }
+  const root = canonicalizeLocalPath(path.join(DATA_DIR, 'pulls', device))
+  let real
+  try {
+    const linkStat = fs.lstatSync(candidate)
+    if (linkStat.isSymbolicLink()) throw new Error('symbolic links are not accepted')
+    real = fs.realpathSync(candidate)
+  } catch (error) {
+    if (String(error.message || '').includes('symbolic links')) throw error
+    throw new Error('attachment file does not exist')
+  }
+  if (!localPathInside(real, root)) {
+    throw new Error('attachment path is outside this device pulls directory')
+  }
+  let stat
+  try {
+    stat = fs.statSync(real)
+  } catch {
+    throw new Error('attachment file cannot be read')
+  }
+  if (!stat.isFile()) throw new Error('attachment path must be a regular file')
+  const basename = path.basename(real)
+  const extension = path.extname(real).toLowerCase()
+  return {
+    path: real,
+    name: basename,
+    size: stat.size,
+    sha256: crypto.createHash('sha256').update(fs.readFileSync(real)).digest('hex'),
+    isImage: ['.bmp', '.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(extension),
+    isBmp: extension === '.bmp',
+    mediaType: extension === '.png' ? 'image/png'
+      : (extension === '.gif' ? 'image/gif'
+        : (extension === '.webp' ? 'image/webp'
+          : (extension === '.bmp' ? 'image/png' : 'image/jpeg'))),
+  }
+}
+
+function decodeAttachmentText(data) {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(data)
+  } catch {
+    /* try the Win98/XP GBK code page next */
+  }
+  try {
+    return new TextDecoder('gbk').decode(data)
+  } catch {
+    return data.toString('latin1')
+  }
+}
+
+function attachmentLooksBinary(data) {
+  const limit = Math.min(data.length, 4096)
+  let suspicious = 0
+  for (let index = 0; index < limit; index += 1) {
+    const value = data[index]
+    if (value === 0) return true
+    if (value < 7 || (value > 13 && value < 32)) suspicious += 1
+  }
+  return limit > 0 && suspicious > limit * 0.1
+}
+
+/**
+ * Read the daemon-validated pulls attachments into DSH content blocks.
+ * Text files are embedded as bounded text; BMP screenshots are transcoded to
+ * PNG and admitted through ctx.attachments using canonical base64.  Paths are
+ * re-validated here so the bridge never reads outside pulls/<device_id>/.
+ */
+export async function buildPullAttachmentContent(ctx, deviceId, attachments, options = {}) {
+  const list = Array.isArray(attachments) ? attachments : []
+  const limit = Number(options.pushLimit || MAX_PUSH_BYTES)
+  const parts = []
+  const summaries = []
+  let textBudget = 24000
+  let imageCount = 0
+  for (const item of list) {
+    if (!item || typeof item !== 'object') {
+      throw new Error('each attachment must be an object')
+    }
+    const resolved = resolvePullAttachmentPath(deviceId, item.path)
+    if (resolved.size > limit) {
+      throw new Error(`attachment ${resolved.name} exceeds the ${limit}-byte limit`)
+    }
+    if (item.sha256 && String(item.sha256).trim().toLowerCase() !== resolved.sha256) {
+      throw new Error(`attachment ${resolved.name} SHA-256 does not match the stored file`)
+    }
+    const data = fs.readFileSync(resolved.path)
+    if (resolved.isImage) {
+      const service = typeof ctx?.get === 'function' ? ctx.get('attachments') : undefined
+      if (!service) {
+        throw new Error('DSH attachments service is unavailable; cannot inject an image')
+      }
+      const imageBytes = resolved.isBmp ? bmpToPng(data) : data
+      const mediaType = resolved.isBmp ? 'image/png' : resolved.mediaType
+      const base64 = imageBytes.toString('base64')
+      if (typeof service.admitPromptContent === 'function') {
+        const admitted = await service.admitPromptContent([{
+          type: 'image',
+          mediaType,
+          data: base64,
+          name: resolved.name,
+        }])
+        for (const part of admitted) parts.push(part)
+      } else if (typeof service.saveImages === 'function') {
+        const refs = await service.saveImages([{
+          data: imageBytes,
+          mediaType,
+          name: resolved.name,
+        }])
+        if (!refs || !refs[0]) throw new Error('attachment service returned no image reference')
+        parts.push({ type: 'image', attachment: refs[0] })
+      } else {
+        throw new Error('DSH attachments service cannot admit images')
+      }
+      imageCount += 1
+      summaries.push(`[图片] ${resolved.name} (${resolved.size} 字节, sha256=${resolved.sha256.slice(0, 12)})`)
+    } else {
+      let text
+      if (attachmentLooksBinary(data)) {
+        const preview = data.subarray(0, Math.min(data.length, 512))
+        text = `binary file, first ${preview.length} bytes hex:\n${preview.toString('hex')}`
+      } else {
+        text = decodeAttachmentText(data)
+      }
+      if (text.length > textBudget) text = text.slice(0, textBudget) + '\n…(附件内容已截断)'
+      textBudget = Math.max(0, textBudget - text.length)
+      parts.push({
+        type: 'text',
+        text: `\n--- 附件 ${resolved.name} (${resolved.size} 字节, sha256=${resolved.sha256}) ---\n${text}`,
+      })
+      summaries.push(`[文件] ${resolved.name} (${resolved.size} 字节)`)
+    }
+  }
+  return { parts, summaries, imageCount }
+}
+
+function validatePullPath(value) {
+  if (typeof value !== 'string') throw new Error('remote_path must be a string')
+  const text = value.trim()
+  if (text.length < 1 || text.length > 240) throw new Error('remote_path must be 1..240 characters')
+  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error('remote_path contains an illegal character')
+  if (/^[A-Za-z]:/.test(text) || text.startsWith('/') || text.startsWith('\\') || text.startsWith('~')) {
+    throw new Error('remote_path must be relative to the device exe directory')
+  }
+  const normalized = text.replace(/\\/g, '/')
+  const parts = normalized.split('/')
+  if (parts.length < 2) throw new Error('remote_path must name a file under share\\ or inbox\\')
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') throw new Error('remote_path traversal is not allowed')
+    if (part.includes(':')) throw new Error('alternate data streams are not allowed')
+    if (/[ .]$/.test(part)) throw new Error('path components must not end with space or dot')
+    if (RESERVED_NAMES.has(part.split('.')[0].toLowerCase())) throw new Error('reserved device name is not allowed')
+  }
+  const rootName = parts[0].toLowerCase()
+  if (rootName !== 'share' && rootName !== 'inbox') {
+    throw new Error('remote_path must be inside share\\ or inbox\\')
+  }
+  const basename = validateRemoteName(parts[parts.length - 1])
+  return { path: normalized, basename }
+}
+
+const PULL_TOOL = {
+  name: 'retro_pull_file',
+  description:
+    'Pull one file from a paired Win98/XP device share\\ or inbox\\ sandbox back to this desktop (max 2 MiB on win9x, 25 MiB on nt5/Win2K-XP). The device streams 256 KiB chunks to the daemon pulls directory; the whole file is SHA-256/CRC32 verified before it is saved. Returns the local saved path, byte count and SHA-256 verification result. Only share\\ and inbox\\ files are allowed.',
+  parameters: {
+    type: 'object',
+    properties: {
+      device_id: { type: 'string', description: 'Registered device id.' },
+      remote_path: { type: 'string', description: 'Device relative path beginning with share\\ or inbox\\, e.g. inbox\\report.txt.' },
+      local_dest: { type: 'string', description: 'Optional absolute desktop destination path; written atomically. Defaults to the daemon pulls directory.' },
+      timeout: { type: 'number', minimum: 1, maximum: 180, description: 'Seconds to wait before cancelling the task (default 180).' },
+    },
+    required: ['device_id', 'remote_path'],
+    additionalProperties: false,
+  },
+  output: OBJECT_OUTPUT,
+  timeoutMs: 200000,
+  async execute(args, exec) {
+    const input = args || {}
+    const deviceId = String(input.device_id || '').trim()
+    if (!deviceId) throw new Error('device_id is required')
+    const remote = validatePullPath(input.remote_path)
+    const hasLocalDest = input.local_dest !== undefined && input.local_dest !== null
+      && String(input.local_dest).trim() !== ''
+    const safeLocalDest = hasLocalDest ? validateLocalDest(String(input.local_dest)) : null
+    const timeoutSeconds = Math.max(1, Math.min(180, Number(input.timeout) || 180))
+    await ensureDaemon()
+    const device = await lookupDevice(deviceId)
+    if (!device) throw new Error(`unknown device: ${deviceId}`)
+    const created = await ipc('POST', '/ipc/tasks', {
+      json: {
+        device_id: deviceId,
+        kind: 'fs.pull',
+        payload: { path: remote.path },
+        ttl: Math.min(3600, timeoutSeconds + 60),
+      },
+    })
+    const taskId = created?.task?.task_id
+    if (!taskId) throw new Error('daemon did not return a task id')
+    const startedAt = Date.now()
+    const { task, timedOut } = await waitTask(taskId, timeoutSeconds, exec?.signal)
+    if (timedOut) throw new Error(`fs.pull did not complete within ${timeoutSeconds}s`)
+    if (task.status !== 'COMPLETED') {
+      throw new Error(`device did not complete fs.pull (status=${task.status}, error=${task.error || ''})`)
+    }
+    const result = task.result || {}
+    const pullPath = path.join(DATA_DIR, 'pulls', deviceId, `${taskId}_${remote.basename}`)
+    let data
+    try {
+      data = fs.readFileSync(pullPath)
+    } catch (error) {
+      throw new Error(`pulled file is missing at ${pullPath}: ${error.message}`)
+    }
+    if (data.length > devicePushLimit(device)) {
+      throw new Error(`pulled file is ${data.length} bytes; maximum for ${deviceOsTier(device)} is ${limitLabel(devicePushLimit(device))}`)
+    }
+    const actualSha = crypto.createHash('sha256').update(data).digest('hex')
+    const actualCrc = crc32(data)
+    const declaredSha = String(result.sha256 || '').toLowerCase()
+    if (!declaredSha) throw new Error('device report did not include a SHA-256 digest')
+    if (declaredSha !== actualSha) throw new Error('pulled file SHA-256 does not match the device report')
+    if (Number(result.size) !== data.length) {
+      throw new Error(`pulled file size ${data.length} does not match the device report ${result.size}`)
+    }
+    let localPath = pullPath
+    if (safeLocalDest !== null) {
+      const dest = safeLocalDest
+      const parent = path.dirname(dest)
+      fs.mkdirSync(parent, { recursive: true })
+      let existing
+      try {
+        existing = fs.statSync(dest)
+      } catch {
+        existing = undefined
+      }
+      if (existing && existing.isDirectory()) throw new Error('local_dest must not be a directory')
+      const temp = path.join(parent, `.${path.basename(dest)}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+      let fd
+      try {
+        fd = fs.openSync(temp, 'wx', 0o600)
+        fs.writeFileSync(fd, data)
+        fs.fsyncSync(fd)
+        fs.closeSync(fd)
+        fd = undefined
+        fs.renameSync(temp, dest)
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd)
+          } catch {
+            /* close best effort */
+          }
+        }
+        try {
+          if (fs.existsSync(temp)) fs.unlinkSync(temp)
+        } catch {
+          /* cleanup best effort */
+        }
+      }
+      localPath = dest
+    }
+    return {
+      device_id: deviceId,
+      task_id: taskId,
+      status: task.status,
+      timed_out: false,
+      remote_path: remote.path,
+      local_path: localPath,
+      saved_path: localPath,
+      default_pull_path: pullPath,
+      bytes: data.length,
+      size: data.length,
+      sha256: actualSha,
+      crc32: actualCrc,
+      verified: declaredSha === actualSha,
+      elapsed_ms: Date.now() - startedAt,
+      device_report: result,
+    }
+  },
+}
+
 async function generateReply(ctx, text, options = {}) {
   const llm = ctx.get('llm')
   const defaults = ctx.get('agentDefaultModel')
@@ -578,6 +1218,26 @@ async function generateReply(ctx, text, options = {}) {
     osTier: deviceOsTier(device),
     pushLimit: devicePushLimit(device),
   }
+  const attachments = Array.isArray(options.attachments) ? options.attachments : []
+  const screenshot = options.screenshot === true
+  if (attachments.length > 0) {
+    if (!deviceId) {
+      throw Object.assign(new Error('device_id is required for pulls attachments'),
+        { code: 'ATTACHMENT_DEVICE_REQUIRED' })
+    }
+    const attachmentContent = await buildPullAttachmentContent(
+      ctx, deviceId, attachments, { pushLimit: context.pushLimit })
+    if (screenshot && attachmentContent.imageCount === 0) {
+      throw Object.assign(new Error('screenshot request requires an image attachment'),
+        { code: 'SCREENSHOT_REQUIRED' })
+    }
+    context.attachmentParts = attachmentContent.parts
+    context.attachmentSummaries = attachmentContent.summaries
+  } else if (screenshot) {
+    throw Object.assign(new Error('screenshot request requires an image attachment'),
+      { code: 'SCREENSHOT_REQUIRED' })
+  }
+  context.screenshot = screenshot
   return runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, history, context)
 }
 
@@ -719,6 +1379,41 @@ const DIAGNOSE_TOOL = {
   },
 }
 
+const SCREENSHOT_TOOL = {
+  name: 'retro_screenshot',
+  description:
+    'Capture the full desktop of a paired device via the screen.capture capability. The Win98/XP client minimises its own window, captures the screen with GDI into a BMP, uploads it to the daemon pulls directory and returns the saved path, byte count, dimensions and SHA-256. Use for visual troubleshooting such as dialog boxes or error messages.',
+  parameters: {
+    type: 'object',
+    properties: {
+      device_id: { type: 'string', description: 'Registered device id.' },
+      timeout: { type: 'number', minimum: 1, maximum: 180, description: 'Seconds to wait (default 60).' },
+    },
+    required: ['device_id'],
+    additionalProperties: false,
+  },
+  output: OBJECT_OUTPUT,
+  timeoutMs: 190000,
+  async execute(args, exec) {
+    const deviceId = String(args?.device_id || '').trim()
+    if (!deviceId) throw new Error('device_id is required')
+    const requested = Math.max(1, Math.min(180, Number(args?.timeout) || 60))
+    const value = await runDeviceCapability(deviceId, 'screen.capture', requested, exec?.signal)
+    const result = value.result && typeof value.result === 'object' ? value.result : {}
+    return {
+      ...value,
+      local_path: result.saved_path || result.path || null,
+      name: result.name || null,
+      bytes: result.size ?? null,
+      sha256: result.sha256 || null,
+      width: result.width ?? null,
+      height: result.height ?? null,
+      bpp: result.bpp ?? null,
+      verified: result.verified === true,
+    }
+  },
+}
+
 const SESSION_CONTEXT_TOOL = {
   name: 'retro_session_context',
   description:
@@ -805,8 +1500,8 @@ const SESSION_CONTEXT_TOOL = {
 }
 
 const BRIDGE_TOOLS = [
-  STATUS_TOOL, EXEC_TOOL, PUSH_TOOL, DOWNLOAD_TOOL,
-  PROCESSES_TOOL, DIAGNOSE_TOOL, SESSION_CONTEXT_TOOL,
+  STATUS_TOOL, EXEC_TOOL, PUSH_TOOL, PULL_TOOL, DOWNLOAD_TOOL,
+  PROCESSES_TOOL, DIAGNOSE_TOOL, SCREENSHOT_TOOL, SESSION_CONTEXT_TOOL,
 ]
 
 function isBlockedDownloadHost(hostname) {
@@ -919,6 +1614,13 @@ function buildChatSystemPrompt(deviceId, deviceSnapshot, context = {}) {
   const pushLimit = Number(context.pushLimit || MAX_PUSH_BYTES)
   const tierLabel = osTier === 'nt5' ? 'Win2K/XP 增强模式 (nt5)' : 'Win98/9x 保底模式 (win9x)'
   const limitText = limitLabel(pushLimit)
+  const attachmentSummaries = Array.isArray(context.attachmentSummaries) ? context.attachmentSummaries : []
+  const attachmentNote = context.screenshot
+    ? '本次消息附带设备工具箱抓取的全屏截图。截图 BMP 已转换为 PNG 并以多模态图像内容块提供，请直接看图分析画面内容、弹窗与报错文本。'
+    : (attachmentSummaries.length
+      ? '本次消息附带设备上传到宿主机受控 pulls 目录的附件（文本已内嵌，图片以多模态内容块提供）。只允许分析本次附带的这些文件，严禁读取或推测宿主机其他目录：\n'
+        + attachmentSummaries.join('\n')
+      : '')
   const lines = [
     '你是运行在台式机 DeepSeek Harness 上的 DSH-98 Bridge 助手。',
     '你正在通过 DSH-98 Bridge 与一台已配对的 Windows 98/XP 老设备对话。',
@@ -929,9 +1631,11 @@ function buildChatSystemPrompt(deviceId, deviceSnapshot, context = {}) {
     '- retro_status：查看已配对设备、在线状态和任务。',
     '- retro_exec：执行受审核的诊断/只读能力（sys.info、diag.snapshot、fs.list、fs.read、proc.list、diag.logs），不能执行任意 shell 命令，也不要用 chat 操作（会递归回到本对话）。',
     `- retro_push_file：把台式机上已存在的文件或文件夹推送到该设备 inbox\\ 沙盒（当前设备上限 ${limitText}；文件夹会自动打包为 .zip）。`,
+    `- retro_pull_file：把该设备 share\\ 或 inbox\\ 沙盒中的一个文件回传到台式机 pulls 目录（当前设备上限 ${limitText}，整文件 SHA-256/CRC32 校验；可用 local_dest 落盘到台式机指定路径）。`,
     `- retro_download_to_device：从公开 http(s) 地址下载文件到台式机临时目录，再推送到该设备 inbox\\（当前设备上限 ${limitText}）。`,
     '- retro_processes：只读列出设备进程名、PID 与主窗口标题，用于排查闪退或卡死。',
     '- retro_diagnose：只读采集排障日志（Win2K/XP 事件日志 + IP/网关/DNS；Win98 BOOTLOG/FAULTLOG + 仅本机 IP，不调用 ipconfig）。',
+    '- retro_screenshot：触发设备最小化客户端窗口、抓取全屏 BMP 并上传到 pulls 目录（当前聊天设备无法同步执行，设备侧可用工具箱 [7]/[8]）。',
     '- retro_session_context：读取该设备当前对话摘要与最新状态快照（宿主侧工具，不发设备任务）。',
     '',
     '规则：',
@@ -943,6 +1647,9 @@ function buildChatSystemPrompt(deviceId, deviceSnapshot, context = {}) {
     '6. 目标设备是 Windows 98/XP 纯文本终端：请用空行分段，需要列举时用“1.”“2.”数字序号或“- ”短横线；避免 Markdown 表格、代码围栏和密集的星号/反引号标记，换行会原样保留。',
     '7. 工具结果里的 verified/queued/timed_out 是权威状态：只有 verified=true 才能说“已送达”；queued=true 表示已排队到本条回复之后执行，让用户稍后检查 inbox。',
     '8. 强制：执行完任何文件推送或下载工具（retro_push_file、retro_download_to_device）后，最终回复必须用简短中文总结已入队或已送达的文件名、字节数与用途，例如“已排队推送 tools.zip（1.2 MB）到 inbox，用于安装驱动”。严禁留空或只回复“完成”直接结束。',
+    '9. retro_pull_file 只允许读取设备 share\\ 或 inbox\\ 内的文件；回传完成后可报告本地保存路径、字节数与 verified 状态。',
+    '10. 附带截图或 pulls 附件时，只能分析随消息提供的图像/文本内容；严禁尝试读取、列出或推测宿主机其他目录或凭据文件。',
+    ...(attachmentNote ? ['', attachmentNote] : []),
     '',
     snapshot
       ? '设备随本条聊天请求附带的即时快照（权威数据，直接用于回答系统信息问题）：\n' + snapshot
@@ -1130,6 +1837,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
   const tools = BRIDGE_TOOLS.map((tool) => ({
     name: tool.name,
     description: tool.name === 'retro_push_file' || tool.name === 'retro_download_to_device'
+      || tool.name === 'retro_pull_file'
       ? tool.description.replace(/max 2 MiB on win9x, 25 MiB on nt5\/Win2K-XP/g,
         `max ${limitLabel(Number(context.pushLimit || MAX_PUSH_BYTES))} for this device`)
       : tool.description,
@@ -1144,7 +1852,7 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
     id: crypto.randomUUID(),
     role: 'user',
     source: { kind: 'user' },
-    content: textBlocks(text),
+    content: [...textBlocks(text), ...(context.attachmentParts || [])],
   }]
   const deadline = Date.now() + 100000
   let reply = ''
@@ -1191,7 +1899,8 @@ async function runChatLoop(ctx, llm, selection, text, deviceId, deviceSnapshot, 
         const targetId = String(parsed.device_id || '').trim()
         const sameDevice = Boolean(deviceId && targetId === deviceId)
         if (sameDevice && (call.name === 'retro_exec'
-          || call.name === 'retro_processes' || call.name === 'retro_diagnose')) {
+          || call.name === 'retro_processes' || call.name === 'retro_diagnose'
+          || call.name === 'retro_pull_file' || call.name === 'retro_screenshot')) {
           throw new Error('设备正在等待本条聊天回复，无法同时执行需要设备轮询的诊断任务；'
             + '请直接使用随消息附带的设备快照和 retro_status 回答。')
         }
@@ -1294,7 +2003,9 @@ function startChatBridge(ctx) {
         ? payload.device_snapshot
         : undefined
       const history = Array.isArray(payload?.history) ? payload.history : []
-      generateReply(ctx, text, { deviceId, deviceSnapshot, history }).then(
+      const attachments = Array.isArray(payload?.attachments) ? payload.attachments.slice(0, 16) : []
+      const screenshot = payload?.screenshot === true
+      generateReply(ctx, text, { deviceId, deviceSnapshot, history, attachments, screenshot }).then(
         (result) => reply(200, {
           ok: true,
           reply: result.reply,
@@ -1530,8 +2241,10 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(STATUS_TOOL))
   ctx.effect(() => ctx.tools.register(EXEC_TOOL))
   ctx.effect(() => ctx.tools.register(PUSH_TOOL))
+  ctx.effect(() => ctx.tools.register(PULL_TOOL))
   ctx.effect(() => ctx.tools.register(PROCESSES_TOOL))
   ctx.effect(() => ctx.tools.register(DIAGNOSE_TOOL))
+  ctx.effect(() => ctx.tools.register(SCREENSHOT_TOOL))
   ctx.effect(() => ctx.tools.register(SESSION_CONTEXT_TOOL))
 
   ctx.effect(() => ctx.commands.register({

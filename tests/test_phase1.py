@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -78,6 +80,33 @@ def http(
     if secret:
         headers["X-IPC-Secret"] = secret
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(response.status), {k.lower(): v for k, v in response.headers.items()}, response.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+
+def octet_http(
+    port: int,
+    path: str,
+    data: bytes,
+    *,
+    token: Optional[str] = None,
+    extra_headers: Optional[dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict[str, str], bytes]:
+    headers = {
+        "Connection": "close",
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(data)),
+    }
+    headers.update(extra_headers or {})
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method="POST"
+    )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return int(response.status), {k.lower(): v for k, v in response.headers.items()}, response.read()
@@ -173,10 +202,13 @@ def test_security_unit() -> None:
         else:
             raise AssertionError("used pairing code was accepted")
 
+        screen_caps = sec.validate_capabilities("win98", 1, ["screen.capture", "chat"])
+        check(set(screen_caps) == {"screen.capture", "chat"},
+              "Win98 accepts the shared screen.capture capability")
         try:
-            sec.validate_capabilities("win98", 1, ["screen.capture"])
+            sec.validate_capabilities("win98", 1, ["process.list"])
         except sec.CapabilityError:
-            check(True, "Win98 cannot claim XP-only screen.capture")
+            check(True, "Win98 cannot claim XP-only process.list")
         else:
             raise AssertionError("Win98 accepted an XP-only capability")
         check(
@@ -373,7 +405,7 @@ def test_integration() -> None:
         health = json_body(body, "utf-8")
         check(code == 200 and health["pid"] == status.pid and health["instance_id"] == status.instance_id,
               "GET /health reports the live singleton pid/instance")
-        check(health.get("version") == "1.3.0", "daemon /health reports version 1.3.0")
+        check(health.get("version") == "1.4.0", "daemon /health reports version 1.4.0")
 
         # -- IPC auth / health ------------------------------------------
         code, headers, body = http(port, "POST", "/shutdown", payload={}, timeout=5)
@@ -437,7 +469,7 @@ def test_integration() -> None:
         code2 = json_body(body, "utf-8")["code"]
         code, _, body = http(
             port, "POST", "/pair",
-            payload={"code": code2, "name": "bad98", "os": "Win98", "proto": 1, "caps": ["screen.capture"]},
+            payload={"code": code2, "name": "bad98", "os": "Win98", "proto": 1, "caps": ["process.list"]},
         )
         check(code == 400, "Win98 capability escalation is rejected")
         code, _, body = http(
@@ -1407,7 +1439,7 @@ def test_v130_tiering_unit() -> None:
 
     capabilities = {
         "sys.info", "fs.list", "fs.read", "file.download", "chat", "diag.snapshot",
-        "proc.list", "diag.logs",
+        "proc.list", "diag.logs", "fs.pull",
     }
     nt5_device = {"caps": sorted(capabilities), "os_tier": "nt5"}
     win9x_device = {"caps": sorted(capabilities)}
@@ -1423,11 +1455,15 @@ def test_v130_tiering_unit() -> None:
     capsxp = set(sec.capability_names("winxp", 1))
     check({"proc.list", "diag.logs"} <= caps98 and {"proc.list", "diag.logs"} <= capsxp,
           "proc.list/diag.logs are advertised to both generations")
-    check(len(caps98 - {"fs.push", "screen.capture", "process.list"}) == 8,
-          "the retro client negotiates exactly 8 implemented capabilities")
+    check("fs.pull" in caps98 and "fs.pull" in capsxp,
+          "fs.pull is advertised to both generations")
+    check("screen.capture" in caps98 and "screen.capture" in capsxp,
+          "screen.capture is advertised to Win98 and XP (client toolbox + retro_screenshot)")
+    check(len(caps98 - {"fs.push", "process.list"}) == 10,
+          "the retro client negotiates exactly 10 implemented capabilities")
     manifest98 = {item["name"] for item in sec.capability_manifest("win98", 1)}
-    check({"proc.list", "diag.logs"} <= manifest98,
-          "the capability manifest exposes the two read-only troubleshooting ops")
+    check({"proc.list", "diag.logs", "fs.pull", "screen.capture"} <= manifest98,
+          "the capability manifest exposes the troubleshooting and pull ops")
 
     sec.validate_operation(nt5_device, "file.download",
                            {"name": "big.zip", "size": 26214400})
@@ -1506,6 +1542,738 @@ def test_v130_tiering_unit() -> None:
           "the GUI defaults an unreported os_tier to win9x (2 MiB)")
 
 
+def test_v140_transfer_unit() -> None:
+    section("v1.4.0 resume /dl validation, POST /upload and fs.pull sandbox")
+    root = tempfile.mkdtemp(prefix="dsh98-v140-")
+    manager = DaemonManager(
+        root, http_port=0, udp_port=0,
+        daemon_args=["--chat-backend", "echo", "--redeliver-after", "1.0"],
+        start_timeout=25,
+    )
+    started = False
+    try:
+        status = manager.ensure_running()
+        started = True
+        port = status.http_port
+        secret = manager.ipc_secret()
+
+        def pair(name: str, os_name: str, caps: list[str], tier: str) -> tuple[str, str]:
+            code, _, body = http(port, "POST", "/ipc/pairing/new", payload={},
+                                 secret=secret, encoding="utf-8")
+            pairing_code = json_body(body, "utf-8")["code"]
+            code, _, body = http(
+                port, "POST", "/pair",
+                payload={"code": pairing_code, "name": name, "os": os_name,
+                         "proto": 1, "caps": caps, "os_tier": tier},
+                encoding="gbk",
+            )
+            paired = json_body(body, "gbk")
+            return paired["device_token"], paired["device"]["device_id"]
+
+        win_token, win_id = pair("v140-win98", "Win98", ["file.download", "fs.pull"], "win9x")
+        nt5_token, nt5_id = pair("v140-nt5", "Windows XP", ["fs.pull"], "nt5")
+
+        # -- /dl resume: matching prefix CRC -> 206 + X-Resume-Accepted ------
+        share = Path(root, "share")
+        data = bytes((index * 37 + 11) % 256 for index in range(700_000))
+        (share / "resume.bin").write_bytes(data)
+        full_sha = hashlib.sha256(data).hexdigest()
+        full_crc = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+        prefix_len = 300_000
+        prefix_crc = f"{zlib.crc32(data[:prefix_len]) & 0xFFFFFFFF:08x}"
+        code, headers, body = http(
+            port, "GET",
+            f"/dl/resume.bin?offset={prefix_len}&len=262144"
+            f"&resume_offset={prefix_len}&resume_crc32={prefix_crc}",
+        )
+        check(code == 206 and headers.get("x-resume-accepted") == "1",
+              "matching resume CRC returns HTTP 206 with X-Resume-Accepted: 1")
+        check(headers.get("x-resume-offset") == str(prefix_len),
+              "resume response reports X-Resume-Offset")
+        check(body == data[prefix_len:prefix_len + 262144],
+              "resume response returns bytes starting at the requested offset")
+        check(headers.get("x-chunk-crc32") == f"{zlib.crc32(body) & 0xFFFFFFFF:08x}",
+              "resumed chunk carries the correct X-Chunk-CRC32")
+        check(headers.get("x-content-sha256") == full_sha
+              and headers.get("x-content-crc32") == full_crc,
+              "resumed chunk still carries whole-file SHA-256 and CRC32")
+        check(headers.get("x-content-size") == str(len(data)),
+              "resumed chunk reports the whole-file size")
+
+        # -- /dl resume: stale/mismatched prefix -> 409 conflict ------------
+        code, _, body = http(
+            port, "GET",
+            f"/dl/resume.bin?offset={prefix_len}&len=1024"
+            f"&resume_offset={prefix_len}&resume_crc32=00000000",
+        )
+        check(code == 409 and json_body(body, "gbk").get("error") == "RESUME_CONFLICT",
+              "mismatched resume CRC32 returns 409 RESUME_CONFLICT")
+        code, _, body = http(
+            port, "GET",
+            f"/dl/resume.bin?offset={prefix_len}&len=1024"
+            f"&resume_offset={prefix_len + 1}&resume_crc32={prefix_crc}",
+        )
+        check(code == 409, "resume offset that disagrees with the request offset returns 409")
+        code, _, body = http(
+            port, "GET",
+            f"/dl/resume.bin?offset=999999&len=1024"
+            f"&resume_offset=999999&resume_crc32={prefix_crc}",
+        )
+        check(code == 409, "resume offset past the source file returns 409")
+        code, _, body = http(
+            port, "GET",
+            f"/dl/resume.bin?offset={prefix_len}&len=1024"
+            f"&resume_offset={prefix_len}&resume_crc32=nothex00",
+        )
+        check(code == 400, "malformed resume_crc32 is rejected with 400")
+
+        # -- POST /upload: chunked fs.pull ingestion + SHA-256 verification --
+        def enqueue_pull(device_id: str, path: str) -> str:
+            created = manager.ipc_request(
+                "POST", "/ipc/tasks",
+                payload={"device_id": device_id, "kind": "fs.pull",
+                         "payload": {"path": path}},
+                timeout=10, port=port,
+            )
+            return created["task"]["task_id"]
+
+        def upload(token: str, task_id: str, offset: int, total: int,
+                   chunk: bytes, sha: Optional[str] = None,
+                   crc: Optional[str] = None) -> tuple[int, dict[str, str], bytes]:
+            extra: dict[str, str] = {}
+            if sha:
+                extra["X-Content-SHA256"] = sha
+            if crc:
+                extra["X-Content-CRC32"] = crc
+            return octet_http(
+                port, f"/upload?task_id={task_id}&offset={offset}&total={total}",
+                chunk, token=token, extra_headers=extra,
+            )
+
+        payload = bytes((index * 13 + 5) % 256 for index in range(430_000))
+        payload_sha = hashlib.sha256(payload).hexdigest()
+        payload_crc = f"{zlib.crc32(payload) & 0xFFFFFFFF:08x}"
+        task_id = enqueue_pull(win_id, "inbox/report.bin")
+        split = 262_144
+        code, _, body = upload(win_token, task_id, 0, len(payload), payload[:split])
+        partial = json_body(body, "gbk")
+        check(code == 200 and partial.get("received") == split
+              and partial.get("complete") is False,
+              "first /upload chunk is accepted and reports partial progress")
+        code, _, body = upload(
+            win_token, task_id, split, len(payload), payload[split:],
+            sha=payload_sha, crc=payload_crc,
+        )
+        completed = json_body(body, "gbk")
+        check(code == 200 and completed.get("complete") is True
+              and completed.get("size") == len(payload),
+              "final /upload chunk completes the pull")
+        check(completed.get("sha256") == payload_sha
+              and completed.get("crc32") == payload_crc,
+              "final /upload response reports the verified SHA-256 and CRC32")
+        pulled = Path(root) / "pulls" / win_id / f"{task_id}_report.bin"
+        check(pulled.is_file() and pulled.read_bytes() == payload,
+              "uploaded chunks are assembled into the pulls directory byte-for-byte")
+        check(not pulled.with_name(pulled.name + ".part").exists(),
+              "the .part file is atomically renamed away after verification")
+
+        # -- POST /upload: digest mismatch is rejected, no final file --------
+        bad_task = enqueue_pull(win_id, "inbox/bad.bin")
+        bad_payload = b"digest mismatch payload"
+        code, _, body = upload(
+            win_token, bad_task, 0, len(bad_payload), bad_payload,
+            sha="0" * 64, crc=f"{zlib.crc32(bad_payload) & 0xFFFFFFFF:08x}",
+        )
+        check(code == 409 and json_body(body, "gbk").get("error") == "PULL_CHECKSUM_MISMATCH",
+              "a wrong X-Content-SHA256 is rejected with 409")
+        bad_final = Path(root) / "pulls" / win_id / f"{bad_task}_bad.bin"
+        check(not bad_final.exists()
+              and not bad_final.with_name(bad_final.name + ".part").exists(),
+              "failed digest verification leaves no final or .part file")
+
+        # -- POST /upload: missing explicit Content-Length / auth ------------
+        cl_task = enqueue_pull(win_id, "inbox/cl.bin")
+        code, _, _ = octet_http(
+            port, f"/upload?task_id={cl_task}&offset=0&total=1", b"x",
+            extra_headers={"Content-Length": ""},
+        )
+        check(code == 401, "unauthenticated /upload is rejected with 401")
+        raw = (
+            f"POST /upload?task_id={cl_task}&offset=0&total=1 HTTP/1.0\r\n"
+            f"Host: 127.0.0.1\r\nAuthorization: Bearer {win_token}\r\n"
+            "Content-Type: application/octet-stream\r\nConnection: close\r\n\r\nx"
+        ).encode("ascii")
+        response = raw_http(port, raw)
+        check(response.startswith(b"HTTP/1.0 411"),
+              "/upload requires an explicit Content-Length header")
+
+        # -- fs.pull sandbox validation --------------------------------------
+        for label, path_value, expected_error in (
+            ("traversal", "../security.json", "PATH_TRAVERSAL"),
+            ("nested traversal", "share/../security.json", "PATH_TRAVERSAL"),
+            ("absolute Windows path", "C:\\Windows\\win.ini", "PATH_ABSOLUTE"),
+            ("outside share/inbox", "other/file.txt", "PULL_PATH_NOT_ALLOWED"),
+            ("directory, not file", "share", "PULL_PATH_NOT_ALLOWED"),
+            ("reserved CONIN$", "share/CONIN$.txt", "PATH_RESERVED"),
+            ("reserved CONOUT$", "share/CONOUT$.txt", "PATH_RESERVED"),
+        ):
+            code, _, body = http(
+                port, "POST", "/ipc/tasks",
+                payload={"device_id": win_id, "kind": "fs.pull",
+                         "payload": {"path": path_value}},
+                secret=secret, encoding="utf-8",
+            )
+            error = json_body(body, "utf-8").get("error")
+            check(code == 400 and error == expected_error,
+                  f"fs.pull rejects {label} with {expected_error}")
+
+        # -- per-tier size interception (win9x 2 MiB / nt5 25 MiB) ----------
+        win_big_task = enqueue_pull(win_id, "inbox/big.bin")
+        code, _, body = upload(win_token, win_big_task, 0, 2 * 1024 * 1024 + 1, b"x")
+        check(code == 413 and json_body(body, "gbk").get("error") == "FILE_TOO_LARGE",
+              "win9x /upload rejects a total above 2 MiB with 413")
+        code, _, body = upload(win_token, win_big_task, 0, 2 * 1024 * 1024, b"x")
+        check(code == 200 and json_body(body, "gbk").get("complete") is False,
+              "win9x /upload accepts a total at exactly 2 MiB")
+        nt5_big_task = enqueue_pull(nt5_id, "inbox/big.bin")
+        code, _, body = upload(nt5_token, nt5_big_task,
+                               0, 2 * 1024 * 1024 + 1, b"x")
+        check(code == 200 and json_body(body, "gbk").get("complete") is False,
+              "nt5 /upload accepts a total above the win9x 2 MiB ceiling")
+        code, _, body = upload(nt5_token, nt5_big_task, 1, 25 * 1024 * 1024 + 1, b"x")
+        check(code == 413 and json_body(body, "gbk").get("error") == "FILE_TOO_LARGE",
+              "nt5 /upload rejects a total above 25 MiB with 413")
+
+        code, _, body = http(port, "GET", "/health")
+        check(json_body(body, "utf-8").get("version") == "1.4.0",
+              "daemon health stays on version 1.4.0")
+        index_text = (REPO / "dsh98_native_plugin" / "index.js").read_text(encoding="utf-8")
+        check("retro_pull_file" in index_text and "PULL_TOOL" in index_text
+              and "local_dest" in index_text,
+              "index.js registers retro_pull_file with local_dest handling")
+        check("fs.pull" in index_text and "validatePullPath" in index_text,
+              "index.js validates fs.pull paths against the share/inbox sandbox")
+
+        # -- v1.4.0 audit fix: local_dest must never escape into DATA_DIR,
+        # the repository/plugin source, DSH install/config or secret files.
+        node = shutil.which("node")
+        if node is not None:
+            safe_dir = tempfile.mkdtemp(prefix="dsh98-safe-")
+            dsh_home = tempfile.mkdtemp(prefix="dsh98-dshhome-")
+            try:
+                unc_cases = [
+                    r"\\localhost\D$\DSH98\dsh98_native_plugin\index.js",
+                    r"\\?\UNC\localhost\D$\DSH98\dsh98_native_plugin\index.js",
+                    r"\\localhost\C$\Users\test\AppData\Local\DSH98\tasks.json",
+                    r"\\.\C:\DSH98\index.js",
+                ]
+                script = """
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { validateLocalDest } from __INDEX__
+const DATA_DIR = __DATA__
+const REPO_ROOT = __REPO__
+const SAFE_DIR = __SAFE__
+const DSH_HOME = __DSH_HOME__
+const UNC_CASES = __UNC__
+function accepted(value) {
+  try {
+    validateLocalDest(value)
+    return true
+  } catch {
+    return false
+  }
+}
+const result = {
+  dataDirRejected: !accepted(path.join(DATA_DIR, 'pulls', 'x.txt')),
+  dataSecretRejected: !accepted(path.join(DATA_DIR, 'ipc.secret')),
+  securityJsonRejected: !accepted(path.join(DATA_DIR, 'security.json')),
+  bridgeJsonRejected: !accepted(path.join(DATA_DIR, 'dsh_bridge.json')),
+  repoRejected: !accepted(path.join(REPO_ROOT, 'client', 'main.c')),
+  sourceRejected: !accepted(path.join(REPO_ROOT, 'dsh98_native_plugin', 'index.js')),
+  caseRejected: process.platform === 'win32'
+    ? !accepted(path.join(DATA_DIR.toUpperCase(), 'PULLS', 'x.txt')) : true,
+  dshHomeRejected: !accepted(path.join(DSH_HOME, 'config.json')),
+  homeDshRejected: !accepted(path.join(os.homedir(), '.dsh', 'config.json')),
+  localAppDshRejected: !accepted(path.join(
+    process.env.LOCALAPPDATA || 'C:\\\\Users\\\\test\\\\AppData\\\\Local',
+    'DSH98', 'tasks.json')),
+  localAppDeepSeekRejected: !accepted(path.join(
+    process.env.LOCALAPPDATA || 'C:\\\\Users\\\\test\\\\AppData\\\\Local',
+    'DeepSeek Harness', 'x')),
+  uncRejected: UNC_CASES.every((value) => !accepted(value)),
+  uncResults: UNC_CASES.map((value) => accepted(value)),
+  junctionCreated: false,
+  junctionRejected: false,
+  safeAccepted: accepted(path.join(SAFE_DIR, 'allowed.bin')),
+}
+const link = path.join(SAFE_DIR, 'data-link')
+let junctionCreated = false
+try {
+  fs.symlinkSync(DATA_DIR, link, process.platform === 'win32' ? 'junction' : 'dir')
+  junctionCreated = fs.existsSync(link)
+} catch {}
+if (!junctionCreated && process.platform === 'win32') {
+  try {
+    fs.rmSync(link, { recursive: true, force: true })
+  } catch {}
+  try {
+    execFileSync('cmd', ['/c', 'mklink', '/J', link, DATA_DIR], { stdio: 'ignore' })
+    junctionCreated = fs.existsSync(link)
+  } catch {}
+}
+result.junctionCreated = junctionCreated
+if (junctionCreated) {
+  result.junctionRejected = !accepted(path.join(link, 'evil.txt'))
+}
+console.log(JSON.stringify(result))
+"""
+                script = (script
+                          .replace("__INDEX__", json.dumps((REPO / "dsh98_native_plugin" / "index.js").as_uri()))
+                          .replace("__DATA__", json.dumps(str(root)))
+                          .replace("__REPO__", json.dumps(str(REPO)))
+                          .replace("__SAFE__", json.dumps(safe_dir))
+                          .replace("__DSH_HOME__", json.dumps(dsh_home))
+                          .replace("__UNC__", json.dumps(unc_cases)))
+                env = dict(os.environ)
+                env["DSH98_DATA_DIR"] = str(root)
+                env["DSH98_REPO_ROOT"] = str(REPO)
+                env["DSH_HOME"] = dsh_home
+                completed = subprocess.run(
+                    [node, "--input-type=module", "-e", script],
+                    cwd=str(REPO), env=env, capture_output=True, text=True, timeout=40,
+                )
+                check(completed.returncode == 0,
+                      "node imports validateLocalDest and runs the local_dest safety checks")
+                outcome = json.loads(completed.stdout.strip().splitlines()[-1])
+                check(outcome["dataDirRejected"] and outcome["caseRejected"],
+                      "local_dest under DATA_DIR is rejected (including case-only aliases)")
+                check(outcome["dataSecretRejected"] and outcome["securityJsonRejected"]
+                      and outcome["bridgeJsonRejected"],
+                      "local_dest cannot overwrite ipc.secret/security.json/dsh_bridge.json")
+                check(outcome["repoRejected"] and outcome["sourceRejected"],
+                      "local_dest under the repository/plugin source tree is rejected")
+                check(outcome["uncRejected"] and all(not item for item in outcome["uncResults"]),
+                      "UNC and device-namespace local_dest paths are all rejected")
+                check(outcome["dshHomeRejected"],
+                      "local_dest under DSH_HOME is rejected")
+                check(outcome["homeDshRejected"] and outcome["localAppDshRejected"]
+                      and outcome["localAppDeepSeekRejected"],
+                      "local_dest under ~/.dsh and %LOCALAPPDATA% DSH directories is rejected")
+                check(outcome["junctionCreated"] and outcome["junctionRejected"],
+                      "a real junction alias into DATA_DIR is created and rejected")
+                check(outcome["safeAccepted"],
+                      "a normal desktop path outside protected directories is still accepted")
+            finally:
+                shutil.rmtree(safe_dir, ignore_errors=True)
+                shutil.rmtree(dsh_home, ignore_errors=True)
+        else:
+            print("  SKIP node is not on PATH; local_dest runtime checks not exercised")
+    finally:
+        if started:
+            try:
+                manager.stop()
+            except Exception as exc:
+                print(f"  cleanup: v140 daemon stop failed: {exc}")
+        time.sleep(0.6)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v140_milestone2_pulls_chat() -> None:
+    section("v1.4.0 Milestone 2: pulls attachments + multimodal screenshot chat")
+    root = tempfile.mkdtemp(prefix="dsh98-v140-m2-")
+    manager = DaemonManager(
+        root, http_port=0, udp_port=0,
+        daemon_args=["--chat-backend", "native", "--redeliver-after", "1.0"],
+        start_timeout=25,
+    )
+    bridge = FakeNativeBridge().start()
+    started = False
+    try:
+        status = manager.ensure_running()
+        started = True
+        port = status.http_port or 0
+        secret = manager.ipc_secret()
+        Path(root, "dsh_bridge.json").write_text(json.dumps({
+            "version": 1,
+            "url": f"http://127.0.0.1:{bridge.port()}/chat",
+            "token": "test-token",
+            "pid": os.getpid(),
+            "updated_at": "2026-12-15T00:00:00Z",
+            "backend": "dsh-native",
+        }, ensure_ascii=False), encoding="utf-8")
+
+        code, _, body = http(port, "POST", "/ipc/pairing/new", payload={},
+                             secret=secret, encoding="utf-8")
+        pairing_code = json_body(body, "utf-8")["code"]
+        code, _, body = http(
+            port, "POST", "/pair",
+            payload={"code": pairing_code, "name": "M2-ATTACH", "os": "Windows XP", "proto": 1,
+                     "caps": ["chat", "sys.info", "fs.pull", "screen.capture"],
+                     "os_tier": "nt5"},
+            encoding="gbk",
+        )
+        paired = json_body(body, "gbk")
+        token = paired["device_token"]
+        device_id = paired["device"]["device_id"]
+
+        def make_bmp(width: int = 8, height: int = 8) -> bytes:
+            stride = ((width * 3) + 3) // 4 * 4
+            pixels = bytearray()
+            for y in range(height):
+                row = bytearray()
+                for x in range(width):
+                    row.extend(((x * 31) % 256, (y * 47) % 256, (x * y * 17) % 256))
+                row.extend(b"\x00" * (stride - len(row)))
+                pixels.extend(row)
+            header = b"BM" + struct.pack("<IHHI", 54 + len(pixels), 0, 0, 54)
+            dib = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0,
+                              len(pixels), 0, 0, 0, 0)
+            return header + dib + bytes(pixels)
+
+        pulls = Path(root) / "pulls" / device_id
+        pulls.mkdir(parents=True, exist_ok=True)
+        shot_bytes = make_bmp(8, 8)
+        shot = pulls / "shot_test.bmp"
+        shot.write_bytes(shot_bytes)
+        notes_bytes = b"hello pulls attachment\n"
+        notes = pulls / "notes.txt"
+        notes.write_bytes(notes_bytes)
+        shot_sha = hashlib.sha256(shot_bytes).hexdigest()
+        notes_sha = hashlib.sha256(notes_bytes).hexdigest()
+        foreign = Path(root) / "security.json"
+        foreign.write_text("{}", encoding="utf-8")
+        other_dir = Path(root) / "pulls" / "dev-other0001"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        other_file = other_dir / "other.txt"
+        other_file.write_text("other", encoding="utf-8")
+
+        payload = {
+            "text": "请分析截图和附件",
+            "attachments": [
+                {"path": str(shot), "name": "shot_test.bmp", "sha256": shot_sha,
+                 "size": len(shot_bytes)},
+                {"path": str(notes), "name": "notes.txt", "sha256": notes_sha,
+                 "size": len(notes_bytes)},
+            ],
+            "screenshot": True,
+        }
+        code, headers, body = http(port, "POST", "/chat", payload=payload, token=token)
+        check(code == 200, "POST /chat accepts validated pulls attachments and screenshot context")
+        check(len(bridge.records) == 1, "the bridge receives exactly one chat request")
+        forwarded = bridge.records[-1]
+        attachment_forward = forwarded.get("attachments") or []
+        check(len(attachment_forward) == 2,
+              "daemon forwards both validated pulls attachments to the native bridge")
+        first = attachment_forward[0]
+        second = attachment_forward[1]
+        check(first.get("name") == "shot_test.bmp"
+              and Path(first.get("path", "")).resolve() == shot.resolve()
+              and first.get("sha256") == shot_sha
+              and first.get("image") is True,
+              "the screenshot attachment is forwarded with canonical path, digest and image flag")
+        check(second.get("name") == "notes.txt" and second.get("sha256") == notes_sha
+              and second.get("image") is False,
+              "the text attachment is forwarded without being misclassified as an image")
+        check(forwarded.get("screenshot") is True,
+              "daemon forwards the screenshot context flag to the bridge")
+
+        # ---- daemon read-only path/size/digest enforcement ---------------
+        before_records = len(bridge.records)
+        rejected_cases = [
+            ("outside pulls", {"path": str(foreign), "sha256": hashlib.sha256(b"{}").hexdigest()},
+             400, "ATTACHMENT_PATH_INVALID"),
+            ("other device pulls", {"path": str(other_file)}, 400, "ATTACHMENT_PATH_INVALID"),
+            ("missing file", {"path": str(pulls / "missing.bmp")}, 400, "ATTACHMENT_NOT_FOUND"),
+            ("directory", {"path": str(pulls)}, 400, "ATTACHMENT_PATH_INVALID"),
+            ("traversal", {"path": str(pulls / ".." / ".." / "security.json")},
+             400, "ATTACHMENT_PATH_INVALID"),
+            ("digest mismatch", {"path": str(shot), "sha256": "0" * 64},
+             409, "ATTACHMENT_HASH_MISMATCH"),
+            ("bad digest syntax", {"path": str(shot), "sha256": "xyz"},
+             400, "ATTACHMENT_HASH_INVALID"),
+        ]
+        for label, item, expected_status, expected_error in rejected_cases:
+            code, _, body = http(
+                port, "POST", "/chat",
+                payload={"text": "bad attachment", "attachments": [item],
+                         "screenshot": False},
+                token=token,
+            )
+            error = json_body(body, "gbk").get("error")
+            check(code == expected_status and error == expected_error,
+                  f"daemon rejects {label} with {expected_status} {expected_error}")
+        code, _, body = http(
+            port, "POST", "/chat",
+            payload={"text": "screenshot without image",
+                     "attachments": [{"path": str(notes)}], "screenshot": True},
+            token=token,
+        )
+        check(code == 400 and json_body(body, "gbk").get("error") == "SCREENSHOT_ATTACHMENT_REQUIRED",
+              "screenshot=true without an image attachment is rejected")
+        code, _, body = http(
+            port, "POST", "/chat",
+            payload={"text": "bad attachments type", "attachments": "x"},
+            token=token,
+        )
+        check(code == 400 and json_body(body, "gbk").get("error") == "ATTACHMENTS_INVALID",
+              "a non-array attachments field is rejected")
+        code, _, body = http(
+            port, "POST", "/chat",
+            payload={"text": "too many", "attachments": [{"path": str(notes)}] * 17},
+            token=token,
+        )
+        check(code == 400 and json_body(body, "gbk").get("error") == "ATTACHMENTS_TOO_MANY",
+              "more than 16 attachments are rejected")
+        check(len(bridge.records) == before_records,
+              "rejected chat requests never reach the native bridge")
+
+        # ---- device-initiated /upload?name= (toolbox/outbox/screenshot) ----
+        direct_payload = b"direct toolbox upload\n"
+        direct_sha = hashlib.sha256(direct_payload).hexdigest()
+        direct_crc = f"{zlib.crc32(direct_payload) & 0xFFFFFFFF:08x}"
+        code, _, body = octet_http(
+            port,
+            f"/upload?name=up_direct.txt&offset=0&total={len(direct_payload)}",
+            direct_payload, token=token,
+            extra_headers={"X-Content-SHA256": direct_sha,
+                           "X-Content-CRC32": direct_crc},
+        )
+        direct = json_body(body, "gbk")
+        direct_path = Path(str(direct.get("path") or ""))
+        check(code == 200 and direct.get("complete") is True
+              and direct.get("direct") is True and direct.get("name") == "up_direct.txt",
+              "direct /upload?name= accepts a device-initiated chunked upload")
+        check(direct_path.is_file() and direct_path.read_bytes() == direct_payload
+              and direct_path.name == "up_direct.txt"
+              and direct_path.parent.resolve() == pulls.resolve(),
+              "the direct upload lands byte-identically inside pulls/<device_id>/")
+        code, _, body = octet_http(
+            port,
+            f"/upload?name=up_direct.txt&offset=0&total={len(direct_payload)}",
+            direct_payload, token=token,
+            extra_headers={"X-Content-SHA256": direct_sha,
+                           "X-Content-CRC32": direct_crc},
+        )
+        direct_again = json_body(body, "gbk")
+        check(code == 200 and direct_again.get("name") == "up_direct_1.txt"
+              and Path(str(direct_again.get("path"))).is_file(),
+              "a colliding direct upload gets a unique suffix instead of overwriting")
+        for bad_name, expected_error in (
+            ("..%2Fevil.txt", "REMOTE_NAME_PATH"),
+            ("CON", "PATH_RESERVED"),
+        ):
+            code, _, body = octet_http(
+                port, f"/upload?name={bad_name}&offset=0&total=1", b"x",
+                token=token,
+                extra_headers={"X-Content-SHA256": hashlib.sha256(b"x").hexdigest(),
+                               "X-Content-CRC32": f"{zlib.crc32(b'x') & 0xFFFFFFFF:08x}"},
+            )
+            error = json_body(body, "gbk").get("error")
+            check(code == 400 and error == expected_error,
+                  f"direct /upload rejects unsafe name {bad_name} with {expected_error}")
+        code, _, body = octet_http(port, "/upload?offset=0&total=0", b"", token=token)
+        check(code == 400 and json_body(body, "gbk").get("error") == "NAME_REQUIRED",
+              "direct /upload requires the name query parameter")
+
+        index_text = (REPO / "dsh98_native_plugin" / "index.js").read_text(encoding="utf-8")
+        daemon_text = (REPO / "dsh98_plugin" / "core" / "daemon.py").read_text(encoding="utf-8")
+        check("retro_screenshot" in index_text and "SCREENSHOT_TOOL" in index_text
+              and "ctx.tools.register(SCREENSHOT_TOOL)" in index_text
+              and "screen.capture" in index_text,
+              "index.js registers the retro_screenshot native tool for screen.capture")
+        check("validate_chat_attachments" in daemon_text
+              and "ATTACHMENT_PATH_INVALID" in daemon_text
+              and "ATTACHMENT_HASH_MISMATCH" in daemon_text,
+              "daemon validates pulls attachment paths and digests before forwarding to the bridge")
+        check("bmpToPng" in index_text and "admitPromptContent" in index_text
+              and "image/png" in index_text,
+              "bridge transcodes BMP screenshots and admits base64 image content for llm.stream")
+
+        # ---- native bridge read-only helper + BMP->PNG base64 admission ---
+        node = shutil.which("node")
+        if node is not None:
+            script = """
+import fs from 'node:fs'
+import zlib from 'node:zlib'
+import { resolvePullAttachmentPath, buildPullAttachmentContent, bmpToPng } from __INDEX__
+const DATA_ROOT = __ROOT__
+const DEVICE = __DEVICE__
+const SHOT = __SHOT__
+const NOTES = __NOTES__
+const FOREIGN = __FOREIGN__
+const OTHER = __OTHER__
+const SHOT_SHA = __SHOT_SHA__
+const NOTES_SHA = __NOTES_SHA__
+const shotBuffer = fs.readFileSync(SHOT)
+const png = bmpToPng(shotBuffer)
+const pngSig = png.subarray(0, 8).toString('hex')
+const pngWidth = png.readUInt32BE(16)
+const pngHeight = png.readUInt32BE(20)
+function makeBitfieldBmp() {
+  const width = 2
+  const height = 2
+  const stride = 4
+  const pixelOffset = 66
+  const pixelSize = stride * height
+  const buf = Buffer.alloc(pixelOffset + pixelSize)
+  buf.write('BM', 0, 'ascii')
+  buf.writeUInt32LE(buf.length, 2)
+  buf.writeUInt32LE(pixelOffset, 10)
+  buf.writeUInt32LE(40, 14)
+  buf.writeInt32LE(width, 18)
+  buf.writeInt32LE(height, 22)
+  buf.writeUInt16LE(1, 26)
+  buf.writeUInt16LE(16, 28)
+  buf.writeUInt32LE(3, 30)
+  buf.writeUInt32LE(pixelSize, 34)
+  buf.writeUInt32LE(0xF800, 54)
+  buf.writeUInt32LE(0x07E0, 58)
+  buf.writeUInt32LE(0x001F, 62)
+  const values = [0xF800, 0x07E0, 0x001F, 0xFFFF]
+  values.forEach((value, index) => buf.writeUInt16LE(value, pixelOffset + index * 2))
+  return buf
+}
+function pngRaw(pngBuffer) {
+  const length = pngBuffer.readUInt32BE(33)
+  const dataStart = 33 + 8
+  return zlib.inflateSync(pngBuffer.subarray(dataStart, dataStart + length))
+}
+const bitfieldPng = bmpToPng(makeBitfieldBmp())
+const bitfieldRaw = pngRaw(bitfieldPng)
+const seen = []
+const fakeAttachments = {
+  async admitPromptContent(parts) {
+    return parts.map((part) => {
+      if (part.type === 'text') return part
+      seen.push({
+        type: part.type,
+        mediaType: part.mediaType,
+        name: part.name,
+        base64: part.data,
+        decodedIsPng: Buffer.from(part.data, 'base64').subarray(0, 8).toString('hex') === pngSig,
+        base64IsCanonical: Buffer.from(part.data, 'base64').toString('base64') === part.data,
+      })
+      return {
+        type: 'image',
+        attachment: {
+          attachmentId: 'sha256:' + SHOT_SHA,
+          mediaType: part.mediaType,
+          bytes: Buffer.from(part.data, 'base64').length,
+          width: pngWidth,
+          height: pngHeight,
+          name: part.name,
+        },
+      }
+    })
+  },
+}
+const ctx = { get(name) { return name === 'attachments' ? fakeAttachments : undefined } }
+function rejected(fn) {
+  try { fn(); return false } catch { return true }
+}
+const result = {
+  accepted: resolvePullAttachmentPath(DEVICE, SHOT).path,
+  rejectedForeign: rejected(() => resolvePullAttachmentPath(DEVICE, FOREIGN)),
+  rejectedOtherDevice: rejected(() => resolvePullAttachmentPath(DEVICE, OTHER)),
+  rejectedMissing: rejected(() => resolvePullAttachmentPath(DEVICE, SHOT + '.missing')),
+  pngSig,
+  pngWidth,
+  pngHeight,
+  bitfieldSig: bitfieldPng.subarray(0, 8).toString('hex'),
+  bitfieldWidth: bitfieldPng.readUInt32BE(16),
+  bitfieldHeight: bitfieldPng.readUInt32BE(20),
+  bitfieldTopBlue: [...bitfieldRaw.subarray(1, 4)],
+  bitfieldTopWhite: [...bitfieldRaw.subarray(4, 7)],
+  seen,
+  parts: null,
+  builtRejectedForeign: false,
+  builtRejectedDigest: false,
+}
+const built = await buildPullAttachmentContent(ctx, DEVICE, [
+  { path: SHOT, sha256: SHOT_SHA },
+  { path: NOTES, sha256: NOTES_SHA },
+], { pushLimit: 2 * 1024 * 1024 })
+result.parts = built.parts.map((part) => part.type === 'image'
+  ? { type: 'image', mediaType: part.attachment.mediaType,
+      attachmentId: part.attachment.attachmentId,
+      bytes: part.attachment.bytes }
+  : { type: 'text', text: part.text })
+result.imageCount = built.imageCount
+result.summaries = built.summaries
+try {
+  await buildPullAttachmentContent(ctx, DEVICE, [{ path: FOREIGN }], { pushLimit: 2 * 1024 * 1024 })
+} catch { result.builtRejectedForeign = true }
+try {
+  await buildPullAttachmentContent(ctx, DEVICE, [{ path: SHOT, sha256: '0'.repeat(64) }],
+    { pushLimit: 2 * 1024 * 1024 })
+} catch { result.builtRejectedDigest = true }
+console.log(JSON.stringify(result))
+"""
+            script = (script
+                      .replace("__INDEX__", json.dumps((REPO / "dsh98_native_plugin" / "index.js").as_uri()))
+                      .replace("__ROOT__", json.dumps(root))
+                      .replace("__DEVICE__", json.dumps(device_id))
+                      .replace("__SHOT__", json.dumps(str(shot)))
+                      .replace("__NOTES__", json.dumps(str(notes)))
+                      .replace("__FOREIGN__", json.dumps(str(foreign)))
+                      .replace("__OTHER__", json.dumps(str(other_file)))
+                      .replace("__SHOT_SHA__", json.dumps(shot_sha))
+                      .replace("__NOTES_SHA__", json.dumps(notes_sha)))
+            env = dict(os.environ)
+            env["DSH98_DATA_DIR"] = root
+            env["DSH98_REPO_ROOT"] = str(REPO)
+            completed = subprocess.run(
+                [node, "--input-type=module", "-e", script],
+                cwd=str(REPO), env=env, capture_output=True, text=True, timeout=45,
+            )
+            check(completed.returncode == 0,
+                  f"node imports the bridge attachment helpers ({completed.stderr[-300:]})")
+            outcome = json.loads(completed.stdout.strip().splitlines()[-1])
+            check(Path(outcome["accepted"]).resolve() == shot.resolve(),
+                  "native bridge resolves a valid pulls attachment inside pulls/<device_id>/")
+            check(outcome["rejectedForeign"] and outcome["rejectedOtherDevice"]
+                  and outcome["rejectedMissing"],
+                  "native bridge rejects paths outside pulls/<device_id>/ and missing files")
+            check(outcome["pngSig"] == "89504e470d0a1a0a"
+                  and outcome["pngWidth"] == 8 and outcome["pngHeight"] == 8,
+                  "BMP screenshot is transcoded into a valid PNG with the original dimensions")
+            check(outcome["bitfieldSig"] == "89504e470d0a1a0a"
+                  and outcome["bitfieldWidth"] == 2 and outcome["bitfieldHeight"] == 2
+                  and outcome["bitfieldTopBlue"] == [0, 0, 255]
+                  and outcome["bitfieldTopWhite"] == [255, 255, 255],
+                  "16-bit BI_BITFIELDS BMP masks decode to the expected RGB PNG pixels")
+            check(len(outcome["seen"]) == 1 and outcome["seen"][0]["mediaType"] == "image/png"
+                  and outcome["seen"][0]["decodedIsPng"]
+                  and outcome["seen"][0]["base64IsCanonical"],
+                  "screenshot PNG is admitted as canonical base64 image content")
+            text_parts = [part for part in outcome["parts"] if part["type"] == "text"]
+            image_parts = [part for part in outcome["parts"] if part["type"] == "image"]
+            check(len(image_parts) == 1 and image_parts[0]["mediaType"] == "image/png"
+                  and image_parts[0]["attachmentId"].startswith("sha256:"),
+                  "attachment content contains a multimodal image block bound to the attachment ref")
+            check(text_parts and "hello pulls attachment" in text_parts[0]["text"],
+                  "text pulls attachment is embedded as bounded text content")
+            check(outcome["imageCount"] == 1 and any("shot_test.bmp" in item
+                                                     for item in outcome["summaries"]),
+                  "bridge reports image count and attachment summaries")
+            check(outcome["builtRejectedForeign"] and outcome["builtRejectedDigest"],
+                  "bridge re-validates path and SHA-256 before reading attachments")
+        else:
+            print("  SKIP node is not on PATH; native attachment helper checks not exercised")
+    finally:
+        bridge.close()
+        if started:
+            try:
+                manager.stop()
+            except Exception as exc:
+                print(f"  cleanup: Milestone 2 daemon stop failed: {exc}")
+        time.sleep(0.6)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1514,7 +2282,8 @@ def main() -> int:
     started = time.time()
     tests = [test_security_unit, test_singleton, test_restart_persistence, test_integration,
              test_sessions_unit, test_sessions_integration, test_native_bridge_history,
-             test_v130_tiering_unit]
+             test_v130_tiering_unit, test_v140_transfer_unit,
+             test_v140_milestone2_pulls_chat]
     for test in tests:
         try:
             test()

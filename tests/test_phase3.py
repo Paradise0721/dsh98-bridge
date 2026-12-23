@@ -199,6 +199,9 @@ typedef void *HCURSOR;
 typedef void *HBRUSH;
 typedef void *HFONT;
 typedef void *HMENU;
+typedef void *HDC;
+typedef void *HBITMAP;
+typedef void *HGDIOBJ;
 typedef void *LPVOID;
 typedef char *LPSTR;
 typedef const char *LPCSTR;
@@ -216,8 +219,9 @@ typedef struct _MEMORYSTATUS { DWORD dwLength; DWORD dwMemoryLoad; DWORD dwTotal
 typedef struct _OSVERSIONINFOA { DWORD dwOSVersionInfoSize; DWORD dwMajorVersion;
     DWORD dwMinorVersion; DWORD dwBuildNumber; DWORD dwPlatformId;
     char szCSDVersion[128]; } OSVERSIONINFOA;
+typedef struct _FILETIME { DWORD dwLowDateTime; DWORD dwHighDateTime; } FILETIME;
 typedef struct _WIN32_FIND_DATAA { DWORD dwFileAttributes; DWORD nFileSizeLow;
-    DWORD nFileSizeHigh; char cFileName[260]; } WIN32_FIND_DATAA;
+    DWORD nFileSizeHigh; FILETIME ftLastWriteTime; char cFileName[260]; } WIN32_FIND_DATAA;
 typedef struct _STARTUPINFOA { DWORD cb; DWORD dwFlags; WORD wShowWindow; } STARTUPINFOA;
 typedef struct _PROCESS_INFORMATION { HANDLE hProcess; HANDLE hThread; DWORD dwProcessId;
     DWORD dwThreadId; } PROCESS_INFORMATION;
@@ -250,6 +254,14 @@ typedef struct _EVENTLOGRECORD { DWORD Length; DWORD Reserved; DWORD RecordNumbe
     WORD NumStrings; WORD EventCategory; WORD ReservedFlags; DWORD ClosingRecordNumber;
     DWORD StringOffset; DWORD UserSidLength; DWORD UserSidOffset; DWORD DataLength;
     DWORD DataOffset; } EVENTLOGRECORD;
+typedef struct _GUID { DWORD Data1; WORD Data2; WORD Data3; BYTE Data4[8]; } GUID;
+typedef struct tagBITMAPINFOHEADER { DWORD biSize; long biWidth; long biHeight;
+    WORD biPlanes; WORD biBitCount; DWORD biCompression; DWORD biSizeImage;
+    long biXPelsPerMeter; long biYPelsPerMeter; DWORD biClrUsed;
+    DWORD biClrImportant; } BITMAPINFOHEADER;
+typedef struct tagRGBQUAD { BYTE rgbBlue; BYTE rgbGreen; BYTE rgbRed;
+    BYTE rgbReserved; } RGBQUAD;
+typedef struct tagBITMAPINFO { BITMAPINFOHEADER bmiHeader; RGBQUAD bmiColors[1]; } BITMAPINFO;
 """
 
 
@@ -608,8 +620,8 @@ def test_source_static() -> str:
     check("memory_total_kb" not in code and "dwTotalPhys / 1024" not in code,
           "client never mislabels GlobalMemoryStatus bytes as KB")
     check("memory_total_bytes" in code and "memory_total_mb" in code
-          and "bytes_to_mb" in code and "1048576.0" in code,
-          "client stores physical memory in bytes and converts to MB with /1048576")
+          and "bytes_to_mb" in code and "524288UL" in code and "1048576UL" in code,
+          "client stores physical memory in bytes and rounds MB with safe 32-bit arithmetic")
     check("GetDiskFreeSpaceExA" in code and "GetProcAddress" in code
           and "GetDiskFreeSpaceA" in code,
           "client prefers dynamically loaded GetDiskFreeSpaceExA with a 9x fallback")
@@ -647,8 +659,8 @@ def test_source_static() -> str:
           "the reader window exposes prev/next controls")
 
     # --- v1.2.0: new conversation, archive dialog, session transcript ----
-    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.3\.0"', code) is not None,
-          "client version constant is 1.3.0 (runtime OS adaptation release)")
+    check(re.search(r'#define\s+DSH98_CLIENT_VERSION\s+"1\.4\.0"', code) is not None,
+          "client version constant is 1.4.0 (resume + controlled pull release)")
     check("1.1.0" not in code and "1.1.0.0" not in resource_text,
           "no stale 1.1.0 version string remains")
     check("IDC_NEWCHAT" in code and "IDC_ARCHIVE" in code
@@ -669,8 +681,8 @@ def test_source_static() -> str:
           "worker results return to the UI thread through WM_APP messages")
     check("open_viewer" in code and "session_" in code and "chat_inbox_latest" in code,
           "查看全文 prefers the continuous session transcript with a chat_*.txt fallback")
-    check("1,3,0,0" in resource_text and "1.3.0.0" in resource_text,
-          "client/dsh98.rc carries version 1.3.0.0")
+    check("1,4,0,0" in resource_text and "1.4.0.0" in resource_text,
+          "client/dsh98.rc carries version 1.4.0.0")
 
     # --- v1.2.1: thread-safe CRT heap and minimised layout guards --------
     check("_imthread" in code and "g_crt_mt_startup" in code,
@@ -727,8 +739,9 @@ def test_source_static() -> str:
 
     # --- v1.3.0 audit reject fixes (B1/B2/B3/M1/M4/M5) --------------------
     check("dl_consume_body" in code and "body_in_headers" in code
-          and "headers[DSH98_DOWNLOAD_BUF]" in code,
-          "B1: coalesced response header/body bytes are split and written as body")
+          and "headers = (char *)malloc(DSH98_DOWNLOAD_BUF)" in code
+          and "buffer = (unsigned char *)malloc(DSH98_DOWNLOAD_BUF)" in code,
+          "B1: coalesced header/body bytes are split and written as body from heap buffers")
     check("CREATE_NO_WINDOW" in code and "creation_flags" in code
           and "runtime_is_nt5() ? CREATE_NO_WINDOW : 0" in code,
           "B2: NT5 COMSPEC children use CREATE_NO_WINDOW (Win9x keeps SW_HIDE only)")
@@ -747,6 +760,125 @@ def test_source_static() -> str:
           "M7: event-log strings are bounded by record->Length")
     check("truncated = 1" in code and '\\"truncated\\":%d' in text,
           "M4/M5: proc/diag output sets truncated before closing the JSON")
+
+    # --- v1.4.0: resumable .part download, fs.pull upload, task details ----
+    check("resume_offset" in code and "resume_crc32" in code
+          and "X-Resume-Accepted" in code and "resume_pending" in code
+          and "resume_crc_text" in code,
+          "v1.4.0: client resumes a .part after prefix CRC confirmation (206/X-Resume-Accepted)")
+    check('fopen(part, "ab")' in code and 'fopen(part, "wb")' in code
+          and "524288UL" in code and "1048576UL" in code,
+          "v1.4.0: resume appends to .part, restarts truncated at zero, and rounds MB")
+    check('\\"fs.pull\\"' in text and "task_fs_pull" in code
+          and "http_upload_chunk" in code and "/upload?task_id=%s&offset=%ld&total=%ld" in text,
+          "v1.4.0: client advertises fs.pull and streams files to POST /upload")
+    check("DSH98_PUSH_LIMIT_WIN9X" in code and "DSH98_PUSH_LIMIT_NT5" in code
+          and "http_upload_chunk" in code and "DSH98_UPLOAD_BUF" in code,
+          "v1.4.0: client enforces 2 MiB / 25 MiB pull limits with 8 KB streaming reads")
+    check("LBN_DBLCLK" in code and "show_task_detail" in code
+          and "task_detail_ring" in code and '"任务详情"' in text,
+          "v1.4.0: double-clicking a task row opens the full redacted-capable detail dialog")
+    check("LBS_NOTIFY" in code and "list_style | WS_TABSTOP | LBS_NOTIFY" in code,
+          "v1.4.0 audit: the task LISTBOX creation style includes LBS_NOTIFY")
+    check("out = NULL" in code and "goto cleanup" in code
+          and "if (out != NULL)" in code,
+          "v1.4.0 audit: a failed 409 restart sets out=NULL and uses the guarded cleanup path")
+    check("meta.full_sha[0] == '\\0' || !str_ieq(meta.full_sha, expect_sha)" in code,
+          "v1.4.0 audit: resume requires the whole-file SHA header when one is declared")
+    check('"CONIN$"' in code and '"CONOUT$"' in code,
+          "v1.4.0 audit: reserved device names include CONIN$ and CONOUT$")
+
+    # --- v1.4.0 Milestone 2 Gate 2 dual-hardware fixes --------------------
+    check(re.search(r"#define\s+DSH98_DN_STARTED\s+0x00000008UL", code) is not None
+          and "0x00000001UL" not in code[
+              code.find("DSH98_DN_STARTED"):code.find("DSH98_DN_STARTED") + 40],
+          "Gate 2: DSH98_DN_STARTED uses the real DN_STARTED bit 0x00000008")
+    check("pnp_problem_is_anomaly" in code
+          and "if (!pnp_problem_is_anomaly(status, problem))" in code
+          and "return problem != 0UL;" in code
+          and "(status & DSH98_DN_STARTED) != 0UL && problem == 0UL" not in code
+          and "异常 PnP 设备数量" in text,
+          "Gate 2: [1] reports only Problem!=0 nodes; DN_STARTED is never a health test")
+    check("probe_buf[DSH98_DOWNLOAD_BUF]" not in code
+          and "unsigned char buffer[DSH98_DOWNLOAD_BUF]" not in code
+          and "char headers[DSH98_DOWNLOAD_BUF]" not in code
+          and "probe_buf = (unsigned char *)malloc(DSH98_DOWNLOAD_BUF)" in code
+          and "chat_text = (char *)malloc(DSH98_CHAT_MAX)" in code
+          and "headers = (char *)malloc(DSH98_DOWNLOAD_BUF)" in code,
+          "Gate 2: download/probe/chat buffers are off the 64 KB XP worker stack")
+    check("path_canonical_existing" in code
+          and 'GetProcAddress' in code
+          and re.search(r'GetModuleHandleA\("kernel32\.dll"\)', code) is not None
+          and re.search(r'GetProcAddress\s*\(\s*module,\s*"GetLongPathNameA"\s*\)',
+                        code) is not None,
+          "Gate 2: GetLongPathNameA is resolved dynamically (Win98/XP compatible fallback)")
+    check("path_canonical_existing(path, canonical, sizeof(canonical))" in code
+          and "str_ieq(seen[index], canonical)" in code
+          and "str_copy(seen[*seen_count], MAX_PATH * 2, canonical)" in code
+          and "toolbox_dir_bytes(canonical, 0, budget, &hit)" in code,
+          "Gate 2: [3] normalises case/trailing separators and de-duplicates canonical dirs")
+    check("else if (also_chat)" in code
+          and "已上传但未附带到本次分析" in text
+          and "toolbox_run_upload(conn, choice == 6 ? 1 : 0)" in code,
+          "Gate 2: the attachment-limit notice is emitted only by [6] upload-and-analyse")
+
+    # --- v1.4.0 Milestone 2: local toolbox, diagnostics and screenshots ----
+    check("IDC_TOOLBOX" in code and '"工具箱"' in text and "toolbox_armed" in code
+          and "toolbox_log_menu" in code and "toolbox_dispatch" in code,
+          "v1.4.0 M2: native 工具箱 button arms the local numbered toolbox state")
+    check("DSH98_OUTBOX_DIR" in code and "ensure_client_directories" in code
+          and "outbox 目录为空" in text and "client_upload_direct" in code
+          and "/upload?name=%s&offset=%ld&total=%ld" in text,
+          "v1.4.0 M2: outbox is created at startup and pushed through the direct /upload channel")
+    check('LoadLibraryA("setupapi.dll")' in text and 'LoadLibraryA("cfgmgr32.dll")' in text
+          and "SetupDiGetClassDevsA" in text and "CM_Get_DevNode_Status" in text
+          and "LoadFail" in text and "InitFail" in text and "VEN_" in text
+          and "DEV_" in text,
+          "v1.4.0 M2: driver check resolves setupapi/cfgmgr32 dynamically and filters BOOTLOG failures")
+    check("1001" in code and "1003" in code and "Minidump" in text
+          and "FAULTLOG.TXT" in text and "BOOTLOG.TXT" in text
+          and "toolbox_collect_bsod_nt5" in code and "toolbox_collect_bsod_win9x" in code,
+          "v1.4.0 M2: BSOD screening covers NT5 1001/1003 + Minidump and Win9x FAULTLOG/BOOTLOG")
+    check("$NtUninstall" in text and "Temporary Internet Files" in text
+          and "只读扫描，未执行任何删除" in text and "toolbox_dir_bytes" in code
+          and "toolbox_collect_disk" in code,
+          "v1.4.0 M2: space cleanup is a pure read-only scan of the system drive")
+    check("GetDC(NULL)" in code and "CreateCompatibleBitmap" in code and "BitBlt" in code
+          and "GetDIBits" in code and "shot_%04d%02d%02d_%02d%02d%02d.bmp" in text,
+          "v1.4.0 M2: screenshots use pure Win32 GDI and timestamped BMP names")
+    check("SW_MINIMIZE" in code and "SW_RESTORE" in code and "Sleep(300)" in code
+          and "DSH98_BMP_SOFT_LIMIT" in code and "bpp = 16" in code and "bpp = 8" in code
+          and "palette" in code,
+          "v1.4.0 M2: screenshots minimize/restore and drop to 16/8-bit under Win98 limits")
+    check('"screen.capture\\"' in text and "task_screen_capture" in code
+          and 'strcmp(kind, "screen.capture") == 0' in code,
+          "v1.4.0 M2: screen.capture is registered and executed by the client")
+    check("toolbox_chat" in code and "client_chat_full" in code
+          and '\\"attachments\\":' in text and '\\"screenshot\\":true' in text,
+          "v1.4.0 M2: /chat carries upload attachment metadata and the screenshot flag")
+    check("ShowWindow(g_main_hwnd" not in code
+          and "SetForegroundWindow(g_main_hwnd" not in code
+          and "DSH98_WM_UI_ACTION" in code
+          and "ui_request_window_action" in code
+          and "ShowWindow(hwnd, SW_MINIMIZE)" in code
+          and "ShowWindow(hwnd, SW_RESTORE)" in code,
+          "v1.4.0 M2 gate: minimize/restore runs on the UI thread via PostMessage, never from the worker")
+    check("SelectObject(memory_dc, old_bitmap);" in code
+          and "old_bitmap = NULL;" in code
+          and code.find("SelectObject(memory_dc, old_bitmap);")
+          < code.find("GetDIBits(memory_dc, bitmap"),
+          "v1.4.0 M2 gate: the old bitmap is restored before GetDIBits (API contract)")
+    check("DSH98_TOOLBOX_MAX_ATTACHMENTS" in code
+          and "attachment_count < DSH98_TOOLBOX_MAX_ATTACHMENTS" in code
+          and "uploaded > attachment_count" in code
+          and "本次分析仅附带前" in text
+          and "toolbox_trim_report(&prompt, 28000)" in code
+          and "toolbox_trim_report(&prompt, 32000)" in code,
+          "v1.4.0 M2 gate: [6] caps attachments at 16 and trims the prompt GBK-safely")
+    check("toolbox_trim_report(&report, (size_t)DSH98_TOOLBOX_REPORT_MAX)" in code
+          and "toolbox_trim_report(&report, 14000)" not in code
+          and "#define DSH98_TOOLBOX_REPORT_MAX 6144" in code,
+          "v1.4.0 M2 gate: [4] report stays within the 6 KB toolbox budget")
 
     # --- v1.2.0 demo/redaction mode --------------------------------------
     check("IDC_HIDE" in code and '"隐藏敏感信息"' in text and "BS_AUTOCHECKBOX" in code,
@@ -818,6 +950,8 @@ def test_pe() -> None:
           "the binary embeds the Chinese UI labels as GBK bytes")
     check("WS2_32.dll" not in {name.upper() for name in summary["imports"]},
           "no Winsock 2 (ws2_32) dependency")
+    check("setupapi.dll" not in imports and "cfgmgr32.dll" not in imports,
+          "setupapi/cfgmgr32 are resolved dynamically (no static imports that break Win98)")
     check(resource_present(EXE, 3, 1), "RT_ICON id 1 is embedded in client/dsh98.exe")
     check(resource_present(EXE, 14, 1), "RT_GROUP_ICON id 1 is embedded in client/dsh98.exe")
     check(resource_present(EXE, 16, 1), "RT_VERSION id 1 is embedded in client/dsh98.exe")
@@ -946,6 +1080,21 @@ def gui_show_window(hwnd: int, command: int) -> bool:
     return bool(user32.ShowWindow(ctypes.c_void_p(hwnd), command))
 
 
+def gui_is_iconic(hwnd: int) -> bool:
+    """IsIconic across processes (true while the window is minimized)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_int
+    return bool(user32.IsIconic(ctypes.c_void_p(hwnd)))
+
+
+def gui_is_visible(hwnd: int) -> bool:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_int
+    return bool(user32.IsWindowVisible(ctypes.c_void_p(hwnd)))
+
+
 def gui_checkbox_state(hwnd: int) -> int:
     """BM_GETCHECK for a Win32 checkbox."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1010,6 +1159,55 @@ def gui_list_item(hwnd: int, index: int, max_chars: int = 512) -> str:
     user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0189, index,
                         ctypes.cast(buffer, ctypes.c_void_p))
     return buffer.value
+
+
+def gui_window_style(hwnd: int) -> int:
+    """GWL_STYLE of a Win32 window/control (cross-process read)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    return int(user32.GetWindowLongW(ctypes.c_void_p(hwnd), -16))  # GWL_STYLE
+
+
+def gui_list_double_click(hwnd: int, index: int) -> None:
+    """Post a real WM_LBUTTONDBLCLK over the given LISTBOX row."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0186, index, None)  # LB_SETCURSEL
+    user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0197, index, None)  # LB_SETTOPINDEX
+    height = int(user32.SendMessageW(ctypes.c_void_p(hwnd), 0x01A1, index, None))  # LB_GETITEMHEIGHT
+    if height <= 0:
+        height = 16
+    x = 4
+    y = max(1, height // 2)
+    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_size_t]
+    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0203, 1, lparam)  # WM_LBUTTONDBLCLK, MK_LBUTTON
+
+
+def gui_child_texts(hwnd: int) -> list[str]:
+    """Collect WM_GETTEXT from every child control (works across processes)."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.EnumChildWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    user32.SendMessageW.restype = ctypes.c_size_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_void_p]
+    texts: list[str] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def callback(child: int, _lparam: int) -> int:
+        buffer = ctypes.create_unicode_buffer(4096)
+        user32.SendMessageW(ctypes.c_void_p(child), 0x000D, 4096,
+                            ctypes.cast(buffer, ctypes.c_void_p))
+        if buffer.value:
+            texts.append(buffer.value)
+        return 1
+
+    user32.EnumChildWindows(ctypes.c_void_p(hwnd), callback_type(callback), None)
+    return texts
 
 
 def daemon_ipc(manager: DaemonManager, port: int, method: str, path: str,
@@ -1093,6 +1291,72 @@ def test_hash_vectors() -> None:
               f"SHA-256 matches hashlib for the {name} vector (state/{len(payload)} bytes)")
         check(fields.get("crc") == f"{zlib.crc32(payload) & 0xFFFFFFFF:08x}",
               f"CRC32 matches zlib for the {name} vector")
+
+
+def test_v140_precision() -> None:
+    section("v1.4.0: bytes_to_mb rounds to nearest MiB")
+    exit_code, output = run_command([str(HARNESS), "--mb-selftest"], timeout=60)
+    check(exit_code == 0, "MB rounding self-test exits 0")
+    lines = {}
+    for line in output.splitlines():
+        if not line.startswith("TESTMB "):
+            continue
+        fields = parse_test_line(line)
+        if "bytes" in fields:
+            lines[fields["bytes"]] = fields
+    check(lines.get("535719936", {}).get("mb") == "511"
+          and lines.get("535719936", {}).get("ok") == "1",
+          "535,719,936 bytes rounds to 511 MB instead of truncating to 510")
+    check(lines.get("524288", {}).get("mb") == "1"
+          and lines.get("524287", {}).get("mb") == "0",
+          "half-MiB boundary rounds up and just below rounds down")
+    check(lines.get("1048576", {}).get("mb") == "1"
+          and lines.get("26214400", {}).get("mb") == "25",
+          "exact MiB multiples stay exact")
+
+
+def test_path_dedupe() -> None:
+    section("v1.4.0 M2 Gate 2: tool-box [3] temp path canonicalisation")
+    exit_code, output = run_command([str(HARNESS), "--path-selftest"], timeout=60)
+    check(exit_code == 0, "path canonicalisation self-test exits 0")
+    line = next((entry for entry in output.splitlines()
+                 if entry.startswith("TESTPATH ")), None)
+    check(line is not None, "harness prints a TESTPATH result line")
+    fields = parse_test_line(line or "")
+    check(fields.get("api") in ("0", "1"),
+          "GetLongPathNameA availability is reported (dynamic load, fallback allowed)")
+    check(fields.get("normalize") == "1" and fields.get("case") == "1"
+          and fields.get("trailing") == "1" and fields.get("ok") == "1",
+          "case-insensitive and trailing-backslash variants canonicalise identically")
+    check(fields.get("short_long") in ("0", "1"),
+          "short/long path comparison reports whether an 8.3 alias was available")
+    check(fields.get("short_long") == "1",
+          "the Windows 8.3 short alias canonicalises to the same long directory")
+
+
+def test_pnp_filter() -> None:
+    section("v1.4.0 M2 Gate 2: tool-box [1] PnP Problem filter")
+    exit_code, output = run_command([str(HARNESS), "--pnp-selftest"], timeout=60)
+    check(exit_code == 0, "PnP anomaly self-test exits 0")
+    rows: dict[tuple[str, str], dict[str, str]] = {}
+    for line in output.splitlines():
+        if not line.startswith("TESTPNP "):
+            continue
+        fields = parse_test_line(line)
+        rows[(fields.get("status", ""), fields.get("problem", ""))] = fields
+    check(len(rows) >= 7, "PnP self-test covers the XP incident status/problem pairs")
+    check(all(fields.get("ok") == "1" for fields in rows.values()),
+          "every PnP anomaly predicate case matches its expected result")
+    check(rows.get(("0x1802000", "0"), {}).get("anomaly") == "0"
+          and rows.get(("0x41802000", "0"), {}).get("anomaly") == "0",
+          "XP Code 0 devices without DN_STARTED are not reported as anomalies")
+    check(rows.get(("0x0", "0"), {}).get("anomaly") == "0"
+          and rows.get(("0x8", "0"), {}).get("anomaly") == "0",
+          "Problem=0 is normal regardless of whether DN_STARTED is set")
+    check(rows.get(("0x0", "24"), {}).get("anomaly") == "1"
+          and rows.get(("0x8", "10"), {}).get("anomaly") == "1"
+          and rows.get(("0x1802000", "28"), {}).get("anomaly") == "1",
+          "non-zero Problem codes are still reported, including Code 10/24/28")
 
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1496,27 @@ def download(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
             return int(response.status), {k.lower(): v for k, v in response.headers.items()}, response.read()
     except urllib.error.HTTPError as exc:
         return int(exc.code), {}, exc.read()
+
+
+def http_post_gbk(port: int, path: str, payload: dict[str, Any],
+                  token: Optional[str] = None) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload, ensure_ascii=False).encode("gbk", errors="replace")
+    headers = {"Content-Type": "application/json; charset=gbk"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                     method="POST", headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=15) as response:
+            body = response.read()
+            return int(response.status), json.loads(body.decode("gbk", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        try:
+            return int(exc.code), json.loads(body.decode("gbk", errors="replace"))
+        except Exception:
+            return int(exc.code), {}
 
 
 def prepare_client_share() -> bytes:
@@ -1809,6 +2094,41 @@ def test_end_to_end() -> None:
                              timeout=20, interval=0.2),
                   "the status bar reports 待处理任务 0 once both downloads finished")
 
+            # v1.4.0 audit: the task LISTBOX must carry LBS_NOTIFY, and a real
+            # WM_LBUTTONDBLCLK on a completed file.download row must open the
+            # native 任务详情 MessageBox with the full task fields.
+            tasks_style = gui_window_style(tasks_list or 0)
+            check(bool(tasks_style & 0x0001),
+                  "任务记录 LISTBOX window style includes LBS_NOTIFY (0x0001)")
+            task_rows = [gui_list_item(tasks_list or 0, row)
+                         for row in range(gui_list_count(tasks_list or 0))]
+            download_index = next(
+                (row for row, text in enumerate(task_rows)
+                 if "file.download" in text and "完成" in text),
+                None,
+            )
+            check(download_index is not None,
+                  "a completed file.download row is available for the double-click test")
+            gui_list_double_click(tasks_list or 0, download_index or 0)
+            detail_dialog = find_client_window(gui_process.pid, "任务详情", timeout=15)
+            check(detail_dialog is not None,
+                  "real WM_LBUTTONDBLCLK on the task LISTBOX opens the 任务详情 dialog")
+            detail_text = "\n".join(gui_child_texts(detail_dialog or 0)) if detail_dialog else ""
+            check("任务 ID:" in detail_text and "能力类型:" in detail_text
+                  and "file.download" in detail_text,
+                  "任务详情 shows the task id and capability type")
+            check("boot-download.exe" in detail_text and "SHA-256:" in detail_text
+                  and "CRC32:" in detail_text and "字节数:" in detail_text,
+                  "任务详情 shows the full filename, byte count, SHA-256 and CRC32")
+            if detail_dialog:
+                user32.PostMessageW(ctypes.c_void_p(detail_dialog), 0x0010, 0, 0)  # WM_CLOSE
+            check(wait_until(
+                lambda: find_client_window(gui_process.pid, "任务详情", timeout=0.1) is None,
+                timeout=10, interval=0.2),
+                "the 任务详情 MessageBox closes cleanly")
+            check(gui_process.poll() is None,
+                  "the GUI process survives the task-detail popup")
+
             # Minimise exactly like the user did (WM_SIZE / SIZE_MINIMIZED from
             # ShowWindow), restore, and force several UI refresh ticks plus
             # background /poll rounds between cycles.
@@ -1979,9 +2299,9 @@ def test_end_to_end() -> None:
         chat_text = "你好，DSH-98"
         run = ClientRun([
             "--host", "127.0.0.1", "--port", str(port), "--udp-port", str(udp_port),
-            "--pair-code", code, "--duration", "24", "--name", "WIN98-CLIENT",
+            "--pair-code", code, "--duration", "30", "--name", "WIN98-CLIENT",
             "--os", "Windows 98", "--chat", chat_text,
-        ], timeout=60)
+        ], timeout=65)
         runs.append(run)
         target = run.wait_for_line("TESTTARGET", timeout=15)
         check(target is not None, "client harness starts and reports its target")
@@ -2004,12 +2324,16 @@ def test_end_to_end() -> None:
         device = next(d for d in devices if d["device_id"] == device_id)
         check(device["os"] == "Windows 98", "client reported its OS string as GBK")
         check(device["generation"] == "win98", "daemon mapped the device to the win98 generation")
-        check(len(device["caps"]) == 8 and "fs.push" not in device["caps"],
-              "client negotiated its 8 implemented capabilities")
+        check(len(device["caps"]) == 10 and "fs.push" not in device["caps"],
+              "client negotiated its 10 implemented capabilities")
         check("chat" in device["caps"] and "file.download" in device["caps"],
               "capabilities include chat and file.download")
         check("proc.list" in device["caps"] and "diag.logs" in device["caps"],
               "v1.3.0 read-only proc.list / diag.logs capabilities are negotiated")
+        check("fs.pull" in device["caps"],
+              "v1.4.0 controlled fs.pull capability is negotiated")
+        check("screen.capture" in device["caps"],
+              "v1.4.0 Milestone 2 screen.capture capability is negotiated")
         check(device.get("os_tier") == "nt5",
               "the client reported its runtime os_tier as nt5 on this Windows host")
 
@@ -2031,6 +2355,23 @@ def test_end_to_end() -> None:
         check(chunked_staged["size"] == len(chunked_payload),
               "daemon staged a 900 KiB file for the multi-chunk download")
 
+        # v1.4.0 resume: pre-create .part files as if a previous transfer was
+        # interrupted.  resume.bin keeps a valid prefix (must resume and end
+        # with the exact SHA-256); restart.bin has a corrupt prefix (server
+        # returns 409 and the client must truncate and restart from zero).
+        resume_payload = bytes((index * 17 + 3) % 256 for index in range(700 * 1024))
+        stage_share(manager, port, "resume.bin", resume_payload)
+        resume_part = 300 * 1024
+        CLIENT_INBOX.mkdir(parents=True, exist_ok=True)
+        (CLIENT_INBOX / "resume.bin.part").write_bytes(resume_payload[:resume_part])
+        restart_payload = bytes((index * 19 + 9) % 256 for index in range(400 * 1024))
+        stage_share(manager, port, "restart.bin", restart_payload)
+        (CLIENT_INBOX / "restart.bin.part").write_bytes(b"\x00" * (300 * 1024))
+
+        # v1.4.0 fs.pull source file inside the client's share\ sandbox
+        pull_payload = "DSH98 回传测试内容\n".encode("gbk") * 80
+        (CLIENT_SHARE / "pull-me.txt").write_bytes(pull_payload)
+
         tasks: dict[str, str] = {}
 
         def add(kind: str, body: dict[str, Any], *, key: str) -> str:
@@ -2047,8 +2388,22 @@ def test_end_to_end() -> None:
         add("file.download", {"name": "hello.txt", "path": "inbox/hello.txt"}, key="download")
         add("file.download", {"name": "chunked.bin", "path": "inbox/chunked.bin"},
             key="download_chunked")
+        add("file.download", {"name": "resume.bin", "path": "inbox/resume.bin"},
+            key="download_resume")
+        add("file.download", {"name": "restart.bin", "path": "inbox/restart.bin"},
+            key="download_restart")
+        add("fs.pull", {"path": "share/pull-me.txt"}, key="fs_pull")
+        add("screen.capture", {}, key="screen_capture")
         add("proc.list", {}, key="proc_list")
         add("diag.logs", {}, key="diag_logs")
+
+        try:
+            enqueue(manager, port, device_id, "fs.pull", {"path": "../secret.txt"})
+            pull_traversal_rejected = False
+        except DaemonError as exc:
+            pull_traversal_rejected = exc.code == "PATH_TRAVERSAL"
+        check(pull_traversal_rejected,
+              "daemon rejects fs.pull path traversal before queuing a task")
 
         # fs.push is outside this client's negotiated capability set; the
         # daemon must refuse to queue it rather than black-holing the task.
@@ -2071,8 +2426,8 @@ def test_end_to_end() -> None:
         done = find_test_line(run.lines, "DONE")
         check(done is not None and done.get("ok") == "1",
               "client reports a clean run (TESTDONE ok=1)")
-        check(int(done.get("tasks", "0")) >= 8 if done else False,
-              "client processed at least the eight queued tasks")
+        check(int(done.get("tasks", "0")) >= 12 if done else False,
+              "client processed at least twelve queued tasks including resume and fs.pull")
 
         # task state machine outcomes
         sys_task = get_task(manager, port, tasks["sys_info"])
@@ -2081,15 +2436,16 @@ def test_end_to_end() -> None:
         check(sys_result.get("os") and sys_result.get("computer") is not None,
               "sys.info result carries OS and computer name")
         check(sys_result.get("proto") == 1, "sys.info result reports protocol version 1")
-        check(isinstance(sys_result.get("caps"), list) and len(sys_result["caps"]) == 8,
+        check(isinstance(sys_result.get("caps"), list) and len(sys_result["caps"]) == 10,
               "sys.info result echoes the negotiated capability set")
 
         # data precision: memory bytes -> MB, real build, >2 GB disk capacity
         check(isinstance(sys_result.get("memory_total_bytes"), int)
               and sys_result["memory_total_bytes"] > 0,
               "sys.info stores physical memory in bytes")
-        check(sys_result.get("memory_total_mb") == sys_result["memory_total_bytes"] // 1048576,
-              "sys.info converts memory bytes to MB with /1048576")
+        check(sys_result.get("memory_total_mb")
+              == (sys_result["memory_total_bytes"] + 524288) // 1048576,
+              "sys.info rounds memory bytes to the nearest MB")
         check(sys_result.get("memory_total_bytes") != sys_result.get("memory_total_mb"),
               "memory byte count is not silently relabelled as KB/MB")
         check(isinstance(sys_result.get("memory_avail_bytes"), int)
@@ -2114,8 +2470,9 @@ def test_end_to_end() -> None:
               "diag.snapshot reports the client inbox path")
         check(diag_result.get("memory_total_bytes") == sys_result.get("memory_total_bytes"),
               "diag.snapshot reports the same byte-accurate memory total")
-        check(diag_result.get("memory_total_mb") == diag_result["memory_total_bytes"] // 1048576,
-              "diag.snapshot converts memory bytes to MB with /1048576")
+        check(diag_result.get("memory_total_mb")
+              == (diag_result["memory_total_bytes"] + 524288) // 1048576,
+              "diag.snapshot rounds memory bytes to the nearest MB")
         check("memory_total_kb" not in diag_result, "diag.snapshot no longer exposes a KB field")
         check(isinstance(diag_result.get("disk_total_mb"), int)
               and diag_result["disk_total_mb"] >= diag_result.get("disk_free_mb", 0) > 0,
@@ -2177,6 +2534,76 @@ def test_end_to_end() -> None:
               "all four ranges are byte-identical after header/body coalescing")
         check(chunked_result.get("sha256") == hashlib.sha256(chunked_payload).hexdigest(),
               "the multi-chunk download's SHA-256 matches the staged file")
+
+        # v1.4.0 resume recovery: .part with a valid prefix must be continued
+        # and the final inbox file must still pass the whole-file SHA-256.
+        resume_task = get_task(manager, port, tasks["download_resume"])
+        check(resume_task["status"] == "COMPLETED",
+              "file.download with an existing .part reached COMPLETED")
+        resume_result = resume_task.get("result") or {}
+        check(resume_result.get("verified") is True
+              and resume_result.get("size") == len(resume_payload),
+              "resumed download reports the full size and verified=true")
+        resume_inbox = CLIENT_INBOX / "resume.bin"
+        check(resume_inbox.is_file()
+              and resume_inbox.read_bytes() == resume_payload,
+              "bytes recovered through the .part resume path are byte-identical")
+        check(resume_result.get("sha256") == hashlib.sha256(resume_payload).hexdigest(),
+              "resumed download's end-to-end SHA-256 matches the staged file")
+        check(not (CLIENT_INBOX / "resume.bin.part").exists(),
+              "the resumed .part is renamed away after verification")
+
+        # A stale/corrupt .part must trigger the server's 409 conflict, then
+        # the client truncates and downloads the file from zero.
+        restart_task = get_task(manager, port, tasks["download_restart"])
+        check(restart_task["status"] == "COMPLETED",
+              "file.download restart after a stale .part reached COMPLETED")
+        restart_result = restart_task.get("result") or {}
+        check(restart_result.get("verified") is True
+              and restart_result.get("size") == len(restart_payload),
+              "restarted download reports the full size and verified=true")
+        restart_inbox = CLIENT_INBOX / "restart.bin"
+        check(restart_inbox.is_file()
+              and restart_inbox.read_bytes() == restart_payload,
+              "a stale .part is discarded and the restarted download is byte-identical")
+
+        # v1.4.0 fs.pull: the device uploads share\pull-me.txt in chunks; the
+        # daemon verifies and publishes it under <data_dir>/pulls/.
+        pull_task = get_task(manager, port, tasks["fs_pull"])
+        check(pull_task["status"] == "COMPLETED", "fs.pull reached COMPLETED")
+        pull_result = pull_task.get("result") or {}
+        check(pull_result.get("path") == "share/pull-me.txt"
+              and pull_result.get("size") == len(pull_payload),
+              "fs.pull result reports the sandbox path and exact byte count")
+        check(pull_result.get("sha256") == hashlib.sha256(pull_payload).hexdigest()
+              and pull_result.get("crc32") == f"{zlib.crc32(pull_payload) & 0xFFFFFFFF:08x}",
+              "fs.pull result carries the whole-file SHA-256 and CRC32")
+        pulled_path = (root / "pulls" / device_id
+                       / f"{tasks['fs_pull']}_pull-me.txt")
+        check(pulled_path.is_file() and pulled_path.read_bytes() == pull_payload,
+              "fs.pull lands byte-identically in the daemon pulls directory")
+        check(not pulled_path.with_name(pulled_path.name + ".part").exists(),
+              "fs.pull .part is atomically renamed after SHA-256/CRC32 verification")
+
+        # v1.4.0 Milestone 2: the shared screen.capture capability executes
+        # through the same controlled upload channel (the headless harness has
+        # no window to minimise, but the GDI capture and BMP upload are real).
+        capture_task = get_task(manager, port, tasks["screen_capture"])
+        check(capture_task["status"] == "COMPLETED",
+              "screen.capture task reached COMPLETED")
+        capture_result = capture_task.get("result") or {}
+        capture_path = Path(str(capture_result.get("path") or ""))
+        check(capture_result.get("verified") is True
+              and int(capture_result.get("width") or 0) > 0
+              and int(capture_result.get("height") or 0) > 0
+              and int(capture_result.get("bpp") or 0) in (8, 16, 24),
+              "screen.capture reports verified BMP dimensions and bit depth")
+        check(capture_path.is_file() and capture_path.read_bytes()[:2] == b"BM",
+              "screen.capture lands a valid BMP in the daemon pulls directory")
+        check(str(capture_path).startswith(str((root / "pulls" / device_id).resolve())),
+              "the captured BMP stays inside pulls/<device_id>/")
+        check(int(capture_result.get("size") or 0) == capture_path.stat().st_size,
+              "screen.capture result size matches the uploaded BMP bytes")
 
         proc_task = get_task(manager, port, tasks["proc_list"])
         check(proc_task["status"] == "COMPLETED", "proc.list reached COMPLETED")
@@ -2300,6 +2727,557 @@ def test_end_to_end() -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_gui_download_gate2() -> None:
+    section("v1.4.0 M2 Gate 2: real Win32 GUI file.download small + resume")
+    root = Path(tempfile.mkdtemp(prefix="dsh98-gui-download-"))
+    manager = DaemonManager(
+        root, http_port=0, udp_port=0,
+        daemon_args=["--chat-backend", "echo", "--redeliver-after", "0.2"],
+        start_timeout=25,
+    )
+    gui_config = REPO / "client" / "dsh98_client.ini"
+    config_backup = gui_config.read_bytes() if gui_config.exists() else None
+    gui_process: Optional[subprocess.Popen[bytes]] = None
+    names = ("gate2_gui_small.bin", "gate2_gui_resume.bin")
+    try:
+        status = manager.ensure_running()
+        port = status.http_port or 0
+        udp_port = status.udp_port or 0
+        pairing_code = issue_code(manager, port)
+        pair_code, paired = http_post_gbk(
+            port, "/pair",
+            {"code": pairing_code, "name": "WIN98-GUI-DOWNLOAD", "os": "Windows 98",
+             "proto": 1, "caps": []},
+        )
+        check(pair_code == 200 and paired.get("ok") is True,
+              "GUI download test device pairs with the daemon")
+        token = str(paired["device_token"])
+        device_id = str(paired["device"]["device_id"])
+        gui_config.write_text(
+            "version=1\r\n"
+            "host=127.0.0.1\r\n"
+            f"port={port}\r\n"
+            f"udp_port={udp_port}\r\n"
+            "device_name=WIN98-GUI-DOWNLOAD\r\n"
+            "os_name=Windows 98\r\n"
+            f"device_id={device_id}\r\n"
+            f"token={token}\r\n"
+            "hide_sensitive=0\r\n",
+            encoding="latin-1",
+        )
+        GUI_INBOX.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (GUI_INBOX / name).unlink(missing_ok=True)
+            (GUI_INBOX / f"{name}.part").unlink(missing_ok=True)
+
+        gui_process = subprocess.Popen(
+            [str(EXE)],
+            cwd=str(REPO),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        window = find_client_window(gui_process.pid, "DSH-98 Bridge", timeout=20)
+        check(window is not None, "real Win32 GUI window starts for file.download")
+        log_edit = gui_child_control(window or 0, 1016)
+        check(log_edit is not None, "the GUI exposes its 运行日志 EDIT control")
+        check(wait_until(
+            lambda: any(d.get("device_id") == device_id
+                        and "file.download" in (d.get("caps") or [])
+                        and len(d.get("caps") or []) == 10
+                        for d in list_devices(manager, port)),
+            timeout=30, interval=0.25),
+            "the GUI worker registers with file.download and all 10 capabilities")
+
+        # Exact field reproduction: a 34-byte fresh download whose old GUI
+        # path exited before the first body write.
+        small = bytes((index * 3 + 7) & 0xFF for index in range(34))
+        small_name = names[0]
+        small_info = stage_share(manager, port, small_name, small)
+        small_task = enqueue(manager, port, device_id, "file.download",
+                             {"name": small_name, "path": f"inbox/{small_name}",
+                              "sha256": small_info["sha256"],
+                              "crc32": small_info["crc32"]})
+        check(wait_until(
+            lambda: get_task(manager, port, small_task["task_id"])["status"] == "COMPLETED",
+            timeout=90, interval=0.3),
+            "GUI file.download of a 34-byte file reaches COMPLETED")
+        small_task_now = get_task(manager, port, small_task["task_id"])
+        small_result = small_task_now.get("result") or {}
+        small_target = GUI_INBOX / small_name
+        check(small_result.get("verified") is True
+              and small_result.get("size") == len(small),
+              "the small GUI download reports exact size and verified=true")
+        check(small_target.is_file() and small_target.read_bytes() == small,
+              "the 34-byte file lands in the GUI client inbox byte-identically")
+        check(not (GUI_INBOX / f"{small_name}.part").exists(),
+              "the small download removes its .part after the atomic rename")
+        check(gui_process.poll() is None,
+              "the XP-reported crash path leaves the GUI process alive")
+
+        # Resume path: a multi-chunk file with a 300000-byte .part prefix.
+        # The first response must be 206 and the finished file must match.
+        resume_source = bytes((index * 17 + 5) & 0xFF for index in range(600000))
+        resume_name = names[1]
+        resume_info = stage_share(manager, port, resume_name, resume_source)
+        resume_part = GUI_INBOX / f"{resume_name}.part"
+        resume_target = GUI_INBOX / resume_name
+        resume_target.unlink(missing_ok=True)
+        resume_part.write_bytes(resume_source[:300000])
+        resume_task = enqueue(manager, port, device_id, "file.download",
+                              {"name": resume_name, "path": f"inbox/{resume_name}",
+                               "sha256": resume_info["sha256"],
+                               "crc32": resume_info["crc32"]})
+        check(wait_until(
+            lambda: get_task(manager, port, resume_task["task_id"])["status"] == "COMPLETED",
+            timeout=90, interval=0.3),
+            "GUI file.download with a 300000-byte .part reaches COMPLETED")
+        resume_now = get_task(manager, port, resume_task["task_id"])
+        resume_result = resume_now.get("result") or {}
+        check(resume_result.get("verified") is True
+              and resume_result.get("size") == len(resume_source),
+              "the resumed GUI download reports the full size and verified=true")
+        check(resume_target.is_file()
+              and resume_target.read_bytes() == resume_source,
+              "the resumed GUI download is byte-identical to the staged source")
+        check(not resume_part.exists(),
+              "the resumed download removes .part after the atomic rename")
+        check(gui_process.poll() is None,
+              "the GUI process survives the resumed multi-chunk download")
+        check(wait_until(
+            lambda: "续传已确认" in gui_control_text(log_edit or 0, 200000),
+            timeout=30, interval=0.25),
+            "the GUI log shows the server-confirmed resume path")
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                        ctypes.c_size_t, ctypes.c_size_t]
+        user32.PostMessageW(ctypes.c_void_p(window or 0), 0x0010, 0, 0)  # WM_CLOSE
+        check(gui_process.wait(timeout=25) == 0,
+              "the GUI download client closes cleanly (worker thread joined)")
+    finally:
+        if gui_process is not None and gui_process.poll() is None:
+            gui_process.kill()
+            try:
+                gui_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        if config_backup is not None:
+            gui_config.write_bytes(config_backup)
+        else:
+            gui_config.unlink(missing_ok=True)
+        for name in names:
+            for candidate in (name, f"{name}.part"):
+                try:
+                    (GUI_INBOX / candidate).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            manager.stop()
+        except Exception:
+            pass
+        time.sleep(0.6)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_toolbox_gui() -> None:
+    section("v1.4.0 Milestone 2: toolbox button, numbered pipelines, screenshots")
+    root = Path(tempfile.mkdtemp(prefix="dsh98-toolbox-"))
+    manager = DaemonManager(
+        root, http_port=0, udp_port=0,
+        daemon_args=["--chat-backend", "echo", "--redeliver-after", "0.2"],
+        start_timeout=25,
+    )
+    gui_config = REPO / "client" / "dsh98_client.ini"
+    config_backup = gui_config.read_bytes() if gui_config.exists() else None
+    gui_outbox = REPO / "client" / "outbox"
+    inbox_before = ({p.name for p in GUI_INBOX.iterdir() if p.is_file()}
+                    if GUI_INBOX.exists() else set())
+    outbox_existed = gui_outbox.exists()
+    created_outbox: list[Path] = []
+    created_outbox_dirs: list[Path] = []
+    gui_process: Optional[subprocess.Popen[bytes]] = None
+    try:
+        status = manager.ensure_running()
+        port = status.http_port or 0
+        udp_port = status.udp_port or 0
+        pairing_code = issue_code(manager, port)
+        pair_code, paired = http_post_gbk(
+            port, "/pair",
+            {"code": pairing_code, "name": "WIN98-TOOLBOX", "os": "Windows 98",
+             "proto": 1, "caps": []},
+        )
+        check(pair_code == 200 and paired.get("ok") is True,
+              "toolbox test device pairs with the daemon")
+        token = str(paired["device_token"])
+        device_id = str(paired["device"]["device_id"])
+        gui_config.write_text(
+            "version=1\r\n"
+            "host=127.0.0.1\r\n"
+            f"port={port}\r\n"
+            f"udp_port={udp_port}\r\n"
+            "device_name=WIN98-TOOLBOX\r\n"
+            "os_name=Windows 98\r\n"
+            f"device_id={device_id}\r\n"
+            f"token={token}\r\n"
+            "hide_sensitive=0\r\n",
+            encoding="latin-1",
+        )
+        gui_outbox.mkdir(parents=True, exist_ok=True)
+        outbox_a = gui_outbox / "toolbox_a.txt"
+        outbox_a.write_bytes(b"TOOLBOX-OUTBOX-A\n")
+        created_outbox.append(outbox_a)
+        outbox_sub = gui_outbox / "toolbox_sub"
+        outbox_sub.mkdir(exist_ok=True)
+        created_outbox_dirs.append(outbox_sub)
+        outbox_b = outbox_sub / "toolbox_b.txt"
+        outbox_b.write_bytes(b"TOOLBOX-OUTBOX-B\n")
+        created_outbox.append(outbox_b)
+        for extra_index in range(1, 17):
+            extra_file = gui_outbox / f"toolbox_extra_{extra_index:02d}.txt"
+            extra_file.write_text(f"TOOLBOX-EXTRA-{extra_index}\n", encoding="ascii")
+            created_outbox.append(extra_file)
+
+        gui_process = subprocess.Popen(
+            [str(EXE)],
+            cwd=str(REPO),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        window = find_client_window(gui_process.pid, "DSH-98 Bridge", timeout=20)
+        check(window is not None, "toolbox GUI window starts")
+        log_edit = gui_child_control(window or 0, 1016)
+        chat_edit = gui_child_control(window or 0, 1017)
+        send_button = gui_child_control(window or 0, 1018)
+        status_label = gui_child_control(window or 0, 1012)
+        toolbox_button = gui_child_control(window or 0, 1023)
+        hide_box = gui_child_control(window or 0, 1022)
+        check(toolbox_button is not None and gui_control_text(toolbox_button) == "工具箱",
+              "the main window exposes the native 工具箱 button (id 1023)")
+        check(log_edit is not None and chat_edit is not None and send_button is not None
+              and status_label is not None,
+              "the toolbox test finds the log, input, send and status controls")
+
+        def log_text() -> str:
+            return gui_control_text(log_edit or 0, 200000)
+
+        def chat_count() -> int:
+            try:
+                text = (root / "daemon.log").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return 0
+            return sum(1 for line in text.splitlines() if " POST /chat" in line)
+
+        def active_messages() -> list[dict[str, Any]]:
+            try:
+                payload = daemon_ipc(
+                    manager, port, "GET", f"/ipc/sessions?device_id={device_id}")
+                active = next((row for row in payload.get("sessions", [])
+                               if row.get("is_active")), None)
+                if active is None:
+                    return []
+                detail = daemon_ipc(
+                    manager, port, "GET", f"/ipc/sessions/{active['session_id']}")
+                return list((detail.get("session") or {}).get("messages", []))
+            except Exception:
+                return []
+
+        def last_user_text() -> str:
+            users = [str(item.get("text", "")) for item in active_messages()
+                     if item.get("role") == "user"]
+            return users[-1] if users else ""
+
+        def last_assistant_text() -> str:
+            replies = [str(item.get("text", "")) for item in active_messages()
+                       if item.get("role") == "assistant"]
+            return replies[-1] if replies else ""
+
+        pulls_dir = root / "pulls" / device_id
+
+        def pull_files() -> list[Path]:
+            if not pulls_dir.exists():
+                return []
+            return [p for p in pulls_dir.iterdir() if p.is_file()]
+
+        def has_pull_bytes(data: bytes) -> bool:
+            return any(p.stat().st_size == len(data) and p.read_bytes() == data
+                       for p in pull_files())
+
+        def enable_toolbox() -> None:
+            gui_click(window or 0, 1023)
+            wait_until(lambda: "工具箱模式" in gui_control_text(status_label or 0, 512),
+                       timeout=5, interval=0.1)
+
+        def send_choice(choice: str) -> None:
+            gui_set_control_text(chat_edit or 0, choice)
+            gui_click(window or 0, 1018)
+
+        def bmp_summary(data: bytes) -> Optional[dict[str, int]]:
+            if len(data) < 54 or data[:2] != b"BM":
+                return None
+            declared_size = struct.unpack_from("<I", data, 2)[0]
+            pixel_offset = struct.unpack_from("<I", data, 10)[0]
+            dib_size = struct.unpack_from("<I", data, 14)[0]
+            width, height = struct.unpack_from("<ii", data, 18)
+            bpp = struct.unpack_from("<H", data, 28)[0]
+            pixels = data[pixel_offset:]
+            if declared_size != len(data) or dib_size != 40 or width <= 0 or height <= 0:
+                return None
+            if bpp not in (8, 16, 24) or not pixels or all(value == 0 for value in pixels):
+                return None
+            return {"width": width, "height": height, "bpp": bpp,
+                    "pixel_offset": pixel_offset, "bytes": len(data)}
+
+        check(wait_until(
+            lambda: any(d.get("device_id") == device_id and "screen.capture" in (d.get("caps") or [])
+                        and len(d.get("caps") or []) == 10 for d in list_devices(manager, port)),
+            timeout=25, interval=0.25),
+            "GUI registers with 10 capabilities including screen.capture")
+
+        # ---- button alone: menu only, no network -------------------------
+        before_chat = chat_count()
+        gui_click(window or 0, 1023)
+        check(wait_until(lambda: "[0] 取消工具箱模式" in log_text(),
+                         timeout=10, interval=0.2),
+              "clicking 工具箱 prints the numbered local menu")
+        check("工具箱模式" in gui_control_text(status_label or 0, 512),
+              "clicking 工具箱 updates the status bar to toolbox mode")
+        time.sleep(1.0)
+        check(chat_count() == before_chat,
+              "clicking 工具箱 sends no /chat request")
+
+        # ---- [1]..[4]: local collection then /chat -----------------------
+        expected_keywords = {
+            1: "驱动程序检查",
+            2: "蓝屏",
+            3: "空间清理",
+            4: "sys.info",
+        }
+        toolbox_prompts: dict[int, str] = {}
+        for choice, keyword in expected_keywords.items():
+            enable_toolbox()
+            before = chat_count()
+            send_choice(str(choice))
+            check(wait_until(lambda: chat_count() > before, timeout=30, interval=0.25),
+                  f"toolbox [{choice}] triggers a /chat analysis request")
+            check(wait_until(lambda: keyword in last_user_text(),
+                             timeout=30, interval=0.2),
+                  f"toolbox [{choice}] collected local read-only data into the prompt")
+            check(wait_until(lambda: last_assistant_text().startswith("ECHO:"),
+                             timeout=20, interval=0.2),
+                  f"toolbox [{choice}] completes the model turn")
+            toolbox_prompts[choice] = last_user_text()
+        pnp_prompt = toolbox_prompts.get(1, "")
+        pnp_problem_values = [int(value)
+                              for value in re.findall(r"problem=(\d+)", pnp_prompt)]
+        check(all(value != 0 for value in pnp_problem_values),
+              "toolbox [1] never reports a problem=0 device as anomalous (no Code 0)")
+        pnp_match = re.search(r"异常 PnP 设备数量: (\d+)", pnp_prompt)
+        check(pnp_match is None or int(pnp_match.group(1)) == len(pnp_problem_values),
+              "toolbox [1] anomaly count equals the reported non-zero Problem devices")
+
+        # ---- [5]: outbox upload only ------------------------------------
+        enable_toolbox()
+        before = chat_count()
+        before_no_model = log_text().count("未调用大模型")
+        send_choice("5")
+        check(wait_until(
+            lambda: has_pull_bytes(b"TOOLBOX-OUTBOX-A\n")
+            and has_pull_bytes(b"TOOLBOX-OUTBOX-B\n"),
+            timeout=30, interval=0.25),
+            "toolbox [5] uploads multiple outbox files including a subfolder")
+        check(wait_until(
+            lambda: log_text().count("未调用大模型") > before_no_model,
+            timeout=15, interval=0.25),
+            "toolbox [5] completes with the no-model notice")
+        time.sleep(1.0)
+        check(chat_count() == before, "toolbox [5] performs upload only (no /chat)")
+        check("已上传但未附带到本次分析" not in log_text(),
+              "toolbox [5] never prints the attachment-limit analysis notice")
+
+        # ---- [6]: outbox upload then /chat -------------------------------
+        enable_toolbox()
+        before = chat_count()
+        before_limit_notice = log_text().count("已上传但未附带到本次分析")
+        send_choice("6")
+        check(wait_until(lambda: chat_count() > before, timeout=30, interval=0.25),
+              "toolbox [6] calls /chat after the files are uploaded")
+        check(wait_until(
+            lambda: "toolbox_a.txt" in last_user_text()
+            and "宿主机保存路径" in last_user_text(),
+            timeout=30, interval=0.2),
+            "toolbox [6] sends host pulls paths and the file listing to /chat")
+        check(wait_until(
+            lambda: "本次分析仅附带前 16 个附件" in last_user_text()
+            and "其余 2 个未附带" in last_user_text(),
+            timeout=10, interval=0.2),
+            "toolbox [6] caps attachments at 16 and explicitly notes the skipped files")
+        check(wait_until(lambda: last_assistant_text().startswith("ECHO:"),
+                         timeout=20, interval=0.2),
+              "toolbox [6] completes the model reply")
+        check(wait_until(
+            lambda: log_text().count("已上传但未附带到本次分析") > before_limit_notice,
+            timeout=15, interval=0.25),
+            "toolbox [6] alone prints the attachment-limit analysis notice")
+
+        # ---- [7]: screenshot only, with real minimize/capture/restore ----
+        enable_toolbox()
+        before = chat_count()
+        before_no_model = log_text().count("未调用大模型")
+        before_bmps = {p.name for p in GUI_INBOX.glob("shot_*.bmp")} if GUI_INBOX.exists() else set()
+        send_choice("7")
+        saw_iconic = False
+        shot7: Optional[Path] = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if gui_is_iconic(window or 0):
+                saw_iconic = True
+            candidates = [p for p in GUI_INBOX.glob("shot_*.bmp")
+                          if p.name not in before_bmps]
+            if candidates and not gui_is_iconic(window or 0):
+                shot7 = candidates[-1]
+                break
+            time.sleep(0.02)
+        check(saw_iconic,
+              "toolbox [7] minimizes the client window before the full-screen capture")
+        check(shot7 is not None and shot7.is_file(),
+              "toolbox [7] writes inbox\\shot_YYYYMMDD_HHMMSS.bmp")
+        check(wait_until(lambda: gui_is_visible(window or 0)
+                         and not gui_is_iconic(window or 0),
+                         timeout=10, interval=0.1),
+              "toolbox [7] restores and keeps the client window visible")
+        shot7_bytes = shot7.read_bytes() if shot7 else b""
+        info7 = bmp_summary(shot7_bytes)
+        check(info7 is not None,
+              "toolbox [7] produces a valid BMP header with non-zero dimensions and pixels")
+        check(wait_until(lambda: has_pull_bytes(shot7_bytes), timeout=30, interval=0.25),
+              "toolbox [7] uploads the BMP through the chunk channel to pulls/")
+        check(wait_until(
+            lambda: log_text().count("未调用大模型") > before_no_model,
+            timeout=15, interval=0.25),
+            "toolbox [7] completes with the no-model notice")
+        time.sleep(1.0)
+        check(chat_count() == before, "toolbox [7] performs upload only (no /chat)")
+
+        # ---- [8]: screenshot upload then /chat ---------------------------
+        enable_toolbox()
+        before = chat_count()
+        before_bmps = {p.name for p in GUI_INBOX.glob("shot_*.bmp")} if GUI_INBOX.exists() else set()
+        send_choice("8")
+        saw_iconic = False
+        shot8: Optional[Path] = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if gui_is_iconic(window or 0):
+                saw_iconic = True
+            candidates = [p for p in GUI_INBOX.glob("shot_*.bmp")
+                          if p.name not in before_bmps]
+            if candidates and not gui_is_iconic(window or 0):
+                shot8 = candidates[-1]
+                break
+            time.sleep(0.02)
+        check(saw_iconic and shot8 is not None,
+              "toolbox [8] minimizes, captures a second BMP, and restores the window")
+        shot8_bytes = shot8.read_bytes() if shot8 else b""
+        check(bmp_summary(shot8_bytes) is not None
+              and wait_until(lambda: has_pull_bytes(shot8_bytes),
+                             timeout=30, interval=0.25),
+              "toolbox [8] produces and uploads a valid second BMP")
+        check(wait_until(lambda: chat_count() > before, timeout=30, interval=0.25),
+              "toolbox [8] calls /chat after the screenshot upload")
+        check(wait_until(
+            lambda: "截图并分析" in last_user_text() and "shot_" in last_user_text(),
+            timeout=30, interval=0.2),
+            "toolbox [8] sends the screenshot path and analysis context to /chat")
+        check(wait_until(lambda: last_assistant_text().startswith("ECHO:"),
+                         timeout=20, interval=0.2),
+              "toolbox [8] completes the screenshot analysis reply")
+
+        # ---- 0 cancels, other text falls back to normal chat -------------
+        before = chat_count()
+        enable_toolbox()
+        send_choice("0")
+        check(wait_until(lambda: "已取消工具箱模式" in log_text(),
+                         timeout=10, interval=0.2),
+              "toolbox input 0 cancels the toolbox mode")
+        time.sleep(0.8)
+        check(chat_count() == before, "toolbox input 0 sends no /chat request")
+        enable_toolbox()
+        before = chat_count()
+        send_choice("hello toolbox")
+        check(wait_until(lambda: chat_count() > before, timeout=20, interval=0.25),
+              "non-numeric input in toolbox mode falls back to normal chat")
+        check(wait_until(lambda: "ECHO: hello toolbox" in log_text(),
+                         timeout=30, interval=0.25),
+              "non-numeric fallback is delivered as a normal chat message")
+        check("已退出工具箱模式" in log_text(),
+              "toolbox mode auto-resets on non-numeric input")
+
+        # ---- redaction applies to toolbox host paths ---------------------
+        if hide_box is not None:
+            gui_checkbox_click(hide_box)
+            check(wait_until(lambda: gui_checkbox_state(hide_box or 0) == 1,
+                             timeout=10, interval=0.2),
+                  "hiding sensitive information can be enabled after toolbox use")
+            check(wait_until(lambda: "C:\\Users\\***" in log_text(),
+                             timeout=10, interval=0.2),
+                  "hidden mode redacts the host pulls path shown in toolbox output")
+            hidden_log = log_text()
+            check(str(root) not in hidden_log,
+                  "hidden mode removes the toolbox host pulls directory from the log")
+            gui_checkbox_click(hide_box)
+            wait_until(lambda: gui_checkbox_state(hide_box or 0) == 0,
+                       timeout=10, interval=0.2)
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                        ctypes.c_size_t, ctypes.c_size_t]
+        user32.PostMessageW(ctypes.c_void_p(window or 0), 0x0010, 0, 0)  # WM_CLOSE
+        check(gui_process.wait(timeout=25) == 0,
+              "toolbox GUI closes cleanly (worker thread joined)")
+    finally:
+        if gui_process is not None and gui_process.poll() is None:
+            gui_process.kill()
+            try:
+                gui_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        if config_backup is not None:
+            gui_config.write_bytes(config_backup)
+        else:
+            gui_config.unlink(missing_ok=True)
+        for created in created_outbox:
+            try:
+                created.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for created_dir in reversed(created_outbox_dirs):
+            try:
+                created_dir.rmdir()
+            except OSError:
+                pass
+        if not outbox_existed:
+            try:
+                gui_outbox.rmdir()
+            except OSError:
+                pass
+        if GUI_INBOX.exists():
+            for leftover in GUI_INBOX.iterdir():
+                if not leftover.is_file() or leftover.name in inbox_before:
+                    continue
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            manager.stop()
+        except Exception:
+            pass
+        time.sleep(0.6)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main() -> int:
     global FAIL
     started = time.time()
@@ -2309,8 +3287,13 @@ def main() -> int:
         test_pe()
         test_mt_runtime()
         test_hash_vectors()
+        test_v140_precision()
+        test_path_dedupe()
+        test_pnp_filter()
         test_gui_smoke()
         test_end_to_end()
+        test_gui_download_gate2()
+        test_toolbox_gui()
     except Exception:
         FAIL += 1
         print("\nFAILED in Phase 3 acceptance:")

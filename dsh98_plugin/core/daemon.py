@@ -63,7 +63,7 @@ except ImportError:  # pragma: no cover - Windows
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-DAEMON_VERSION = "1.3.0"
+DAEMON_VERSION = "1.4.0"
 PROTO_VERSION = 1
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 8081
@@ -76,6 +76,9 @@ MAX_HTTP_BODY = 2 * 1024 * 1024
 # the 2 MiB safety ceiling.  /ipc/share picks the tier from ?device_id=.
 MAX_STAGE_BODY = sec.MAX_PUSH_BYTES_NT5
 MAX_DOWNLOAD_BYTES = sec.MAX_PUSH_BYTES_NT5
+# v1.4.0: device -> host pulls arrive as sequential POST /upload chunks of at
+# most 256 KiB and are verified as a whole before the atomic rename.
+MAX_UPLOAD_CHUNK = 256 * 1024
 MAX_TASK_TTL = 3600.0
 HTTP_HOST = "0.0.0.0"
 LOOPBACK = "127.0.0.1"
@@ -223,13 +226,18 @@ class RuntimePaths:
     def sessions_dir(self) -> Path:
         return self.data_dir / "sessions"
 
+    @property
+    def pulls_dir(self) -> Path:
+        return self.data_dir / "pulls"
+
     def ensure(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.share_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.pulls_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             for path, mode in ((self.data_dir, 0o700), (self.share_dir, 0o700),
-                               (self.sessions_dir, 0o700)):
+                               (self.sessions_dir, 0o700), (self.pulls_dir, 0o700)):
                 try:
                     os.chmod(path, mode)
                 except OSError:
@@ -1229,6 +1237,9 @@ class Dsh98Daemon:
         # v1.3.0: whole-file digest cache so a 256 KB ranged download does not
         # re-hash a 25 MiB file on every chunk request.
         self._digest_cache: dict[tuple[str, int, int], tuple[str, str]] = {}
+        # v1.4.0: serialise chunk writes for one device pull without blocking
+        # unrelated HTTP handlers.
+        self._pull_lock = threading.Lock()
         self._http_thread: Optional[threading.Thread] = None
         self._udp_thread: Optional[threading.Thread] = None
         self._sweeper_thread: Optional[threading.Thread] = None
@@ -1472,10 +1483,117 @@ class Dsh98Daemon:
             return None
         return {"url": url, "token": token}
 
+    def validate_chat_attachments(self, device: Mapping[str, Any],
+                                  raw_attachments: Any, screenshot: Any = False
+                                  ) -> tuple[list[dict[str, Any]], bool]:
+        """Validate client-reported pulls attachments before the bridge reads them.
+
+        Only regular files inside ``<data_dir>/pulls/<device_id>/`` are
+        accepted; the resolved path must stay under that root, the size must
+        obey the device tier limit, and a client-declared SHA-256 (if present)
+        must match the current bytes.  The returned records contain the
+        canonical path and digest for a second validation in the native bridge.
+        """
+        if not isinstance(screenshot, bool):
+            raise HttpError("SCREENSHOT_FLAG_INVALID", "screenshot must be a boolean",
+                            http_status=400)
+        if raw_attachments is None:
+            items: list[Any] = []
+        elif isinstance(raw_attachments, list):
+            if len(raw_attachments) > 16:
+                raise HttpError("ATTACHMENTS_TOO_MANY",
+                                "at most 16 attachments are accepted", http_status=400)
+            items = list(raw_attachments)
+        else:
+            raise HttpError("ATTACHMENTS_INVALID", "attachments must be an array",
+                            http_status=400)
+        pull_root = (self.paths.pulls_dir / str(device.get("device_id") or "")).resolve()
+        limit = sec.device_push_limit(device)
+        total_bytes = 0
+        result: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise HttpError("ATTACHMENT_INVALID", "each attachment must be an object",
+                                http_status=400)
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise HttpError("ATTACHMENT_PATH_INVALID",
+                                "attachment path is required", http_status=400)
+            if len(raw_path) > 2048 or "\x00" in raw_path:
+                raise HttpError("ATTACHMENT_PATH_INVALID",
+                                "attachment path is invalid", http_status=400)
+            try:
+                candidate = Path(raw_path).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                raise HttpError("ATTACHMENT_NOT_FOUND",
+                                "attachment file does not exist", http_status=400) from None
+            try:
+                root_key = os.path.normcase(str(pull_root))
+                candidate_key = os.path.normcase(str(candidate))
+                inside = candidate_key.startswith(root_key + os.sep)
+            except OSError:
+                inside = False
+            if not inside or not candidate.is_file():
+                raise HttpError("ATTACHMENT_PATH_INVALID",
+                                "attachment must be a file inside this device's pulls directory",
+                                http_status=400)
+            try:
+                stat_result = candidate.stat()
+            except OSError:
+                raise HttpError("ATTACHMENT_NOT_FOUND",
+                                "attachment file cannot be read", http_status=400) from None
+            if stat_result.st_size > limit:
+                raise HttpError(
+                    "ATTACHMENT_TOO_LARGE",
+                    f"attachment exceeds the {limit}-byte limit for this device tier",
+                    http_status=413,
+                )
+            digest = hashlib.sha256()
+            try:
+                with candidate.open("rb") as handle:
+                    while True:
+                        block = handle.read(1024 * 1024)
+                        if not block:
+                            break
+                        digest.update(block)
+            except OSError:
+                raise HttpError("ATTACHMENT_NOT_FOUND",
+                                "attachment file cannot be read", http_status=400) from None
+            actual_sha = digest.hexdigest()
+            declared_sha = item.get("sha256")
+            if declared_sha is not None:
+                if not isinstance(declared_sha, str) or not sec._SHA256_RE.match(declared_sha.strip()):
+                    raise HttpError("ATTACHMENT_HASH_INVALID",
+                                    "attachment sha256 must be 64 hex characters",
+                                    http_status=400)
+                if declared_sha.strip().lower() != actual_sha:
+                    raise HttpError("ATTACHMENT_HASH_MISMATCH",
+                                    "attachment sha256 does not match the stored file",
+                                    http_status=409)
+            total_bytes += stat_result.st_size
+            if total_bytes > 40 * 1024 * 1024:
+                raise HttpError("ATTACHMENTS_TOO_LARGE",
+                                "attachments exceed the aggregate size limit", http_status=413)
+            result.append({
+                "path": str(candidate),
+                "name": candidate.name,
+                "size": stat_result.st_size,
+                "sha256": actual_sha,
+                "image": candidate.suffix.lower() in (
+                    ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".webp"),
+            })
+        if screenshot and not any(item.get("image") for item in result):
+            raise HttpError("SCREENSHOT_ATTACHMENT_REQUIRED",
+                            "screenshot=true requires at least one image attachment",
+                            http_status=400)
+        return result, bool(screenshot)
+
     def _bridge_chat(self, text: str, *, session_id: Optional[str] = None,
                      device_id: Optional[str] = None,
                      device_snapshot: Optional[dict[str, Any]] = None,
-                     history: Optional[list[dict[str, str]]] = None) -> Optional[dict[str, Any]]:
+                     history: Optional[list[dict[str, str]]] = None,
+                     attachments: Optional[list[dict[str, Any]]] = None,
+                     screenshot: bool = False) -> Optional[dict[str, Any]]:
         """Ask the native DSH plugin bridge; returns None when no bridge exists.
 
         The reply payload is ``{"reply": str, "tools": [str, ...]}``.  History
@@ -1497,6 +1615,10 @@ class Dsh98Daemon:
             request_body["device_snapshot"] = device_snapshot
         if history:
             request_body["history"] = history
+        if attachments:
+            request_body["attachments"] = attachments
+        if screenshot:
+            request_body["screenshot"] = True
         payload = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             descriptor["url"],
@@ -1541,7 +1663,9 @@ class Dsh98Daemon:
     def chat_reply(self, text: str, *, session_id: Optional[str] = None,
                    device_id: Optional[str] = None,
                    device_snapshot: Optional[dict[str, Any]] = None,
-                   history: Optional[list[dict[str, str]]] = None
+                   history: Optional[list[dict[str, str]]] = None,
+                   attachments: Optional[list[dict[str, Any]]] = None,
+                   screenshot: bool = False
                    ) -> tuple[str, str, list[str], list[dict[str, str]]]:
         backend = self.config.chat_backend.lower()
         if backend == "echo":
@@ -1551,7 +1675,8 @@ class Dsh98Daemon:
         # Native DSH plugin bridge first: it reuses the running Desktop account
         # and model selection, so no external DEEPSEEK_API_KEY is required.
         bridged = self._bridge_chat(text, session_id=session_id, device_id=device_id,
-                                    device_snapshot=device_snapshot, history=history)
+                                    device_snapshot=device_snapshot, history=history,
+                                    attachments=attachments, screenshot=screenshot)
         if bridged is not None:
             return (str(bridged["reply"]), "dsh-native", list(bridged.get("tools") or []),
                     list(bridged.get("tool_details") or []))
@@ -1774,12 +1899,15 @@ def _make_handler(daemon: Dsh98Daemon):
                     self._handle_ack()
                 elif method == "POST" and path == "/result":
                     self._handle_result()
+                elif method == "POST" and path == "/upload":
+                    self._handle_upload()
                 elif method == "POST" and path == "/chat":
                     self._handle_chat()
                 elif method == "POST" and path == "/shutdown":
                     self._handle_shutdown()
                 elif path in ("/health", "/ping", "/", "/pair", "/register", "/heartbeat",
-                              "/poll", "/ack", "/result", "/chat", "/shutdown", "/chat/new") \
+                              "/poll", "/ack", "/result", "/upload", "/chat", "/shutdown",
+                              "/chat/new") \
                         or path.startswith("/chat/sessions"):
                     self._error(405, "METHOD_NOT_ALLOWED", f"{method} is not allowed for {path}",
                                 encoding=self._encoding())
@@ -1919,6 +2047,244 @@ def _make_handler(daemon: Dsh98Daemon):
             task = daemon.tasks.report(device["device_id"], task_id, status, result=result, error=error)
             self._json(200, {"ok": True, "task": task, "server_time": sec.utc_iso()})
 
+        def _handle_upload(self) -> None:
+            """v1.4.0 controlled device -> host pull (POST /upload).
+
+            The device streams one fs.pull task as sequential 256 KiB chunks
+            (offset/total) with an explicit Content-Length.  Bytes are written
+            to pulls/<device_id>/<task_id>_<safe_name>.part; the whole file is
+            re-hashed when the last chunk arrives and only then atomically
+            renamed to the final name.
+            """
+            device = self._device()
+            parts = urlsplit(self.path)
+            query = parse_qs(parts.query)
+            task_id = query.get("task_id", [""])[0]
+            name_query = query.get("name", [""])[0]
+            task: Optional[dict[str, Any]] = None
+            payload: dict[str, Any] = {}
+            direct_upload = False
+            if task_id:
+                if not _task_id_ok(task_id):
+                    raise HttpError("TASK_ID_INVALID", "task_id must be 1..64 safe characters",
+                                    http_status=400)
+                task = daemon.tasks.get(task_id)
+                if task is None:
+                    raise HttpError("TASK_NOT_FOUND", "pull task not found", http_status=404)
+                if task.get("device_id") != device["device_id"]:
+                    raise HttpError("TASK_NOT_OWNED", "task belongs to another device", http_status=403)
+                if task.get("kind") not in ("fs.pull", "screen.capture"):
+                    raise HttpError("TASK_KIND_INVALID",
+                                    "task is not an fs.pull or screen.capture task",
+                                    http_status=400)
+                if task.get("status") in TASK_TERMINAL:
+                    raise HttpError("PULL_TASK_CLOSED", "pull task is already terminal", http_status=409)
+                if isinstance(task.get("payload"), dict):
+                    payload = task["payload"]
+                if task.get("kind") == "fs.pull":
+                    rel = sec.validate_pull_path(payload.get("path"))
+                    safe_name = sec.pull_safe_name(rel)
+                else:
+                    if not name_query:
+                        raise HttpError("NAME_REQUIRED",
+                                        "name is required for screen.capture uploads",
+                                        http_status=400)
+                    safe_name = sec.validate_inbox_name(unquote(name_query))
+                stem = f"{task_id}_{safe_name}"
+            else:
+                if not name_query:
+                    raise HttpError("NAME_REQUIRED",
+                                    "name is required for a device-initiated upload",
+                                    http_status=400)
+                safe_name = sec.validate_inbox_name(unquote(name_query))
+                direct_upload = True
+                stem = safe_name
+            try:
+                offset = int(query.get("offset", [""])[0])
+                total = int(query.get("total", [""])[0])
+            except (TypeError, ValueError):
+                raise HttpError("PULL_RANGE_INVALID", "offset and total must be integers",
+                                http_status=400) from None
+            if offset < 0 or total < 0 or offset > total:
+                raise HttpError("PULL_RANGE_INVALID", "offset/total are out of range",
+                                http_status=400)
+            limit = sec.device_push_limit(device)
+            if total > limit:
+                raise HttpError(
+                    "FILE_TOO_LARGE",
+                    f"pull file exceeds the {limit}-byte limit for this device tier",
+                    http_status=413,
+                )
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                raise HttpError("CONTENT_LENGTH_REQUIRED",
+                                "Content-Length is required for /upload", http_status=411)
+            try:
+                length = int(raw_length)
+            except ValueError:
+                raise HttpError("CONTENT_LENGTH_INVALID", "Content-Length must be an integer",
+                                http_status=400) from None
+            if length < 0:
+                raise HttpError("CONTENT_LENGTH_INVALID", "Content-Length must be non-negative",
+                                http_status=400)
+            if length > MAX_UPLOAD_CHUNK:
+                raise HttpError("CHUNK_TOO_LARGE",
+                                f"upload chunk exceeds {MAX_UPLOAD_CHUNK} bytes", http_status=413)
+            if offset + length > total:
+                raise HttpError("PULL_RANGE_INVALID", "chunk extends past total size",
+                                http_status=400)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise HttpError("BODY_TRUNCATED", "request body ended early", http_status=400)
+
+            pull_root = daemon.paths.pulls_dir / device["device_id"]
+            pull_root.mkdir(parents=True, exist_ok=True)
+            final_path = pull_root / stem
+            part_path = pull_root / (stem + ".part")
+            with daemon._pull_lock:
+                if offset == 0:
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                    mode = "wb"
+                else:
+                    try:
+                        current_size = part_path.stat().st_size
+                    except OSError:
+                        current_size = -1
+                    if current_size != offset:
+                        raise HttpError(
+                            "PULL_OFFSET_INVALID",
+                            "upload offset does not match the received prefix",
+                            http_status=409,
+                        )
+                    mode = "r+b"
+                try:
+                    with part_path.open(mode) as handle:
+                        if offset > 0:
+                            handle.seek(offset)
+                        handle.write(body)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except OSError as exc:
+                    raise HttpError("PULL_WRITE_FAILED", f"cannot store upload chunk: {exc}",
+                                    http_status=500) from exc
+                received = offset + length
+                if received < total:
+                    self._json(200, {
+                        "ok": True,
+                        "task_id": task_id,
+                        "received": received,
+                        "total": total,
+                        "complete": False,
+                    })
+                    return
+                try:
+                    actual_size = part_path.stat().st_size
+                except OSError:
+                    actual_size = -1
+                if actual_size != total:
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                    raise HttpError("PULL_SIZE_MISMATCH",
+                                    "received size does not match total", http_status=409)
+                declared_sha = str(self.headers.get("X-Content-SHA256", "")).strip().lower()
+                declared_crc = str(self.headers.get("X-Content-CRC32", "")).strip().lower()
+                if (not sec._SHA256_RE.match(declared_sha)
+                        or not sec._CRC32_RE.match(declared_crc)):
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                    raise HttpError("PULL_DIGEST_REQUIRED",
+                                    "final upload chunk requires X-Content-SHA256 and X-Content-CRC32",
+                                    http_status=400)
+                digest = hashlib.sha256()
+                crc_value = 0
+                try:
+                    with part_path.open("rb") as handle:
+                        while True:
+                            block = handle.read(1024 * 1024)
+                            if not block:
+                                break
+                            digest.update(block)
+                            crc_value = zlib.crc32(block, crc_value)
+                except OSError as exc:
+                    raise HttpError("PULL_READ_FAILED", f"cannot verify pulled file: {exc}",
+                                    http_status=500) from exc
+                actual_sha = digest.hexdigest()
+                actual_crc = f"{crc_value & 0xFFFFFFFF:08x}"
+                expected_sha = str(payload.get("sha256") or "").strip().lower()
+                expected_crc = str(payload.get("crc32") or "").strip().lower()
+                saved_name = safe_name
+                if direct_upload and final_path.exists():
+                    stem_part, dot, extension = safe_name.rpartition(".")
+                    if not dot:
+                        stem_part = safe_name
+                        extension = ""
+                    for counter in range(1, 1000):
+                        candidate_name = (f"{stem_part}_{counter}.{extension}"
+                                          if extension else f"{stem_part}_{counter}")
+                        candidate_path = pull_root / candidate_name
+                        if not candidate_path.exists():
+                            final_path = candidate_path
+                            saved_name = candidate_name
+                            break
+                    if final_path.exists():
+                        candidate_name = (f"{stem_part}_{secrets.token_hex(4)}.{extension}"
+                                          if extension
+                                          else f"{stem_part}_{secrets.token_hex(4)}")
+                        final_path = pull_root / candidate_name
+                        saved_name = candidate_name
+                if (declared_sha != actual_sha or declared_crc != actual_crc
+                        or (expected_sha and expected_sha != actual_sha)
+                        or (expected_crc and expected_crc != actual_crc)):
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                    daemon.security.audit_event(
+                        "file_pull_rejected", device_id=device["device_id"],
+                        task_id=task_id or "direct", name=safe_name, size=total,
+                        declared_sha256=declared_sha, actual_sha256=actual_sha,
+                    )
+                    raise HttpError("PULL_CHECKSUM_MISMATCH",
+                                    "X-Content-SHA256/X-Content-CRC32 do not match the uploaded bytes",
+                                    http_status=409)
+                try:
+                    os.replace(part_path, final_path)
+                except OSError as exc:
+                    raise HttpError("PULL_FINALIZE_FAILED", f"cannot finalize pulled file: {exc}",
+                                    http_status=500) from exc
+                try:
+                    os.chmod(final_path, 0o600)
+                except OSError:
+                    pass
+                daemon.security.audit_event(
+                    "file_pulled", device_id=device["device_id"],
+                    task_id=task_id or "direct",
+                    name=saved_name, size=total, sha256=actual_sha,
+                )
+                response_payload = {
+                    "ok": True,
+                    "name": saved_name,
+                    "received": total,
+                    "total": total,
+                    "complete": True,
+                    "size": total,
+                    "sha256": actual_sha,
+                    "crc32": actual_crc,
+                    "path": str(final_path),
+                    "direct": direct_upload,
+                }
+                if task_id:
+                    response_payload["task_id"] = task_id
+                self._json(200, response_payload)
+                return
+
         # -- v1.2.0 conversation sessions (device side, GBK) ---------------
         def _handle_chat_new(self) -> None:
             device = self._device()
@@ -1992,6 +2358,9 @@ def _make_handler(daemon: Dsh98Daemon):
             if device_snapshot is not None and not isinstance(device_snapshot, dict):
                 raise HttpError("DEVICE_SNAPSHOT_INVALID", "device_snapshot must be an object",
                                 http_status=400)
+            screenshot = body.get("screenshot", False)
+            attachments, screenshot = daemon.validate_chat_attachments(
+                device, body.get("attachments"), screenshot)
             device_id = device["device_id"]
             if requested_session:
                 session = daemon.sessions.activate(device_id, requested_session)
@@ -2005,6 +2374,7 @@ def _make_handler(daemon: Dsh98Daemon):
             reply, backend, tools, tool_details = daemon.chat_reply(
                 text, session_id=session_id, device_id=device_id,
                 device_snapshot=device_snapshot, history=history,
+                attachments=attachments, screenshot=screenshot,
             )
             session = daemon.sessions.append_turn(
                 device_id, session_id, text, reply, tools=tools,
@@ -2368,6 +2738,8 @@ def _make_handler(daemon: Dsh98Daemon):
             query = parse_qs(parts.query)
             offset: Optional[int] = None
             length: Optional[int] = None
+            resume_offset: Optional[int] = None
+            resume_crc: Optional[str] = None
             if "offset" in query:
                 try:
                     offset = int(query["offset"][0])
@@ -2378,6 +2750,17 @@ def _make_handler(daemon: Dsh98Daemon):
                     length = int(query["len"][0])
                 except (TypeError, ValueError):
                     raise HttpError("RANGE_INVALID", "len must be an integer", http_status=400) from None
+            if "resume_offset" in query:
+                try:
+                    resume_offset = int(query["resume_offset"][0])
+                except (TypeError, ValueError):
+                    raise HttpError("RESUME_INVALID", "resume_offset must be an integer",
+                                    http_status=400) from None
+            if "resume_crc32" in query:
+                resume_crc = query["resume_crc32"][0].strip().lower()
+                if not sec._CRC32_RE.match(resume_crc):
+                    raise HttpError("RESUME_INVALID", "resume_crc32 must be 8 hex characters",
+                                    http_status=400)
             task_id = query.get("task_id", [""])[0]
             if path in ("/dl", "/dl/"):
                 if task_id:
@@ -2400,7 +2783,8 @@ def _make_handler(daemon: Dsh98Daemon):
             if not rel:
                 self._dl_listing()
                 return
-            self._dl_file(rel, offset=offset, length=length)
+            self._dl_file(rel, offset=offset, length=length,
+                          resume_offset=resume_offset, resume_crc=resume_crc)
 
         def _share_files(self) -> list[tuple[str, Path, int]]:
             root = daemon.paths.share_dir
@@ -2469,8 +2853,29 @@ def _make_handler(daemon: Dsh98Daemon):
             daemon._digest_cache[key] = value
             return value
 
+        def _dl_prefix_crc(self, target: Path, prefix_length: int) -> str:
+            """CRC32 of the first *prefix_length* bytes, streamed in 1 MiB blocks."""
+            crc = 0
+            remaining = prefix_length
+            try:
+                with target.open("rb") as handle:
+                    while remaining > 0:
+                        block = handle.read(min(1024 * 1024, remaining))
+                        if not block:
+                            break
+                        crc = zlib.crc32(block, crc)
+                        remaining -= len(block)
+            except OSError:
+                raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404) from None
+            if remaining != 0:
+                raise HttpError("RESUME_CONFLICT", "resume prefix extends past the file",
+                                http_status=409)
+            return f"{crc & 0xFFFFFFFF:08x}"
+
         def _dl_file(self, rel: str, *, offset: Optional[int] = None,
-                     length: Optional[int] = None) -> None:
+                     length: Optional[int] = None,
+                     resume_offset: Optional[int] = None,
+                     resume_crc: Optional[str] = None) -> None:
             target = sec.safe_join(daemon.paths.share_dir, rel)
             if target.is_symlink() or not target.is_file():
                 raise HttpError("FILE_NOT_FOUND", "file not found", http_status=404)
@@ -2482,7 +2887,30 @@ def _make_handler(daemon: Dsh98Daemon):
                 raise HttpError("FILE_TOO_LARGE", "file is too large for the download channel", http_status=413)
             sha, crc = self._dl_digests(target, size)
             start = 0 if offset is None else offset
-            if start < 0 or start > size:
+            if start < 0:
+                raise HttpError("RANGE_INVALID", "offset is outside the file", http_status=416)
+            resume_accepted = False
+            if resume_offset is not None or resume_crc is not None:
+                # v1.4.0 resume contract: offset > 0 + resume_crc32 must match
+                # the CRC32 of the server-side prefix.  Anything else is a
+                # hard 409 so the client truncates its .part and restarts.
+                if resume_offset is None:
+                    resume_offset = start
+                if resume_crc is None or resume_offset <= 0:
+                    raise HttpError("RESUME_CONFLICT",
+                                    "resume_offset > 0 and resume_crc32 are required",
+                                    http_status=409)
+                if resume_offset != start or resume_offset > size:
+                    raise HttpError("RESUME_CONFLICT",
+                                    "resume offset does not match the current source file",
+                                    http_status=409)
+                prefix_crc = self._dl_prefix_crc(target, resume_offset)
+                if prefix_crc.lower() != resume_crc.lower():
+                    raise HttpError("RESUME_CONFLICT",
+                                    "source file prefix CRC32 changed; restart from zero",
+                                    http_status=409)
+                resume_accepted = True
+            if start > size:
                 raise HttpError("RANGE_INVALID", "offset is outside the file", http_status=416)
             if length is None or length <= 0:
                 wanted = size - start
@@ -2508,7 +2936,12 @@ def _make_handler(daemon: Dsh98Daemon):
                 "Accept-Ranges": "bytes",
                 "Content-Disposition": f'attachment; filename="{fallback}"',
             }
-            self._send_bytes(200, data, "application/octet-stream", headers=headers)
+            if resume_accepted:
+                headers["X-Resume-Accepted"] = "1"
+                headers["X-Resume-Offset"] = str(resume_offset)
+                self._send_bytes(206, data, "application/octet-stream", headers=headers)
+            else:
+                self._send_bytes(200, data, "application/octet-stream", headers=headers)
 
     return Handler
 

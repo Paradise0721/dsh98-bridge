@@ -43,7 +43,7 @@
 /* ------------------------------------------------------------------ */
 /* Constants                                                          */
 /* ------------------------------------------------------------------ */
-#define DSH98_CLIENT_VERSION     "1.3.0"
+#define DSH98_CLIENT_VERSION     "1.4.0"
 #define DSH98_PROTO_VERSION      1
 #define DSH98_DEFAULT_PORT       8765
 #define DSH98_DEFAULT_UDP_PORT   8081
@@ -52,6 +52,13 @@
 #define DSH98_CONFIG_NAME        "dsh98_client.ini"
 #define DSH98_STAGING_DIR        "share"
 #define DSH98_INBOX_DIR          "inbox"
+#define DSH98_OUTBOX_DIR         "outbox"
+#define DSH98_TOOLBOX_REPORT_MAX 6144
+#define DSH98_OUTBOX_MAX_FILES   64
+#define DSH98_OUTBOX_MAX_DEPTH   8
+#define DSH98_BMP_SOFT_LIMIT     (1800UL * 1024UL)
+#define DSH98_BMP_WIN9X_LIMIT    (2UL * 1024UL * 1024UL)
+#define DSH98_SHOT_NAME_MAX      80
 
 #define DSH98_LOG_MAX            100
 #define DSH98_LOG_LINE           512
@@ -63,6 +70,7 @@
 #define DSH98_TASK_HISTORY_WIN9X 100
 #define DSH98_TASK_HISTORY_NT5   200
 #define DSH98_TASK_LINE          140
+#define DSH98_TASK_DETAIL_LINE   768
 #define DSH98_CHAT_MAX           32768
 /* Reply preview/spill thresholds: Win98 keeps the frozen 3,000-byte contract,
  * Win2K/XP lifts it to 16,000 bytes (still spilled to inbox\chat_*.txt). */
@@ -84,6 +92,10 @@
 #define DSH98_DOWNLOAD_BUF       8192
 #define DSH98_DOWNLOAD_CHUNK     262144L
 #define DSH98_DOWNLOAD_TIMEOUT_MS 180000
+#define DSH98_UPLOAD_BUF         8192
+#define DSH98_UPLOAD_CHUNK       262144L
+#define DSH98_PUSH_LIMIT_WIN9X   (2UL * 1024UL * 1024UL)
+#define DSH98_PUSH_LIMIT_NT5     (25UL * 1024UL * 1024UL)
 #define DSH98_DIAG_LOG_MAX_BYTES 6144
 #define DSH98_PROC_LIST_MAX      (4L * 1024L)
 #define DSH98_PROC_MAX_ROWS      64
@@ -98,7 +110,7 @@
 #define DSH98_MAX_RESPONSE       (17L * 1024L * 1024L)
 #define DSH98_MAX_TEXT_READ      (32L * 1024L)
 #define DSH98_MAX_LIST_ENTRIES   100
-#define DSH98_MAX_CAPS           8
+#define DSH98_MAX_CAPS           10
 
 #define DSH98_RESULT_OK          0
 #define DSH98_RESULT_ERROR       1
@@ -109,6 +121,12 @@
 #define DSH98_UI_CONNECTING      1
 #define DSH98_UI_CONNECTED       2
 #define DSH98_UI_NEEDS_PAIR      3
+
+/* Worker -> UI thread window-operation request (avoid cross-thread ShowWindow). */
+#define DSH98_WM_UI_ACTION       (WM_APP + 3)
+#define DSH98_UI_ACTION_MINIMIZE 1
+#define DSH98_UI_ACTION_RESTORE  2
+#define DSH98_TOOLBOX_MAX_ATTACHMENTS 16
 
 /* ------------------------------------------------------------------ */
 /* Small growable byte buffer                                         */
@@ -199,6 +217,13 @@ typedef struct client_state {
     int chat_request;
     char chat_text[DSH98_CHAT_MAX];
 
+    /* v1.4.0 Milestone 2: local toolbox mode.  Clicking the 工具箱 button
+     * never touches the network; it only arms this state so the next chat
+     * input is interpreted as a local menu number (1..8, 0 cancels). */
+    int toolbox_armed;
+    int toolbox_request;
+    int toolbox_choice;
+
     /* v1.2.0 conversation sessions.  session_id is persisted in the ini so a
      * restart continues the same desktop-side session. */
     char session_id[64];
@@ -231,6 +256,10 @@ typedef struct client_state {
 
     unsigned long task_seq;
     char task_ring[DSH98_TASK_MAX][DSH98_TASK_LINE];
+    /* Full per-task detail for the double-click viewer (task id, capability,
+     * full file name, byte count, SHA-256/CRC32).  Indexed by the same ring
+     * slot as task_ring. */
+    char task_detail_ring[DSH98_TASK_MAX][DSH98_TASK_DETAIL_LINE];
 
     /* Bumped by the worker thread whenever host/port are published by UDP
      * discovery so the UI thread can mirror the values into the edit boxes. */
@@ -256,6 +285,24 @@ static client_state g_state;
 /* ------------------------------------------------------------------ */
 static int g_is_nt_2k_plus = 0;
 static char g_os_tier[8] = "win9x";
+
+/* Main window handle used by the worker thread to minimise the client
+ * window before a full-screen capture (NULL in the headless test build). */
+static HWND g_main_hwnd = NULL;
+static HANDLE g_ui_action_event = NULL;
+
+/* outbox\ scan results (GUI worker thread only). */
+#ifndef DSH98_HEADLESS_TEST
+typedef struct outbox_entry {
+    char relative[260];
+    char full[MAX_PATH * 2];
+    unsigned long size;
+    unsigned long size_high;
+} outbox_entry;
+
+static outbox_entry g_outbox_entries[DSH98_OUTBOX_MAX_FILES];
+static int g_outbox_count = 0;
+#endif
 
 /* Process list (proc.list) scratch: the EnumWindows callback fills the main
  * window title for a PID after the ToolHelp32 snapshot enumerated processes. */
@@ -356,6 +403,7 @@ static void path_exe_dir(char *out, size_t size);
 static void path_join(char *out, size_t size, const char *base, const char *leaf);
 static int path_join_checked(char *out, size_t size, const char *base, const char *leaf);
 static int dir_ensure(const char *path);
+static void ensure_client_directories(void);
 static int file_exists(const char *path);
 static int safe_rel_path(const char *input, char *out, size_t out_size, int allow_empty, int require_file);
 static int safe_inbox_name(const char *name);
@@ -372,6 +420,10 @@ static void state_close(void);
 static void state_log_push(const char *line, int end_of_line);
 static void state_logf(const char *format, ...);
 static void state_task_row(const char *format, ...);
+static void state_task_detail_latest(const char *detail);
+static void task_build_detail(const char *task_id, const char *kind, jval *payload,
+                              const char *result_json, const char *error_text,
+                              char *out, size_t out_size);
 static size_t gbk_chunk_length(const char *text, size_t length, size_t limit);
 static void state_log_text(const char *prefix, const char *text);
 static void client_log_chat_reply(const char *prefix, const char *reply);
@@ -399,6 +451,15 @@ static void http_resp_free(http_resp *response);
 static int http_request(const client_conn *conn, const char *method, const char *path,
                         const char *body, size_t body_length, int authenticated,
                         http_resp *response, int timeout_ms);
+static int http_request_full(const client_conn *conn, const char *method, const char *path,
+                             const char *body, size_t body_length, int authenticated,
+                             const char *content_type, const char *extra_headers,
+                             http_resp *response, int timeout_ms, int force_content_length);
+static int http_upload_chunk(const client_conn *conn, const char *path,
+                             const char *data, size_t length,
+                             const char *sha_hex, const char *crc_hex,
+                             http_resp *response, int timeout_ms,
+                             char *error, size_t error_size);
 static void http_error_text(const http_resp *response, char *error, size_t error_size);
 
 static int discovery_probe(int udp_port, char *host_out, size_t host_size, int *port_out);
@@ -418,6 +479,12 @@ static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
                        char *session_id_out, size_t session_id_size,
                        char *title_out, size_t title_size,
                        char *error, size_t error_size);
+static int client_chat_full(const client_conn *conn, const char *text,
+                            const char *attachments_json, int screenshot_flag,
+                            sbuf *reply,
+                            char *session_id_out, size_t session_id_size,
+                            char *title_out, size_t title_size,
+                            char *error, size_t error_size);
 static int client_download_file(const client_conn *conn, const char *name, const char *url_path,
                                 const char *task_id, int overwrite,
                                 const char *expect_sha, const char *expect_crc,
@@ -435,8 +502,12 @@ static int task_proc_list(sbuf *result, char *error, size_t error_size);
 static int task_diag_logs(sbuf *result, char *error, size_t error_size);
 static int task_fs_list(jval *payload, sbuf *result, char *error, size_t error_size);
 static int task_fs_read(jval *payload, sbuf *result, char *error, size_t error_size);
+static int task_fs_pull(client_conn *conn, const char *task_id, jval *payload,
+                        sbuf *result, char *error, size_t error_size);
 static int task_file_download(client_conn *conn, const char *task_id, jval *payload,
                               sbuf *result, char *error, size_t error_size);
+static int task_screen_capture(client_conn *conn, sbuf *result,
+                               char *error, size_t error_size);
 
 #ifndef DSH98_HEADLESS_TEST
 static int gui_run(HINSTANCE instance, int show_command);
@@ -444,6 +515,7 @@ static int gui_run(HINSTANCE instance, int show_command);
 
 #ifdef DSH98_HEADLESS_TEST
 static int headless_run(int argc, char *argv[]);
+static int run_mb_selftest(void);
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -2334,6 +2406,62 @@ static int path_join_checked(char *out, size_t size, const char *base, const cha
     return out[0] != '\0';
 }
 
+/* Canonical spelling used to de-duplicate tool-box scan directories.
+ * GetTempPathA may return a short 8.3 path such as C:\DOCUME~1 while the
+ * other candidates use C:\Documents and Settings.  GetLongPathNameA is
+ * resolved dynamically so the single binary still loads on Windows 98
+ * builds that do not export it; if resolution/canonicalisation fails we
+ * keep the original spelling and only normalise separators/trailing
+ * backslashes.  Comparison remains case-insensitive at the caller. */
+typedef DWORD (WINAPI *dsh98_get_long_path_name_fn)(LPCSTR, LPSTR, DWORD);
+
+static void path_canonical_existing(const char *path, char *out, size_t out_size)
+{
+    HMODULE module;
+    dsh98_get_long_path_name_fn get_long_path;
+    char long_path[MAX_PATH * 2];
+    DWORD length;
+    size_t used;
+    size_t index;
+
+    str_copy(out, out_size, path);
+    module = GetModuleHandleA("kernel32.dll");
+    get_long_path = NULL;
+    if (module != NULL) {
+        get_long_path = (dsh98_get_long_path_name_fn)(void *)GetProcAddress(
+            module, "GetLongPathNameA");
+    }
+    if (get_long_path != NULL) {
+        length = get_long_path(path, long_path, (DWORD)sizeof(long_path));
+        if (length > 0 && length < (DWORD)sizeof(long_path)) {
+            long_path[length] = '\0';
+            str_copy(out, out_size, long_path);
+        }
+    }
+    used = strlen(out);
+    for (index = 0; index < used; index++) {
+        if (out[index] == '/') {
+            out[index] = '\\';
+        }
+    }
+    while (used > 3 && out[used - 1] == '\\') {
+        out[used - 1] = '\0';
+        used--;
+    }
+}
+
+/* Gate 2 XP finding: DN_STARTED is not a health predicate.  Normal platform
+ * devices such as the programmable interrupt controller, system timer, DMA
+ * controller, speaker, motherboard resources and HPET can report Problem=0
+ * without DN_STARTED.  Only a non-zero Configuration Manager problem code is
+ * an actual PnP anomaly; status remains in the signature for diagnostic
+ * clarity and deterministic unit coverage of the false-positive case. */
+static int pnp_problem_is_anomaly(unsigned long status, unsigned long problem)
+{
+    (void)status;
+    return problem != 0UL;
+}
+
 static int dir_ensure(const char *path)
 {
     DWORD attributes;
@@ -2353,6 +2481,23 @@ static int dir_ensure(const char *path)
     return error == ERROR_ALREADY_EXISTS;
 }
 
+static void ensure_client_directories(void)
+{
+    char base[MAX_PATH];
+    char directory[MAX_PATH * 2];
+
+    path_exe_dir(base, sizeof(base));
+    if (base[0] == '\0') {
+        return;
+    }
+    path_join(directory, sizeof(directory), base, DSH98_STAGING_DIR);
+    dir_ensure(directory);
+    path_join(directory, sizeof(directory), base, DSH98_INBOX_DIR);
+    dir_ensure(directory);
+    path_join(directory, sizeof(directory), base, DSH98_OUTBOX_DIR);
+    dir_ensure(directory);
+}
+
 static int file_exists(const char *path)
 {
     if (path == NULL || path[0] == '\0') {
@@ -2364,7 +2509,7 @@ static int file_exists(const char *path)
 static int is_reserved_name(const char *component)
 {
     static const char *const reserved[] = {
-        "CON", "PRN", "AUX", "NUL",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
@@ -2698,7 +2843,18 @@ static int file_sha256_crc32(const char *path, char *sha_out, char *crc_out)
 /* ------------------------------------------------------------------ */
 static long bytes_to_mb(unsigned long bytes)
 {
-    return (long)((double)bytes / 1048576.0);
+    unsigned long whole;
+    unsigned long remainder;
+
+    /* v1.4.0: round to the nearest MiB without overflowing a 32-bit unsigned
+     * long: 535,719,936 bytes reports as 511 MB instead of truncating to 510.
+     * Dividing first keeps both operands small on a 32-bit Win9x build. */
+    whole = bytes / 1048576UL;
+    remainder = bytes % 1048576UL;
+    if (remainder >= 524288UL) {
+        whole++;
+    }
+    return (long)whole;
 }
 
 /* GetDiskFreeSpaceA caps FAT32 numbers at 2047.7 MB on Windows 9x, so the
@@ -2862,10 +3018,12 @@ static void state_init(void)
     ZeroMemory(&g_state, sizeof(g_state));
     InitializeCriticalSection(&g_state.lock);
     g_state.stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_ui_action_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_state.port = DSH98_DEFAULT_PORT;
     g_state.udp_port = DSH98_DEFAULT_UDP_PORT;
     g_state.ui_state = DSH98_UI_IDLE;
     str_copy(g_state.status, sizeof(g_state.status), "未连接");
+    ensure_client_directories();
 }
 
 static void state_close(void)
@@ -2873,6 +3031,10 @@ static void state_close(void)
     if (g_state.stop_event != NULL) {
         CloseHandle(g_state.stop_event);
         g_state.stop_event = NULL;
+    }
+    if (g_ui_action_event != NULL) {
+        CloseHandle(g_ui_action_event);
+        g_ui_action_event = NULL;
     }
     DeleteCriticalSection(&g_state.lock);
 }
@@ -3425,6 +3587,134 @@ static void state_task_row(const char *format, ...)
     LeaveCriticalSection(&g_state.lock);
 }
 
+/* Store the full detail text for the most recently appended task row. */
+static void state_task_detail_latest(const char *detail)
+{
+    unsigned long slot;
+
+    EnterCriticalSection(&g_state.lock);
+    if (g_state.task_seq > 0) {
+        slot = (g_state.task_seq - 1) % DSH98_TASK_MAX;
+        str_copy(g_state.task_detail_ring[slot], DSH98_TASK_DETAIL_LINE,
+                 detail != NULL ? detail : "");
+    }
+    LeaveCriticalSection(&g_state.lock);
+}
+
+/* v1.4.0: build the double-click task detail (task id, capability type,
+ * full file name, byte count, SHA-256/CRC32, verification/error). */
+static void task_build_detail(const char *task_id, const char *kind, jval *payload,
+                              const char *result_json, const char *error_text,
+                              char *out, size_t out_size)
+{
+    sbuf text;
+    jpool pool;
+    jval *root;
+    const char *name;
+    const char *path;
+    const char *sha;
+    const char *crc;
+    long size;
+    int verified;
+    int parsed;
+    int has_size;
+    int has_verified;
+
+    if (out == NULL || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    name = "";
+    path = "";
+    sha = "";
+    crc = "";
+    size = 0;
+    verified = 0;
+    has_size = 0;
+    has_verified = 0;
+    parsed = 0;
+    root = NULL;
+    ZeroMemory(&pool, sizeof(pool));
+    if (!sb_init(&text, 512)) {
+        str_copy(out, out_size, "内存不足，无法显示任务详情");
+        return;
+    }
+    if (payload != NULL) {
+        name = jv_member_string(payload, "name");
+        path = jv_member_string(payload, "path");
+    }
+    if (result_json != NULL && result_json[0] != '\0' &&
+        jparse(result_json, strlen(result_json), &pool, &root)) {
+        const char *value;
+
+        parsed = 1;
+        value = jv_member_string(root, "name");
+        if (value[0] != '\0') {
+            name = value;
+        }
+        value = jv_member_string(root, "path");
+        if (value[0] != '\0') {
+            path = value;
+        }
+        value = jv_member_string(root, "sha256");
+        if (value[0] != '\0') {
+            sha = value;
+        }
+        value = jv_member_string(root, "crc32");
+        if (value[0] != '\0') {
+            crc = value;
+        }
+        if (jv_member(root, "size") != NULL) {
+            size = jv_integer(jv_member(root, "size"));
+            has_size = 1;
+        }
+        if (jv_member(root, "verified") != NULL) {
+            verified = jv_bool(jv_member(root, "verified"));
+            has_verified = 1;
+        }
+    }
+    sb_puts(&text, "任务 ID: ");
+    sb_puts(&text, task_id != NULL ? task_id : "");
+    sb_puts(&text, "\r\n能力类型: ");
+    sb_puts(&text, kind != NULL ? kind : "");
+    if (name[0] != '\0' || path[0] != '\0') {
+        sb_puts(&text, "\r\n文件名: ");
+        if (name[0] != '\0' && path[0] != '\0' && strcmp(name, path) != 0) {
+            sb_puts(&text, name);
+            sb_puts(&text, " (");
+            sb_puts(&text, path);
+            sb_puts(&text, ")");
+        } else if (name[0] != '\0') {
+            sb_puts(&text, name);
+        } else {
+            sb_puts(&text, path);
+        }
+    }
+    if (has_size) {
+        sb_printf(&text, "\r\n字节数: %ld", size);
+    }
+    if (sha[0] != '\0') {
+        sb_puts(&text, "\r\nSHA-256: ");
+        sb_puts(&text, sha);
+    }
+    if (crc[0] != '\0') {
+        sb_puts(&text, "\r\nCRC32: ");
+        sb_puts(&text, crc);
+    }
+    if (has_verified) {
+        sb_printf(&text, "\r\n校验: %s", verified ? "通过" : "未通过");
+    }
+    if (error_text != NULL && error_text[0] != '\0') {
+        sb_puts(&text, "\r\n错误: ");
+        sb_puts(&text, error_text);
+    }
+    str_copy(out, out_size, text.data);
+    sb_free(&text);
+    if (parsed) {
+        jpool_free(&pool);
+    }
+}
+
 #ifndef DSH98_HEADLESS_TEST
 static void state_set_status(const char *text)
 {
@@ -3849,9 +4139,10 @@ static void http_resp_free(http_resp *response)
 /* HTTP/1.0 request: explicit Content-Length, Connection: close, no    */
 /* chunked encoding.  Body bytes are GBK JSON for bridge endpoints.    */
 /* ------------------------------------------------------------------ */
-static int http_request(const client_conn *conn, const char *method, const char *path,
-                        const char *body, size_t body_length, int authenticated,
-                        http_resp *response, int timeout_ms)
+static int http_request_full(const client_conn *conn, const char *method, const char *path,
+                             const char *body, size_t body_length, int authenticated,
+                             const char *content_type, const char *extra_headers,
+                             http_resp *response, int timeout_ms, int force_content_length)
 {
     SOCKET sock;
     sbuf request;
@@ -3894,11 +4185,20 @@ static int http_request(const client_conn *conn, const char *method, const char 
             goto cleanup;
         }
     }
-    if (body != NULL && body_length > 0) {
-        if (!sb_printf(&request, "Content-Type: application/json; charset=gbk\r\n")) {
+    if ((body != NULL && body_length > 0) || force_content_length) {
+        if (content_type == NULL) {
+            content_type = "application/json; charset=gbk";
+        }
+        if (!sb_printf(&request, "Content-Type: %s\r\n", content_type)) {
             goto cleanup;
         }
-        if (!sb_printf(&request, "Content-Length: %d\r\n", (int)body_length)) {
+        if (!sb_printf(&request, "Content-Length: %lu\r\n",
+                       (unsigned long)body_length)) {
+            goto cleanup;
+        }
+    }
+    if (extra_headers != NULL && extra_headers[0] != '\0') {
+        if (!sb_puts(&request, extra_headers)) {
             goto cleanup;
         }
     }
@@ -4026,6 +4326,55 @@ cleanup:
     return ok ? 0 : -1;
 }
 
+static int http_request(const client_conn *conn, const char *method, const char *path,
+                        const char *body, size_t body_length, int authenticated,
+                        http_resp *response, int timeout_ms)
+{
+    return http_request_full(conn, method, path, body, body_length, authenticated,
+                             "application/json; charset=gbk", NULL, response,
+                             timeout_ms, 0);
+}
+
+/* v1.4.0 fs.pull upload: explicit Content-Length, optional whole-file digest
+ * headers on the final 256 KiB chunk, binary body. */
+static int http_upload_chunk(const client_conn *conn, const char *path,
+                             const char *data, size_t length,
+                             const char *sha_hex, const char *crc_hex,
+                             http_resp *response, int timeout_ms,
+                             char *error, size_t error_size)
+{
+    sbuf headers;
+    int result;
+    char detail[256];
+
+    error[0] = '\0';
+    if (!sb_init(&headers, 256)) {
+        str_copy(error, error_size, "内存不足");
+        return 0;
+    }
+    if (sha_hex != NULL && sha_hex[0] != '\0') {
+        sb_printf(&headers, "X-Content-SHA256: %s\r\n", sha_hex);
+    }
+    if (crc_hex != NULL && crc_hex[0] != '\0') {
+        sb_printf(&headers, "X-Content-CRC32: %s\r\n", crc_hex);
+    }
+    result = http_request_full(conn, "POST", path, data, length, 1,
+                               "application/octet-stream", headers.data, response,
+                               timeout_ms, 1);
+    sb_free(&headers);
+    if (result != 0) {
+        str_copy(error, error_size, "上传请求发送失败");
+        return 0;
+    }
+    if (response->status != 200) {
+        http_error_text(response, detail, sizeof(detail));
+        str_format(error, error_size, "上传被拒绝（HTTP %d）：%s",
+                   response->status, detail);
+        return 0;
+    }
+    return 1;
+}
+
 static void http_error_text(const http_resp *response, char *error, size_t error_size)
 {
     jpool pool;
@@ -4146,13 +4495,14 @@ static int discovery_probe(int udp_port, char *host_out, size_t host_size, int *
     return found;
 }
 
-/* Capabilities negotiated by this client (PROTO=1).  v1.3.0 adds two pure
- * read-only troubleshooting capabilities (proc.list / diag.logs), for a total
- * of 8.  fs.push is intentionally not advertised: the frozen HTTP surface has
- * no client->host upload channel, so file delivery uses file.download. */
+/* Capabilities negotiated by this client (PROTO=1).  v1.4.0 adds the
+ * controlled fs.pull path (device share\\ / inbox\\ -> host pulls dir) and,
+ * for Milestone 2, screen.capture (minimise + GDI capture + controlled upload
+ * to the host pulls dir), for a total of 10.  fs.push is still intentionally
+ * not advertised: there is no free-form arbitrary-path upload surface. */
 #define DSH98_CAPS_JSON \
     "[\"sys.info\",\"fs.list\",\"fs.read\",\"file.download\",\"chat\",\"diag.snapshot\"," \
-    "\"proc.list\",\"diag.logs\"]"
+    "\"proc.list\",\"diag.logs\",\"fs.pull\",\"screen.capture\"]"
 
 static int client_json_call(const client_conn *conn, const char *path, const char *body,
                             size_t body_length, int authenticated, http_resp *response,
@@ -5314,6 +5664,935 @@ static int task_fs_read(jval *payload, sbuf *result, char *error, size_t error_s
     return 1;
 }
 
+/* v1.4.0 controlled device -> host file pull.  Only files under the local
+ * share\ or inbox\ sandbox are eligible; the file is streamed in 8 KB blocks
+ * into 256 KB upload chunks and the daemon re-verifies the whole-file digest
+ * before it atomically publishes the copy under <data_dir>/pulls/. */
+static int task_fs_pull(client_conn *conn, const char *task_id, jval *payload,
+                        sbuf *result, char *error, size_t error_size)
+{
+    char relative[260];
+    char native[300];
+    char target[MAX_PATH * 2];
+    char upload_path[512];
+    char sha[65];
+    char crc[9];
+#ifndef DSH98_HEADLESS_TEST
+    char status_text[200];
+#endif
+    unsigned char *chunk;
+    FILE *in;
+    sha256_ctx ctx;
+    unsigned long crc_state;
+    unsigned long limit;
+    long size;
+    long offset;
+    int ok;
+    size_t index;
+    const char *display_name;
+    http_resp response;
+
+    error[0] = '\0';
+    ok = 0;
+    chunk = NULL;
+    in = NULL;
+    sha[0] = '\0';
+    crc[0] = '\0';
+    display_name = "";
+    http_resp_init(&response);
+    if (!safe_rel_path(jv_member_string(payload, "path"), relative, sizeof(relative), 0, 1)) {
+        str_copy(error, error_size, "回传路径校验失败");
+        goto cleanup;
+    }
+    if (!str_prefix_ieq(relative, "share/") && !str_prefix_ieq(relative, "inbox/")) {
+        str_copy(error, error_size, "回传路径必须在 share 或 inbox 沙箱内");
+        goto cleanup;
+    }
+    str_copy(native, sizeof(native), relative);
+    for (index = 0; native[index] != '\0'; index++) {
+        if (native[index] == '/') {
+            native[index] = '\\';
+        }
+        if (native[index] == '\\') {
+            display_name = native + index + 1;
+        }
+    }
+    if (!path_join_checked(target, sizeof(target), conn->base_dir, native)) {
+        str_copy(error, error_size, "回传目标路径过长");
+        goto cleanup;
+    }
+    limit = runtime_is_nt5() ? DSH98_PUSH_LIMIT_NT5 : DSH98_PUSH_LIMIT_WIN9X;
+    in = fopen(target, "rb");
+    if (in == NULL) {
+        str_copy(error, error_size, "回传源文件不存在或无法读取");
+        goto cleanup;
+    }
+    if (fseek(in, 0, SEEK_END) != 0) {
+        str_copy(error, error_size, "无法读取回传文件大小");
+        goto cleanup;
+    }
+    size = ftell(in);
+    if (size < 0) {
+        str_copy(error, error_size, "无法读取回传文件大小");
+        goto cleanup;
+    }
+    if ((unsigned long)size > limit) {
+        str_format(error, error_size, "回传文件超过当前设备上限（%lu 字节）", limit);
+        goto cleanup;
+    }
+    if (fseek(in, 0, SEEK_SET) != 0) {
+        str_copy(error, error_size, "无法重新定位回传文件");
+        goto cleanup;
+    }
+    chunk = (unsigned char *)malloc((size_t)DSH98_UPLOAD_CHUNK);
+    if (chunk == NULL) {
+        str_copy(error, error_size, "内存不足");
+        goto cleanup;
+    }
+    sha256_init(&ctx);
+    crc_state = 0xFFFFFFFFUL;
+    offset = 0;
+    if (size == 0) {
+        unsigned char digest[32];
+
+        sha256_final(&ctx, digest);
+        hex_encode(digest, 32, sha);
+        sprintf(crc, "%08lx", crc32_finish(crc_state));
+        sb_reset(&response.body);
+        sprintf(upload_path, "/upload?task_id=%s&offset=0&total=0", task_id);
+        if (!http_upload_chunk(conn, upload_path, (const char *)chunk, 0,
+                               sha, crc, &response, DSH98_DOWNLOAD_TIMEOUT_MS,
+                               error, error_size)) {
+            goto cleanup;
+        }
+        ok = 1;
+    }
+    while (offset < size) {
+        long want;
+        long got;
+        int final_chunk;
+
+        want = size - offset;
+        if (want > DSH98_UPLOAD_CHUNK) {
+            want = DSH98_UPLOAD_CHUNK;
+        }
+        got = 0;
+        while (got < want) {
+            size_t want_read;
+            size_t n;
+
+            want_read = (size_t)(want - got);
+            if (want_read > DSH98_UPLOAD_BUF) {
+                want_read = DSH98_UPLOAD_BUF;
+            }
+            n = fread(chunk + got, 1, want_read, in);
+            if (n == 0) {
+                break;
+            }
+            sha256_update(&ctx, chunk + got, n);
+            crc_state = crc32_update(crc_state, chunk + got, n);
+            got += (long)n;
+        }
+        if (got != want) {
+            str_copy(error, error_size, "读取回传文件失败");
+            goto cleanup;
+        }
+        final_chunk = (offset + got >= size) ? 1 : 0;
+        if (final_chunk) {
+            unsigned char digest[32];
+
+            sha256_final(&ctx, digest);
+            hex_encode(digest, 32, sha);
+            sprintf(crc, "%08lx", crc32_finish(crc_state));
+        }
+        sb_reset(&response.body);
+        sprintf(upload_path, "/upload?task_id=%s&offset=%ld&total=%ld",
+                task_id, offset, size);
+        if (!http_upload_chunk(conn, upload_path, (const char *)chunk, (size_t)got,
+                               final_chunk ? sha : NULL, final_chunk ? crc : NULL,
+                               &response, DSH98_DOWNLOAD_TIMEOUT_MS,
+                               error, error_size)) {
+            goto cleanup;
+        }
+        offset += got;
+#ifndef DSH98_HEADLESS_TEST
+        {
+            unsigned long sent_tenths;
+            unsigned long total_tenths;
+            unsigned long sent_kb;
+            unsigned long total_kb;
+            unsigned long percent;
+
+            sent_tenths = ((unsigned long)offset * 10UL) / 1048576UL;
+            total_tenths = ((unsigned long)size * 10UL) / 1048576UL;
+            sent_kb = (unsigned long)offset / 1024UL;
+            total_kb = (unsigned long)size / 1024UL;
+            if (total_kb == 0UL) {
+                total_kb = 1UL;
+            }
+            percent = (sent_kb * 100UL) / total_kb;
+            if (percent > 100UL) {
+                percent = 100UL;
+            }
+            str_format(status_text, sizeof(status_text),
+                       "正在发送: %s (%lu.%lu/%lu.%lu MB - %lu%%)",
+                       display_name, sent_tenths / 10UL, sent_tenths % 10UL,
+                       total_tenths / 10UL, total_tenths % 10UL, percent);
+            state_set_status(status_text);
+        }
+#endif
+    }
+    sb_puts(result, "{\"path\":");
+    sb_json_string(result, relative);
+    sb_printf(result, ",\"size\":%ld,\"sha256\":", size);
+    sb_json_string(result, sha);
+    sb_puts(result, ",\"crc32\":");
+    sb_json_string(result, crc);
+    sb_puts(result, ",\"verified\":true}");
+    ok = 1;
+
+cleanup:
+    if (in != NULL) {
+        fclose(in);
+    }
+    if (chunk != NULL) {
+        free(chunk);
+    }
+    http_resp_free(&response);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.4.0 Milestone 2: direct chunk upload (toolbox outbox/screenshot) */
+/*                                                                    */
+/* The host /upload endpoint accepts ?name=<safe name> for uploads    */
+/* initiated by the device itself (no host queued task) and keeps the */
+/* same 256 KiB chunk, SHA-256/CRC32 and atomic rename contract.      */
+/* ------------------------------------------------------------------ */
+static int client_upload_direct(const client_conn *conn, const char *local_path,
+                                const char *upload_name,
+                                long *size_out, char *sha_out, char *crc_out,
+                                char *saved_name_out, size_t saved_name_size,
+                                char *saved_path_out, size_t saved_path_size,
+                                char *error, size_t error_size)
+{
+    char encoded_name[480];
+    char upload_path[1024];
+    char sha[65];
+    char crc[9];
+#ifndef DSH98_HEADLESS_TEST
+    char status_text[200];
+#endif
+    unsigned char *chunk;
+    FILE *in;
+    sha256_ctx ctx;
+    unsigned long crc_state;
+    unsigned long limit;
+    long size;
+    long offset;
+    int ok;
+    int parsed;
+    jpool pool;
+    jval *root;
+    http_resp response;
+
+    error[0] = '\0';
+    *size_out = 0;
+    sha_out[0] = '\0';
+    crc_out[0] = '\0';
+    saved_name_out[0] = '\0';
+    saved_path_out[0] = '\0';
+    ok = 0;
+    parsed = 0;
+    root = NULL;
+    chunk = NULL;
+    in = NULL;
+    sha[0] = '\0';
+    crc[0] = '\0';
+    ZeroMemory(&pool, sizeof(pool));
+    http_resp_init(&response);
+    if (upload_name == NULL || !safe_inbox_name(upload_name)) {
+        str_copy(error, error_size, "上传文件名不合法");
+        goto cleanup;
+    }
+    if (!url_encode_path(upload_name, encoded_name, sizeof(encoded_name))) {
+        str_copy(error, error_size, "上传文件名 URL 编码失败");
+        goto cleanup;
+    }
+    limit = runtime_is_nt5() ? DSH98_PUSH_LIMIT_NT5 : DSH98_PUSH_LIMIT_WIN9X;
+    in = fopen(local_path, "rb");
+    if (in == NULL) {
+        str_copy(error, error_size, "上传源文件不存在或无法读取");
+        goto cleanup;
+    }
+    if (fseek(in, 0, SEEK_END) != 0) {
+        str_copy(error, error_size, "无法读取上传文件大小");
+        goto cleanup;
+    }
+    size = ftell(in);
+    if (size < 0) {
+        str_copy(error, error_size, "无法读取上传文件大小");
+        goto cleanup;
+    }
+    if ((unsigned long)size > limit) {
+        str_format(error, error_size, "上传文件超过当前设备上限（%lu 字节）", limit);
+        goto cleanup;
+    }
+    if (fseek(in, 0, SEEK_SET) != 0) {
+        str_copy(error, error_size, "无法重新定位上传文件");
+        goto cleanup;
+    }
+    chunk = (unsigned char *)malloc((size_t)DSH98_UPLOAD_CHUNK);
+    if (chunk == NULL) {
+        str_copy(error, error_size, "内存不足");
+        goto cleanup;
+    }
+    sha256_init(&ctx);
+    crc_state = 0xFFFFFFFFUL;
+    offset = 0;
+    if (size == 0) {
+        unsigned char digest[32];
+
+        sha256_final(&ctx, digest);
+        hex_encode(digest, 32, sha);
+        sprintf(crc, "%08lx", crc32_finish(crc_state));
+        sb_reset(&response.body);
+        sprintf(upload_path, "/upload?name=%s&offset=0&total=0", encoded_name);
+        if (!http_upload_chunk(conn, upload_path, (const char *)chunk, 0,
+                               sha, crc, &response, DSH98_DOWNLOAD_TIMEOUT_MS,
+                               error, error_size)) {
+            goto cleanup;
+        }
+        parsed = jparse(response.body.data, response.body.len, &pool, &root);
+        if (!parsed) {
+            str_copy(error, error_size, "上传响应不是有效 JSON");
+            goto cleanup;
+        }
+    }
+    while (offset < size) {
+        long want;
+        long got;
+        int final_chunk;
+
+        want = size - offset;
+        if (want > DSH98_UPLOAD_CHUNK) {
+            want = DSH98_UPLOAD_CHUNK;
+        }
+        got = 0;
+        while (got < want) {
+            size_t want_read;
+            size_t n;
+
+            want_read = (size_t)(want - got);
+            if (want_read > DSH98_UPLOAD_BUF) {
+                want_read = DSH98_UPLOAD_BUF;
+            }
+            n = fread(chunk + got, 1, want_read, in);
+            if (n == 0) {
+                break;
+            }
+            sha256_update(&ctx, chunk + got, n);
+            crc_state = crc32_update(crc_state, chunk + got, n);
+            got += (long)n;
+        }
+        if (got != want) {
+            str_copy(error, error_size, "读取上传文件失败");
+            goto cleanup;
+        }
+        final_chunk = (offset + got >= size) ? 1 : 0;
+        if (final_chunk) {
+            unsigned char digest[32];
+
+            sha256_final(&ctx, digest);
+            hex_encode(digest, 32, sha);
+            sprintf(crc, "%08lx", crc32_finish(crc_state));
+        }
+        sb_reset(&response.body);
+        sprintf(upload_path, "/upload?name=%s&offset=%ld&total=%ld",
+                encoded_name, offset, size);
+        if (!http_upload_chunk(conn, upload_path, (const char *)chunk, (size_t)got,
+                               final_chunk ? sha : NULL, final_chunk ? crc : NULL,
+                               &response, DSH98_DOWNLOAD_TIMEOUT_MS,
+                               error, error_size)) {
+            goto cleanup;
+        }
+        if (final_chunk) {
+            parsed = jparse(response.body.data, response.body.len, &pool, &root);
+            if (!parsed) {
+                str_copy(error, error_size, "上传响应不是有效 JSON");
+                goto cleanup;
+            }
+        }
+        offset += got;
+#ifndef DSH98_HEADLESS_TEST
+        {
+            unsigned long sent_tenths;
+            unsigned long total_tenths;
+            unsigned long sent_kb;
+            unsigned long total_kb;
+            unsigned long percent;
+
+            sent_tenths = ((unsigned long)offset * 10UL) / 1048576UL;
+            total_tenths = ((unsigned long)size * 10UL) / 1048576UL;
+            sent_kb = (unsigned long)offset / 1024UL;
+            total_kb = (unsigned long)size / 1024UL;
+            if (total_kb == 0UL) {
+                total_kb = 1UL;
+            }
+            percent = (sent_kb * 100UL) / total_kb;
+            if (percent > 100UL) {
+                percent = 100UL;
+            }
+            str_format(status_text, sizeof(status_text),
+                       "正在上传: %s (%lu.%lu/%lu.%lu MB - %lu%%)",
+                       upload_name, sent_tenths / 10UL, sent_tenths % 10UL,
+                       total_tenths / 10UL, total_tenths % 10UL, percent);
+            state_set_status(status_text);
+        }
+#endif
+    }
+    {
+        const char *saved_name;
+        const char *saved_path;
+        const char *server_sha;
+        const char *server_crc;
+
+        saved_name = jv_member_string(root, "name");
+        saved_path = jv_member_string(root, "path");
+        server_sha = jv_member_string(root, "sha256");
+        server_crc = jv_member_string(root, "crc32");
+        if (saved_name[0] == '\0' || saved_path[0] == '\0') {
+            str_copy(error, error_size, "上传响应缺少宿主机保存路径");
+            goto cleanup;
+        }
+        if (server_sha[0] != '\0' && !str_ieq(server_sha, sha)) {
+            str_copy(error, error_size, "宿主机校验的 SHA-256 与本地不一致");
+            goto cleanup;
+        }
+        if (server_crc[0] != '\0' && !str_ieq(server_crc, crc)) {
+            str_copy(error, error_size, "宿主机校验的 CRC32 与本地不一致");
+            goto cleanup;
+        }
+        str_copy(saved_name_out, saved_name_size, saved_name);
+        str_copy(saved_path_out, saved_path_size, saved_path);
+    }
+    *size_out = size;
+    str_copy(sha_out, 65, sha);
+    str_copy(crc_out, 9, crc);
+    ok = 1;
+
+cleanup:
+    if (parsed) {
+        jpool_free(&pool);
+    }
+    if (in != NULL) {
+        fclose(in);
+    }
+    if (chunk != NULL) {
+        free(chunk);
+    }
+    http_resp_free(&response);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.4.0 Milestone 2: full-screen GDI capture to a standard BMP      */
+/* ------------------------------------------------------------------ */
+typedef struct screen_shot {
+    char name[DSH98_SHOT_NAME_MAX];
+    char device_path[160];
+    char full_path[MAX_PATH * 2];
+    long size;
+    int width;
+    int height;
+    int bpp;
+} screen_shot;
+
+static void bmp_put_u16(unsigned char *target, unsigned long value)
+{
+    target[0] = (unsigned char)(value & 0xFFUL);
+    target[1] = (unsigned char)((value >> 8) & 0xFFUL);
+}
+
+static void bmp_put_u32(unsigned char *target, unsigned long value)
+{
+    target[0] = (unsigned char)(value & 0xFFUL);
+    target[1] = (unsigned char)((value >> 8) & 0xFFUL);
+    target[2] = (unsigned char)((value >> 16) & 0xFFUL);
+    target[3] = (unsigned char)((value >> 24) & 0xFFUL);
+}
+
+static int screen_save_bmp(const char *inbox_dir, screen_shot *shot,
+                           char *error, size_t error_size)
+{
+    char part_path[MAX_PATH * 2 + 8];
+    char target_path[MAX_PATH * 2];
+    char base_name[DSH98_SHOT_NAME_MAX];
+    unsigned char header[54];
+    unsigned char palette[1024];
+    unsigned char *row_buffer;
+    unsigned char *source;
+    BITMAPINFO *info;
+    HDC screen_dc;
+    HDC memory_dc;
+    HBITMAP bitmap;
+    HGDIOBJ old_bitmap;
+    FILE *out;
+    SYSTEMTIME stamp;
+    int width;
+    int height;
+    unsigned long pixel_bytes;
+    unsigned long row_bytes;
+    unsigned long file_size;
+    int bpp;
+    int out_width;
+    int out_height;
+    int scale;
+    int x;
+    int y;
+    int suffix;
+    int found_name;
+    int ok;
+
+    error[0] = '\0';
+    ok = 0;
+    screen_dc = NULL;
+    memory_dc = NULL;
+    bitmap = NULL;
+    old_bitmap = NULL;
+    info = NULL;
+    source = NULL;
+    row_buffer = NULL;
+    out = NULL;
+    width = GetSystemMetrics(SM_CXSCREEN);
+    height = GetSystemMetrics(SM_CYSCREEN);
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        str_copy(error, error_size, "无法获取有效的屏幕尺寸");
+        return 0;
+    }
+    pixel_bytes = (unsigned long)width * (unsigned long)height * 4UL;
+    if (pixel_bytes > 64UL * 1024UL * 1024UL) {
+        str_copy(error, error_size, "屏幕尺寸过大，无法在内存中抓取");
+        return 0;
+    }
+    source = (unsigned char *)malloc((size_t)pixel_bytes);
+    info = (BITMAPINFO *)malloc(sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * 2);
+    if (source == NULL || info == NULL) {
+        str_copy(error, error_size, "内存不足，无法抓取屏幕");
+        goto cleanup;
+    }
+    ZeroMemory(source, (size_t)pixel_bytes);
+    ZeroMemory(info, sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * 2);
+    info->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info->bmiHeader.biWidth = width;
+    info->bmiHeader.biHeight = height;
+    info->bmiHeader.biPlanes = 1;
+    info->bmiHeader.biBitCount = 32;
+    info->bmiHeader.biCompression = BI_RGB;
+
+    screen_dc = GetDC(NULL);
+    if (screen_dc == NULL) {
+        str_copy(error, error_size, "无法获取屏幕设备上下文");
+        goto cleanup;
+    }
+    memory_dc = CreateCompatibleDC(screen_dc);
+    if (memory_dc == NULL) {
+        str_copy(error, error_size, "无法创建内存设备上下文");
+        goto cleanup;
+    }
+    bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+    if (bitmap == NULL) {
+        str_copy(error, error_size, "无法创建屏幕位图");
+        goto cleanup;
+    }
+    old_bitmap = SelectObject(memory_dc, bitmap);
+    if (!BitBlt(memory_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY)) {
+        str_copy(error, error_size, "屏幕抓取 BitBlt 失败");
+        goto cleanup;
+    }
+    /* GetDIBits requires hbm NOT to be selected into any DC.  Restore the
+     * previous bitmap before reading pixels so Win98/XP GDI behaviour is
+     * defined (otherwise the capture can fail, return black or corrupt). */
+    if (old_bitmap != NULL) {
+        SelectObject(memory_dc, old_bitmap);
+        old_bitmap = NULL;
+    }
+    if (GetDIBits(memory_dc, bitmap, 0, (UINT)height, source, info, DIB_RGB_COLORS) == 0) {
+        str_copy(error, error_size, "屏幕像素读取 GetDIBits 失败");
+        goto cleanup;
+    }
+
+    /* Win98 stays below the 2 MiB pull ceiling: 24-bit first, then 16-bit
+     * (RGB555) and finally a 216-colour 8-bit palette.  If even the 8-bit
+     * image is too large, shrink by integer nearest-neighbour steps. */
+    bpp = 24;
+    out_width = width;
+    out_height = height;
+    scale = 1;
+    if (!runtime_is_nt5()) {
+        row_bytes = (((unsigned long)width * 3UL) + 3UL) & ~3UL;
+        file_size = 54UL + row_bytes * (unsigned long)height;
+        if (file_size > DSH98_BMP_SOFT_LIMIT) {
+            bpp = 16;
+            row_bytes = (((unsigned long)width * 2UL) + 3UL) & ~3UL;
+            file_size = 54UL + row_bytes * (unsigned long)height;
+            if (file_size > DSH98_BMP_WIN9X_LIMIT) {
+                bpp = 8;
+            }
+        }
+    }
+    if (bpp == 8) {
+        for (;;) {
+            row_bytes = (((unsigned long)out_width) + 3UL) & ~3UL;
+            file_size = 14UL + 40UL + 1024UL + row_bytes * (unsigned long)out_height;
+            if (file_size <= DSH98_BMP_WIN9X_LIMIT) {
+                break;
+            }
+            if (out_width <= 32 || out_height <= 32 || scale >= 8) {
+                str_copy(error, error_size, "截图体积超过 Win98 2 MiB 限制");
+                goto cleanup;
+            }
+            scale *= 2;
+            out_width = (width + scale - 1) / scale;
+            out_height = (height + scale - 1) / scale;
+        }
+    } else {
+        out_width = width;
+        out_height = height;
+    }
+    if (bpp == 24) {
+        row_bytes = (((unsigned long)out_width * 3UL) + 3UL) & ~3UL;
+        file_size = 54UL + row_bytes * (unsigned long)out_height;
+    } else if (bpp == 16) {
+        row_bytes = (((unsigned long)out_width * 2UL) + 3UL) & ~3UL;
+        file_size = 54UL + row_bytes * (unsigned long)out_height;
+    } else {
+        row_bytes = (((unsigned long)out_width) + 3UL) & ~3UL;
+        file_size = 14UL + 40UL + 1024UL + row_bytes * (unsigned long)out_height;
+    }
+    row_buffer = (unsigned char *)malloc((size_t)row_bytes);
+    if (row_buffer == NULL) {
+        str_copy(error, error_size, "内存不足，无法构造 BMP 行");
+        goto cleanup;
+    }
+
+    GetLocalTime(&stamp);
+    found_name = 0;
+    for (suffix = 1; suffix <= 99 && !found_name; suffix++) {
+        if (suffix == 1) {
+            sprintf(base_name, "shot_%04d%02d%02d_%02d%02d%02d.bmp",
+                    (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+                    (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond);
+        } else {
+            sprintf(base_name, "shot_%04d%02d%02d_%02d%02d%02d_%d.bmp",
+                    (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+                    (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond,
+                    suffix);
+        }
+        if (!path_join_checked(target_path, sizeof(target_path), inbox_dir, base_name)) {
+            str_copy(error, error_size, "截图目标路径过长");
+            goto cleanup;
+        }
+        if (!file_exists(target_path)) {
+            found_name = 1;
+        }
+    }
+    if (!found_name) {
+        str_copy(error, error_size, "无法为截图分配唯一文件名");
+        goto cleanup;
+    }
+    sprintf(part_path, "%s.part", target_path);
+    ZeroMemory(header, sizeof(header));
+    header[0] = 'B';
+    header[1] = 'M';
+    bmp_put_u32(header + 2, file_size);
+    bmp_put_u32(header + 10, (bpp == 8) ? 1078UL : 54UL);
+    bmp_put_u32(header + 14, 40UL);
+    bmp_put_u32(header + 18, (unsigned long)out_width);
+    bmp_put_u32(header + 22, (unsigned long)out_height);
+    bmp_put_u16(header + 26, 1UL);
+    bmp_put_u16(header + 28, (unsigned long)bpp);
+    bmp_put_u32(header + 30, 0UL);
+    bmp_put_u32(header + 34, row_bytes * (unsigned long)out_height);
+    if (bpp == 8) {
+        int r_index;
+        int g_index;
+        int b_index;
+        int pal_index;
+
+        ZeroMemory(palette, sizeof(palette));
+        pal_index = 0;
+        for (r_index = 0; r_index < 6; r_index++) {
+            for (g_index = 0; g_index < 6; g_index++) {
+                for (b_index = 0; b_index < 6; b_index++) {
+                    palette[pal_index * 4 + 0] = (unsigned char)(b_index * 51);
+                    palette[pal_index * 4 + 1] = (unsigned char)(g_index * 51);
+                    palette[pal_index * 4 + 2] = (unsigned char)(r_index * 51);
+                    palette[pal_index * 4 + 3] = 0;
+                    pal_index++;
+                }
+            }
+        }
+        for (pal_index = 216; pal_index < 256; pal_index++) {
+            unsigned char grey;
+
+            grey = (unsigned char)(((pal_index - 216) * 255) / 39);
+            palette[pal_index * 4 + 0] = grey;
+            palette[pal_index * 4 + 1] = grey;
+            palette[pal_index * 4 + 2] = grey;
+            palette[pal_index * 4 + 3] = 0;
+        }
+        bmp_put_u32(header + 46, 256UL);
+    }
+    out = fopen(part_path, "wb");
+    if (out == NULL) {
+        str_copy(error, error_size, "无法创建截图临时文件");
+        goto cleanup;
+    }
+    if (fwrite(header, 1, 54, out) != 54) {
+        str_copy(error, error_size, "写入 BMP 头失败");
+        goto cleanup;
+    }
+    if (bpp == 8) {
+        if (fwrite(palette, 1, sizeof(palette), out) != sizeof(palette)) {
+            str_copy(error, error_size, "写入 BMP 调色板失败");
+            goto cleanup;
+        }
+    }
+    for (y = 0; y < out_height; y++) {
+        unsigned char *source_row;
+        int source_y;
+
+        ZeroMemory(row_buffer, (size_t)row_bytes);
+        source_y = y * scale;
+        if (source_y >= height) {
+            source_y = height - 1;
+        }
+        source_row = source + (size_t)source_y * (size_t)width * 4U;
+        for (x = 0; x < out_width; x++) {
+            int source_x;
+            unsigned char blue;
+            unsigned char green;
+            unsigned char red;
+
+            source_x = x * scale;
+            if (source_x >= width) {
+                source_x = width - 1;
+            }
+            blue = source_row[source_x * 4 + 0];
+            green = source_row[source_x * 4 + 1];
+            red = source_row[source_x * 4 + 2];
+            if (bpp == 24) {
+                row_buffer[x * 3 + 0] = blue;
+                row_buffer[x * 3 + 1] = green;
+                row_buffer[x * 3 + 2] = red;
+            } else if (bpp == 16) {
+                unsigned long value;
+
+                value = (((unsigned long)(red >> 3)) << 10) |
+                        (((unsigned long)(green >> 3)) << 5) |
+                        ((unsigned long)(blue >> 3));
+                row_buffer[x * 2 + 0] = (unsigned char)(value & 0xFFUL);
+                row_buffer[x * 2 + 1] = (unsigned char)((value >> 8) & 0xFFUL);
+            } else {
+                int r6;
+                int g6;
+                int b6;
+                int index;
+
+                r6 = (int)(((unsigned long)red * 5UL) / 255UL);
+                g6 = (int)(((unsigned long)green * 5UL) / 255UL);
+                b6 = (int)(((unsigned long)blue * 5UL) / 255UL);
+                index = r6 * 36 + g6 * 6 + b6;
+                row_buffer[x] = (unsigned char)index;
+            }
+        }
+        if (fwrite(row_buffer, 1, (size_t)row_bytes, out) != (size_t)row_bytes) {
+            str_copy(error, error_size, "写入 BMP 像素失败");
+            goto cleanup;
+        }
+    }
+    fflush(out);
+    fclose(out);
+    out = NULL;
+    if (!MoveFileA(part_path, target_path)) {
+        DeleteFileA(part_path);
+        str_copy(error, error_size, "写入截图文件失败（改名失败）");
+        goto cleanup;
+    }
+    str_copy(shot->name, sizeof(shot->name), base_name);
+    str_format(shot->device_path, sizeof(shot->device_path), "inbox/%s", base_name);
+    str_copy(shot->full_path, sizeof(shot->full_path), target_path);
+    shot->size = (long)file_size;
+    shot->width = out_width;
+    shot->height = out_height;
+    shot->bpp = bpp;
+    ok = 1;
+
+cleanup:
+    if (out != NULL) {
+        fclose(out);
+        DeleteFileA(part_path);
+    }
+    if (row_buffer != NULL) {
+        free(row_buffer);
+    }
+    if (source != NULL) {
+        free(source);
+    }
+    if (info != NULL) {
+        free(info);
+    }
+    if (memory_dc != NULL) {
+        if (old_bitmap != NULL) {
+            SelectObject(memory_dc, old_bitmap);
+        }
+        DeleteDC(memory_dc);
+    }
+    if (bitmap != NULL) {
+        DeleteObject(bitmap);
+    }
+    if (screen_dc != NULL) {
+        ReleaseDC(NULL, screen_dc);
+    }
+    if (!ok && error[0] == '\0') {
+        str_copy(error, error_size, "屏幕截图失败");
+    }
+    return ok;
+}
+
+/* Ask the UI thread (which owns the window and its message queue) to perform
+ * a minimize/restore.  The worker never calls ShowWindow/SetForegroundWindow
+ * directly; it waits on an event with a bounded timeout so a non-pumping UI
+ * thread can never deadlock the capture task. */
+static int ui_request_window_action(HWND hwnd, int action, int timeout_ms)
+{
+    DWORD started;
+
+    if (hwnd == NULL || !IsWindow(hwnd) || g_ui_action_event == NULL) {
+        return 0;
+    }
+    ResetEvent(g_ui_action_event);
+    if (!PostMessageA(hwnd, DSH98_WM_UI_ACTION, (WPARAM)action, 0)) {
+        return 0;
+    }
+    started = GetTickCount();
+    for (;;) {
+        if (!IsWindow(hwnd)) {
+            return 0;
+        }
+        if (WaitForSingleObject(g_ui_action_event, 25) == WAIT_OBJECT_0) {
+            return 1;
+        }
+        if ((GetTickCount() - started) >= (DWORD)timeout_ms) {
+            return 0;
+        }
+    }
+}
+
+/* Minimise the client window, let the desktop repaint, capture the full
+ * screen to inbox\shot_*.bmp, restore the window, then push the BMP to the
+ * host pulls directory through the 256 KiB chunk channel. */
+static int client_capture_screen_upload(client_conn *conn, screen_shot *shot,
+                                        char *host_path, size_t host_path_size,
+                                        char *host_name, size_t host_name_size,
+                                        char *sha, size_t sha_size,
+                                        char *crc, size_t crc_size,
+                                        long *uploaded_size,
+                                        char *error, size_t error_size)
+{
+    char inbox[MAX_PATH * 2];
+    int ok;
+    int minimized;
+
+    error[0] = '\0';
+    ok = 0;
+    minimized = 0;
+    (void)sha_size;
+    (void)crc_size;
+    host_path[0] = '\0';
+    host_name[0] = '\0';
+    sha[0] = '\0';
+    crc[0] = '\0';
+    *uploaded_size = 0;
+    path_join(inbox, sizeof(inbox), conn->base_dir, DSH98_INBOX_DIR);
+    if (!dir_ensure(inbox)) {
+        str_copy(error, error_size, "无法创建 inbox 目录");
+        return 0;
+    }
+    if (g_main_hwnd != NULL && IsWindow(g_main_hwnd)) {
+        if (ui_request_window_action(g_main_hwnd, DSH98_UI_ACTION_MINIMIZE, 2000)) {
+            minimized = 1;
+            state_logf("已最小化客户端窗口，等待桌面重绘后抓取全屏");
+            Sleep(300);
+        } else {
+            state_logf("界面线程未确认最小化请求，跳过最小化直接抓取全屏");
+        }
+    }
+    if (!screen_save_bmp(inbox, shot, error, error_size)) {
+        goto cleanup;
+    }
+    if (minimized) {
+        minimized = 0;
+        if (ui_request_window_action(g_main_hwnd, DSH98_UI_ACTION_RESTORE, 2000)) {
+            state_logf("屏幕抓取完成，已恢复客户端窗口");
+        } else {
+            state_logf("恢复客户端窗口请求超时");
+        }
+    }
+    if (!client_upload_direct(conn, shot->full_path, shot->name,
+                              uploaded_size, sha, crc,
+                              host_name, host_name_size,
+                              host_path, host_path_size,
+                              error, error_size)) {
+        goto cleanup;
+    }
+    ok = 1;
+
+cleanup:
+    if (minimized && g_main_hwnd != NULL && IsWindow(g_main_hwnd)) {
+        ui_request_window_action(g_main_hwnd, DSH98_UI_ACTION_RESTORE, 2000);
+        minimized = 0;
+    }
+    return ok;
+}
+
+static int task_screen_capture(client_conn *conn, sbuf *result,
+                               char *error, size_t error_size)
+{
+    screen_shot shot;
+    char host_path[MAX_PATH * 2];
+    char host_name[DSH98_SHOT_NAME_MAX + 16];
+    char sha[65];
+    char crc[9];
+    long uploaded_size;
+
+    ZeroMemory(&shot, sizeof(shot));
+    if (!client_capture_screen_upload(conn, &shot,
+                                      host_path, sizeof(host_path),
+                                      host_name, sizeof(host_name),
+                                      sha, sizeof(sha), crc, sizeof(crc),
+                                      &uploaded_size, error, error_size)) {
+        return 0;
+    }
+    sb_puts(result, "{\"name\":");
+    sb_json_string(result, host_name);
+    sb_puts(result, ",\"device_path\":");
+    sb_json_string(result, shot.device_path);
+    sb_puts(result, ",\"path\":");
+    sb_json_string(result, host_path);
+    sb_puts(result, ",\"saved_path\":");
+    sb_json_string(result, host_path);
+    sb_printf(result, ",\"size\":%ld,\"width\":%d,\"height\":%d,\"bpp\":%d",
+              uploaded_size, shot.width, shot.height, shot.bpp);
+    sb_puts(result, ",\"sha256\":");
+    sb_json_string(result, sha);
+    sb_puts(result, ",\"crc32\":");
+    sb_json_string(result, crc);
+    sb_puts(result, ",\"verified\":true}");
+    return 1;
+}
+
 static int task_file_download(client_conn *conn, const char *task_id, jval *payload,
                               sbuf *result, char *error, size_t error_size)
 {
@@ -5381,6 +6660,7 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
     jval *payload;
     sbuf result;
     char report_error[256];
+    char detail[DSH98_TASK_DETAIL_LINE];
     int ok;
     int report_result;
     int finished;
@@ -5396,10 +6676,14 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
         return DSH98_RESULT_ERROR;
     }
     state_task_row("任务 %s [%s] %s", task_id, kind, status[0] ? status : "?");
+    task_build_detail(task_id, kind, payload, NULL, NULL, detail, sizeof(detail));
+    state_task_detail_latest(detail);
     if (strcmp(status, "CANCEL_REQUESTED") == 0) {
         report_result = client_report(conn, task_id, "CANCELLED", NULL, "宿主已取消",
                                       report_error, sizeof(report_error));
         state_task_row("任务 %s 已取消", task_id);
+        task_build_detail(task_id, kind, payload, NULL, "宿主已取消", detail, sizeof(detail));
+        state_task_detail_latest(detail);
         return report_result == DSH98_RESULT_AUTH ? DSH98_RESULT_AUTH : DSH98_RESULT_OK;
     }
     report_result = client_ack(conn, task_id, error, error_size);
@@ -5438,8 +6722,14 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
     } else if (strcmp(kind, "fs.read") == 0) {
         ok = task_fs_read(payload, &result, error, error_size);
         finished = 1;
+    } else if (strcmp(kind, "fs.pull") == 0) {
+        ok = task_fs_pull(conn, task_id, payload, &result, error, error_size);
+        finished = 1;
     } else if (strcmp(kind, "file.download") == 0) {
         ok = task_file_download(conn, task_id, payload, &result, error, error_size);
+        finished = 1;
+    } else if (strcmp(kind, "screen.capture") == 0) {
+        ok = task_screen_capture(conn, &result, error, error_size);
         finished = 1;
     } else if (strcmp(kind, "chat") == 0) {
         sbuf reply;
@@ -5501,6 +6791,9 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
 #endif
         LeaveCriticalSection(&g_state.lock);
         state_task_row("任务 %s %s 完成", task_id, kind);
+        task_build_detail(task_id, kind, payload, result.data, NULL, detail,
+                          sizeof(detail));
+        state_task_detail_latest(detail);
     } else {
         EnterCriticalSection(&g_state.lock);
         g_state.tasks_failed++;
@@ -5511,6 +6804,8 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
 #endif
         LeaveCriticalSection(&g_state.lock);
         state_task_row("任务 %s %s 失败：%s", task_id, kind, error);
+        task_build_detail(task_id, kind, payload, NULL, error, detail, sizeof(detail));
+        state_task_detail_latest(detail);
     }
 #ifndef DSH98_HEADLESS_TEST
     /* Update the top status bar immediately; the next /poll heartbeat is up
@@ -5524,10 +6819,12 @@ static int client_run_task(client_conn *conn, jval *task, char *error, size_t er
 /* ------------------------------------------------------------------ */
 /* Chat                                                               */
 /* ------------------------------------------------------------------ */
-static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
-                       char *session_id_out, size_t session_id_size,
-                       char *title_out, size_t title_size,
-                       char *error, size_t error_size)
+static int client_chat_full(const client_conn *conn, const char *text,
+                            const char *attachments_json, int screenshot_flag,
+                            sbuf *reply,
+                            char *session_id_out, size_t session_id_size,
+                            char *title_out, size_t title_size,
+                            char *error, size_t error_size)
 {
     sbuf body;
     sbuf snapshot;
@@ -5576,6 +6873,14 @@ static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
         sb_puts(&body, ",\"device_snapshot\":");
         sb_puts(&body, snapshot.data);
     }
+    if (attachments_json != NULL && attachments_json[0] != '\0') {
+        sb_puts(&body, ",\"attachments\":[");
+        sb_puts(&body, attachments_json);
+        sb_puts(&body, "]");
+    }
+    if (screenshot_flag != 0) {
+        sb_puts(&body, ",\"screenshot\":true");
+    }
     sb_puts(&body, "}");
     result = client_json_call(conn, "/chat", body.data, body.len, 1, &response,
                               DSH98_CHAT_TIMEOUT_MS, error, error_size);
@@ -5609,6 +6914,16 @@ static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
     return result;
 }
 
+static int client_chat(const client_conn *conn, const char *text, sbuf *reply,
+                       char *session_id_out, size_t session_id_size,
+                       char *title_out, size_t title_size,
+                       char *error, size_t error_size)
+{
+    return client_chat_full(conn, text, NULL, 0, reply, session_id_out,
+                            session_id_size, title_out, title_size,
+                            error, error_size);
+}
+
 /* ------------------------------------------------------------------ */
 /* Download with SHA-256 / CRC32 verification + inbox sandbox         */
 /* ------------------------------------------------------------------ */
@@ -5628,6 +6943,7 @@ typedef struct dl_meta {
     long total_size;      /* X-Content-Size, -1 when the daemon omits it */
     long chunk_offset;    /* X-Chunk-Offset, -1 when this is a full body */
     long chunk_bytes;     /* bytes written for this response */
+    int resume_accepted;  /* X-Resume-Accepted: 1 / HTTP 206 */
     char chunk_crc[9];    /* X-Chunk-CRC32 (advertised) */
     char chunk_crc_actual[9]; /* locally computed CRC32 of this response body */
     char full_sha[65];    /* X-Content-SHA256 (whole file) */
@@ -5641,6 +6957,7 @@ static void dl_meta_init(dl_meta *meta)
     meta->total_size = -1;
     meta->chunk_offset = -1;
     meta->chunk_bytes = 0;
+    meta->resume_accepted = 0;
     meta->chunk_crc[0] = '\0';
     meta->chunk_crc_actual[0] = '\0';
     meta->full_sha[0] = '\0';
@@ -5648,11 +6965,22 @@ static void dl_meta_init(dl_meta *meta)
 }
 
 static int dl_build_path(const char *base, long offset, long length,
+                         long resume_offset, const char *resume_crc,
                          char *out, size_t out_size)
 {
+    size_t base_length;
+    size_t extra_length;
     int needed;
 
     if (base == NULL || base[0] != '/' || strstr(base, "..") != NULL) {
+        return 0;
+    }
+    base_length = strlen(base);
+    extra_length = 96;
+    if (resume_offset > 0 && resume_crc != NULL) {
+        extra_length += strlen(resume_crc) + 32;
+    }
+    if (base_length + extra_length >= out_size) {
         return 0;
     }
     if (strchr(base, '?') != NULL) {
@@ -5660,7 +6988,18 @@ static int dl_build_path(const char *base, long offset, long length,
     } else {
         needed = sprintf(out, "%s?offset=%ld&len=%ld", base, offset, length);
     }
-    return needed > 0 && (size_t)needed < out_size;
+    if (needed <= 0 || (size_t)needed >= out_size) {
+        return 0;
+    }
+    if (resume_offset > 0 && resume_crc != NULL && resume_crc[0] != '\0') {
+        int appended;
+        appended = sprintf(out + needed, "&resume_offset=%ld&resume_crc32=%s",
+                           resume_offset, resume_crc);
+        if (appended <= 0 || (size_t)(needed + appended) >= out_size) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void dl_parse_headers(const char *headers, dl_meta *meta)
@@ -5685,6 +7024,10 @@ static void dl_parse_headers(const char *headers, dl_meta *meta)
     str_lower(meta->chunk_crc);
     str_lower(meta->full_sha);
     str_lower(meta->full_crc);
+    text[0] = '\0';
+    if (header_value(headers, "X-Resume-Accepted", text, sizeof(text))) {
+        meta->resume_accepted = (atoi(text) != 0) ? 1 : 0;
+    }
     if (str_prefix_ieq(headers, "HTTP/")) {
         const char *space;
         space = strchr(headers, ' ');
@@ -5725,8 +7068,8 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
 {
     SOCKET sock;
     sbuf request;
-    unsigned char buffer[DSH98_DOWNLOAD_BUF];
-    char headers[DSH98_DOWNLOAD_BUF];
+    unsigned char *buffer;
+    char *headers;
     DWORD start;
     size_t header_length;
     size_t header_end;
@@ -5734,6 +7077,8 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
     int ok;
     unsigned long chunk_crc;
     long chunk_bytes;
+    long body_seen;
+    int accept_body;
 
     error[0] = '\0';
     meta->status = 0;
@@ -5741,18 +7086,22 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
     meta->total_size = -1;
     meta->chunk_offset = -1;
     meta->chunk_bytes = 0;
+    meta->resume_accepted = 0;
     meta->chunk_crc[0] = '\0';
     meta->chunk_crc_actual[0] = '\0';
     meta->full_sha[0] = '\0';
     meta->full_crc[0] = '\0';
     sock = INVALID_SOCKET;
+    buffer = NULL;
+    headers = NULL;
     ok = 0;
     header_length = 0;
     header_end = (size_t)-1;
     header_done = 0;
-    headers[0] = '\0';
     chunk_crc = 0xFFFFFFFFUL;
     chunk_bytes = 0;
+    body_seen = 0;
+    accept_body = 1;
     if (!sb_init(&request, 512)) {
         str_copy(error, error_size, "内存不足");
         return 0;
@@ -5780,6 +7129,28 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
     }
     sb_free(&request);
 
+    /* Keep the 2 x 8 KB receive/header buffers off the watcom worker stack.
+     * Windows XP creates the network thread with the executable's 64 KB
+     * initial stack commit, and Watcom does not emit stack probes for large
+     * frames.  Adding the v1.4.0 resume probe buffer to the existing call
+     * chain pushed the old stack layout past that guard page and killed the
+     * GUI process on the first download.  Heap buffers keep the stack fixed
+     * and bounded for every file size. */
+    buffer = (unsigned char *)malloc(DSH98_DOWNLOAD_BUF);
+    headers = (char *)malloc(DSH98_DOWNLOAD_BUF);
+    if (buffer == NULL || headers == NULL) {
+        if (buffer != NULL) {
+            free(buffer);
+        }
+        if (headers != NULL) {
+            free(headers);
+        }
+        closesocket(sock);
+        str_copy(error, error_size, "内存不足");
+        return 0;
+    }
+    headers[0] = '\0';
+
     start = GetTickCount();
     for (;;) {
         int remaining;
@@ -5802,7 +7173,7 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
             str_copy(error, error_size, "下载等待超时");
             break;
         }
-        received = recv(sock, (char *)buffer, (int)sizeof(buffer), 0);
+        received = recv(sock, (char *)buffer, (int)DSH98_DOWNLOAD_BUF, 0);
         if (received == SOCKET_ERROR) {
             int socket_error;
             socket_error = WSAGetLastError();
@@ -5831,7 +7202,7 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
              * recv() can carry the 400-600 byte response header plus the first
              * body bytes; those bytes must go to the .part file, not be
              * mistaken for an oversized header. */
-            space = sizeof(headers) - 1 - header_length;
+            space = (size_t)DSH98_DOWNLOAD_BUF - 1 - header_length;
             copy_length = (size_t)received;
             if (copy_length > space) {
                 copy_length = space;
@@ -5855,25 +7226,33 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
             dl_parse_headers(headers, meta);
             headers[header_end + 4] = saved;
             header_done = 1;
+            /* Error responses (409/416/404) carry a JSON body that must never
+             * be appended to the .part file; only 200/206 are file bytes. */
+            accept_body = (meta->status == 200 || meta->status == 206) ? 1 : 0;
             body_in_headers = header_length - (header_end + 4);
-            if (body_in_headers > 0 &&
-                !dl_consume_body(out, (const unsigned char *)(headers + header_end + 4),
-                                 body_in_headers, file_crc, file_sha, &chunk_crc,
-                                 &chunk_bytes, written, error, error_size)) {
-                break;
+            if (body_in_headers > 0) {
+                body_seen += (long)body_in_headers;
+                if (accept_body &&
+                    !dl_consume_body(out, (const unsigned char *)(headers + header_end + 4),
+                                     body_in_headers, file_crc, file_sha, &chunk_crc,
+                                     &chunk_bytes, written, error, error_size)) {
+                    break;
+                }
             }
         }
         if ((size_t)received > consumed) {
             size_t body_length;
 
             body_length = (size_t)received - consumed;
-            if (!dl_consume_body(out, buffer + consumed, body_length, file_crc, file_sha,
+            body_seen += (long)body_length;
+            if (accept_body &&
+                !dl_consume_body(out, buffer + consumed, body_length, file_crc, file_sha,
                                  &chunk_crc, &chunk_bytes, written, error, error_size)) {
                 break;
             }
         }
         if (header_done && meta->content_length >= 0 &&
-            chunk_bytes >= meta->content_length) {
+            body_seen >= meta->content_length) {
             ok = 1;
             break;
         }
@@ -5882,11 +7261,17 @@ static int dl_stream_request(const client_conn *conn, const char *path, FILE *ou
             continue;
         }
     }
+    if (buffer != NULL) {
+        free(buffer);
+    }
+    if (headers != NULL) {
+        free(headers);
+    }
     closesocket(sock);
     meta->chunk_bytes = chunk_bytes;
     sprintf(meta->chunk_crc_actual, "%08lx", crc32_finish(chunk_crc));
-    if (ok && meta->status == 200 && meta->content_length >= 0 &&
-        chunk_bytes != meta->content_length) {
+    if (ok && (meta->status == 200 || meta->status == 206) &&
+        meta->content_length >= 0 && body_seen != meta->content_length) {
         ok = 0;
         str_copy(error, error_size, "下载分块长度不一致");
     }
@@ -5910,18 +7295,22 @@ static int client_download_file(const client_conn *conn, const char *name, const
     char part[MAX_PATH * 2];
     char actual_sha[65];
     char actual_crc[9];
+    char resume_crc_text[9];
 #ifndef DSH98_HEADLESS_TEST
     char status_text[200];
 #endif
     dl_meta meta;
     FILE *out;
+    HANDLE probe_handle;
     sha256_ctx file_sha;
     unsigned long file_crc;
     long written;
+    long existing;
     long total;
     int ranged;
     int ok;
     int request_count;
+    int resume_pending;
 
     error[0] = '\0';
     *size_out = 0;
@@ -5966,16 +7355,79 @@ static int client_download_file(const client_conn *conn, const char *name, const
         sprintf(base_path, "/dl/%s", encoded);
     }
     str_format(part, sizeof(part), "%s.part", target);
-    DeleteFileA(part);
-    out = fopen(part, "ab");
+    /* v1.4.0 resume: inspect an interrupted .part in 8 KB blocks (never load
+     * the whole file), seeding the CRC32/SHA-256 accumulators with the bytes
+     * already on disk.  The daemon must confirm the matching prefix CRC32 via
+     * HTTP 206 / X-Resume-Accepted before more data is appended. */
+    existing = 0;
+    resume_pending = 0;
+    resume_crc_text[0] = '\0';
+    sha256_init(&file_sha);
+    file_crc = 0xFFFFFFFFUL;
+    /* OPEN_ALWAYS + SetFilePointer(FILE_END) gives Win98 the same append
+     * semantics as fopen "ab" while still letting us stream the existing
+     * prefix through the 8 KB buffer for the CRC32/SHA-256 seed. */
+    probe_handle = CreateFileA(part, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (probe_handle != INVALID_HANDLE_VALUE) {
+        unsigned char *probe_buf;
+
+        /* The old 8 KB stack array pushed the XP worker past its initial
+         * 64 KB stack commit; scan the .part prefix from the heap instead. */
+        probe_buf = (unsigned char *)malloc(DSH98_DOWNLOAD_BUF);
+        if (probe_buf == NULL) {
+            CloseHandle(probe_handle);
+            str_copy(error, error_size, "内存不足");
+            return 0;
+        }
+        if (SetFilePointer(probe_handle, 0, NULL, FILE_END) != INVALID_SET_FILE_POINTER) {
+            DWORD probe_size;
+
+            probe_size = GetFileSize(probe_handle, NULL);
+            if (probe_size != INVALID_FILE_SIZE) {
+                existing = (long)probe_size;
+            }
+            if (SetFilePointer(probe_handle, 0, NULL, FILE_BEGIN) !=
+                INVALID_SET_FILE_POINTER) {
+                for (;;) {
+                    DWORD got;
+
+                    got = 0;
+                    if (!ReadFile(probe_handle, probe_buf, (DWORD)DSH98_DOWNLOAD_BUF,
+                                  &got, NULL) || got == 0) {
+                        break;
+                    }
+                    sha256_update(&file_sha, probe_buf, (size_t)got);
+                    file_crc = crc32_update(file_crc, probe_buf, (size_t)got);
+                }
+            }
+        }
+        SetFilePointer(probe_handle, 0, NULL, FILE_END);
+        free(probe_buf);
+        CloseHandle(probe_handle);
+        if (existing > 0) {
+            resume_pending = 1;
+            sprintf(resume_crc_text, "%08lx", crc32_finish(file_crc));
+        }
+    }
+    if (!resume_pending) {
+        DeleteFileA(part);
+        sha256_init(&file_sha);
+        file_crc = 0xFFFFFFFFUL;
+        existing = 0;
+    }
+    if (resume_pending) {
+        out = fopen(part, "ab");
+    } else {
+        out = fopen(part, "wb");
+    }
     if (out == NULL) {
         str_copy(error, error_size, "无法创建 .part 临时文件");
         return 0;
     }
     dl_meta_init(&meta);
-    sha256_init(&file_sha);
-    file_crc = 0xFFFFFFFFUL;
-    written = 0;
+    written = existing;
     total = -1;
     ranged = 0;
     ok = 0;
@@ -5983,11 +7435,14 @@ static int client_download_file(const client_conn *conn, const char *name, const
     while (request_count < 4096) {
         long offset;
         long chunk_length;
+        long resume_arg;
 
         request_count++;
         offset = written;
         chunk_length = DSH98_DOWNLOAD_CHUNK;
-        if (!dl_build_path(base_path, offset, chunk_length, request_path,
+        resume_arg = (resume_pending && request_count == 1) ? existing : 0;
+        if (!dl_build_path(base_path, offset, chunk_length, resume_arg,
+                           resume_arg > 0 ? resume_crc_text : NULL, request_path,
                            sizeof(request_path))) {
             str_copy(error, error_size, "下载 URL 拼接失败");
             break;
@@ -5996,7 +7451,43 @@ static int client_download_file(const client_conn *conn, const char *name, const
                                &written, error, error_size)) {
             break;
         }
-        if (meta.status != 200) {
+        if (resume_arg > 0) {
+            int resume_ok;
+
+            resume_ok = (meta.status == 206 || meta.resume_accepted) ? 1 : 0;
+            if (resume_ok && expect_sha != NULL && expect_sha[0] != '\0' &&
+                (meta.full_sha[0] == '\0' || !str_ieq(meta.full_sha, expect_sha))) {
+                /* Missing header or source changed since the task was queued:
+                 * never append unless the server proves the whole-file SHA. */
+                resume_ok = 0;
+            }
+            if (!resume_ok) {
+                /* Server returned 409/416 or the digest changed: truncate the
+                 * .part from zero and restart, never appending mismatched bytes. */
+                fflush(out);
+                fclose(out);
+                out = NULL;
+                DeleteFileA(part);
+                out = fopen(part, "wb");
+                if (out == NULL) {
+                    str_copy(error, error_size, "无法重新创建 .part 临时文件");
+                    goto cleanup;
+                }
+                dl_meta_init(&meta);
+                sha256_init(&file_sha);
+                file_crc = 0xFFFFFFFFUL;
+                written = 0;
+                total = -1;
+                existing = 0;
+                resume_pending = 0;
+                resume_crc_text[0] = '\0';
+                state_logf("续传校验未通过，已截断 .part 并从头重新下载");
+                continue;
+            }
+            resume_pending = 0;
+            state_logf("续传已确认，从 %ld 字节继续接收 %s", existing, name);
+        }
+        if (meta.status != 200 && meta.status != 206) {
             str_format(error, error_size, "下载请求被拒绝（HTTP %d）", meta.status);
             break;
         }
@@ -6049,10 +7540,17 @@ static int client_download_file(const client_conn *conn, const char *name, const
             break;
         }
     }
-    fflush(out);
-    fclose(out);
+    if (out != NULL) {
+        fflush(out);
+        fclose(out);
+        out = NULL;
+    }
     if (!ok) {
-        DeleteFileA(part);
+        /* Keep a partially received .part for the next poll so an interrupted
+         * transfer can resume; only empty leftovers are removed. */
+        if (written == 0) {
+            DeleteFileA(part);
+        }
         return 0;
     }
     if (total >= 0 && written != total) {
@@ -6108,6 +7606,17 @@ static int client_download_file(const client_conn *conn, const char *name, const
     str_copy(crc_out, 9, actual_crc);
     (void)ranged;
     return 1;
+
+cleanup:
+    if (out != NULL) {
+        fflush(out);
+        fclose(out);
+        out = NULL;
+    }
+    if (!ok && written == 0) {
+        DeleteFileA(part);
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6218,6 +7727,1488 @@ static void client_serve_tick(client_conn *conn)
 #ifndef DSH98_HEADLESS_TEST
 
 /* ------------------------------------------------------------------ */
+/* v1.4.0 Milestone 2: local toolbox collectors (read-only)            */
+/* ------------------------------------------------------------------ */
+typedef void *dsh98_hdevinfo;
+typedef dsh98_hdevinfo (WINAPI *dsh98_setupdi_get_class_devs_fn)(const GUID *,
+                                                                 LPCSTR, HWND, DWORD);
+typedef BOOL (WINAPI *dsh98_setupdi_enum_device_info_fn)(dsh98_hdevinfo, DWORD,
+                                                         void *);
+typedef BOOL (WINAPI *dsh98_setupdi_get_device_registry_property_fn)(
+    dsh98_hdevinfo, void *, DWORD, DWORD *, unsigned char *, DWORD, DWORD *);
+typedef BOOL (WINAPI *dsh98_setupdi_destroy_device_info_list_fn)(dsh98_hdevinfo);
+typedef ULONG (WINAPI *dsh98_cm_get_devnode_status_fn)(ULONG *, ULONG *, DWORD,
+                                                       ULONG);
+
+typedef struct dsh98_sp_devinfo_data {
+    DWORD cbSize;
+    GUID ClassGuid;
+    DWORD DevInst;
+    DWORD Reserved;
+} dsh98_sp_devinfo_data;
+
+#define DSH98_DIGCF_PRESENT     0x00000002UL
+#define DSH98_DIGCF_ALLCLASSES  0x00000004UL
+#define DSH98_SPDRP_DEVICEDESC  0x00000000UL
+#define DSH98_SPDRP_HARDWAREID  0x00000001UL
+#define DSH98_SPDRP_FRIENDLYNAME 0x0000000CUL
+#define DSH98_DN_STARTED        0x00000008UL
+
+static const char *toolbox_find_ci(const char *haystack, const char *needle)
+{
+    size_t needle_length;
+    const char *cursor;
+    size_t match;
+
+    if (haystack == NULL || needle == NULL) {
+        return NULL;
+    }
+    needle_length = strlen(needle);
+    if (needle_length == 0 || needle_length > strlen(haystack)) {
+        return NULL;
+    }
+    cursor = haystack;
+    while (*cursor != '\0') {
+        match = 0;
+        while (match < needle_length && cursor[match] != '\0' &&
+               str_lower_char(cursor[match]) == str_lower_char(needle[match])) {
+            match++;
+        }
+        if (match == needle_length) {
+            return cursor;
+        }
+        cursor++;
+    }
+    return NULL;
+}
+
+static int toolbox_line_matches(const char *line, const char *const *needles,
+                                int needle_count)
+{
+    int index;
+
+    if (line == NULL) {
+        return 0;
+    }
+    for (index = 0; index < needle_count; index++) {
+        if (needles[index] != NULL && toolbox_find_ci(line, needles[index]) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void toolbox_trim_report(sbuf *out, size_t limit)
+{
+    size_t cut;
+    const char *suffix;
+
+    suffix = "\r\n...(已截断)";
+    if (out == NULL || out->data == NULL || out->len <= limit) {
+        return;
+    }
+    if (limit <= strlen(suffix) + 16) {
+        cut = gbk_chunk_length(out->data, out->len, limit);
+        out->len = cut;
+        out->data[cut] = '\0';
+        return;
+    }
+    cut = gbk_chunk_length(out->data, out->len, limit - strlen(suffix));
+    out->len = cut;
+    out->data[cut] = '\0';
+    sb_puts(out, suffix);
+}
+
+static int toolbox_append_needle_lines(sbuf *out, const char *path,
+                                       const char *const *needles, int needle_count,
+                                       int max_lines, const char *label,
+                                       size_t limit, unsigned long max_file)
+{
+    sbuf content;
+    size_t offset;
+    int truncated;
+    int found;
+
+    found = 0;
+    if (!sb_init(&content, 2048)) {
+        return 0;
+    }
+    truncated = 0;
+    if (read_file_bytes(path, &content, max_file, &truncated)) {
+        offset = 0;
+        while (offset < content.len && found < max_lines &&
+               out->len < (limit > 240 ? limit - 240 : limit)) {
+            size_t start;
+            size_t end;
+            size_t length;
+            char line[240];
+
+            start = offset;
+            end = offset;
+            while (end < content.len && content.data[end] != '\r' &&
+                   content.data[end] != '\n') {
+                end++;
+            }
+            length = end - start;
+            if (length > sizeof(line) - 1) {
+                length = gbk_chunk_length(content.data + start, length,
+                                          sizeof(line) - 1);
+            }
+            memcpy(line, content.data + start, length);
+            line[length] = '\0';
+            sanitize_line(line);
+            str_trim(line);
+            if (line[0] != '\0' &&
+                toolbox_line_matches(line, needles, needle_count)) {
+                sb_printf(out, "%s: %s\r\n", label, line);
+                found++;
+            }
+            offset = end;
+            while (offset < content.len &&
+                   (content.data[offset] == '\r' || content.data[offset] == '\n')) {
+                offset++;
+            }
+        }
+    }
+    sb_free(&content);
+    return found;
+}
+
+static int toolbox_device_property(dsh98_setupdi_get_device_registry_property_fn get_prop,
+                                   dsh98_hdevinfo info, dsh98_sp_devinfo_data *data,
+                                   DWORD property, char *out, size_t out_size)
+{
+    char buffer[512];
+    DWORD property_type;
+    DWORD required;
+    size_t length;
+
+    out[0] = '\0';
+    property_type = 0;
+    required = 0;
+    ZeroMemory(buffer, sizeof(buffer));
+    if (get_prop == NULL || info == NULL || data == NULL) {
+        return 0;
+    }
+    if (!get_prop(info, data, property, &property_type,
+                  (unsigned char *)buffer, (DWORD)(sizeof(buffer) - 1), &required)) {
+        return 0;
+    }
+    buffer[sizeof(buffer) - 1] = '\0';
+    sanitize_line(buffer);
+    str_trim(buffer);
+    length = strlen(buffer);
+    if (length >= out_size) {
+        length = gbk_chunk_length(buffer, length, out_size - 1);
+    }
+    memcpy(out, buffer, length);
+    out[length] = '\0';
+    return out[0] != '\0';
+}
+
+static int toolbox_extract_hwid(dsh98_setupdi_get_device_registry_property_fn get_prop,
+                                dsh98_hdevinfo info, dsh98_sp_devinfo_data *data,
+                                char *out, size_t out_size)
+{
+    char buffer[512];
+    DWORD property_type;
+    DWORD required;
+    const char *cursor;
+
+    out[0] = '\0';
+    property_type = 0;
+    required = 0;
+    ZeroMemory(buffer, sizeof(buffer));
+    if (get_prop == NULL || info == NULL || data == NULL) {
+        return 0;
+    }
+    if (!get_prop(info, data, DSH98_SPDRP_HARDWAREID, &property_type,
+                  (unsigned char *)buffer, (DWORD)(sizeof(buffer) - 1), &required)) {
+        return 0;
+    }
+    buffer[sizeof(buffer) - 1] = '\0';
+    cursor = buffer;
+    while (cursor < buffer + sizeof(buffer) && *cursor != '\0') {
+        const char *end;
+        size_t length;
+
+        end = cursor + strlen(cursor);
+        if (toolbox_find_ci(cursor, "VEN_") != NULL &&
+            toolbox_find_ci(cursor, "DEV_") != NULL) {
+            length = strlen(cursor);
+            if (length >= out_size) {
+                length = gbk_chunk_length(cursor, length, out_size - 1);
+            }
+            memcpy(out, cursor, length);
+            out[length] = '\0';
+            sanitize_line(out);
+            str_trim(out);
+            return out[0] != '\0';
+        }
+        cursor = end + 1;
+    }
+    return 0;
+}
+
+static int toolbox_collect_drivers(sbuf *out)
+{
+    HMODULE setup_module;
+    HMODULE config_module;
+    dsh98_setupdi_get_class_devs_fn get_class_devs;
+    dsh98_setupdi_enum_device_info_fn enum_device_info;
+    dsh98_setupdi_get_device_registry_property_fn get_prop;
+    dsh98_setupdi_destroy_device_info_list_fn destroy_list;
+    dsh98_cm_get_devnode_status_fn cm_get_status;
+    dsh98_hdevinfo info;
+    dsh98_sp_devinfo_data data;
+    ULONG status;
+    ULONG problem;
+    DWORD index;
+    int count;
+    int bootlog_count;
+    int ok;
+    char name[128];
+    char hardware[160];
+    char error_text[80];
+    static const char *const boot_needles[] = {"LoadFail", "InitFail"};
+
+    ok = 0;
+    get_class_devs = NULL;
+    enum_device_info = NULL;
+    get_prop = NULL;
+    destroy_list = NULL;
+    cm_get_status = NULL;
+    info = NULL;
+    setup_module = LoadLibraryA("setupapi.dll");
+    config_module = LoadLibraryA("cfgmgr32.dll");
+    sb_puts(out, "驱动程序检查（只读：PnP 异常设备 + 启动驱动加载记录）\r\n");
+    sb_puts(out, "运行模式: ");
+    sb_puts(out, runtime_mode_text());
+    sb_puts(out, " (os_tier=");
+    sb_puts(out, g_os_tier);
+    sb_puts(out, ")\r\n");
+    if (setup_module == NULL || config_module == NULL) {
+        sb_puts(out, "无法加载 setupapi.dll 或 cfgmgr32.dll，PnP 设备枚举不可用。\r\n");
+    } else {
+        get_class_devs = (dsh98_setupdi_get_class_devs_fn)(void *)GetProcAddress(
+            setup_module, "SetupDiGetClassDevsA");
+        enum_device_info = (dsh98_setupdi_enum_device_info_fn)(void *)GetProcAddress(
+            setup_module, "SetupDiEnumDeviceInfo");
+        get_prop = (dsh98_setupdi_get_device_registry_property_fn)(void *)GetProcAddress(
+            setup_module, "SetupDiGetDeviceRegistryPropertyA");
+        destroy_list = (dsh98_setupdi_destroy_device_info_list_fn)(void *)GetProcAddress(
+            setup_module, "SetupDiDestroyDeviceInfoList");
+        cm_get_status = (dsh98_cm_get_devnode_status_fn)(void *)GetProcAddress(
+            config_module, "CM_Get_DevNode_Status");
+        if (get_class_devs == NULL || enum_device_info == NULL || get_prop == NULL ||
+            destroy_list == NULL || cm_get_status == NULL) {
+            sb_puts(out, "setupapi/cfgmgr32 缺少所需导出，PnP 设备枚举不可用。\r\n");
+        } else {
+            info = get_class_devs(NULL, NULL, NULL,
+                                  DSH98_DIGCF_PRESENT | DSH98_DIGCF_ALLCLASSES);
+            if (info == NULL || info == INVALID_HANDLE_VALUE) {
+                sb_puts(out, "无法打开 PnP 设备集合。\r\n");
+                info = NULL;
+            } else {
+                index = 0;
+                count = 0;
+                while (index < 512U && count < 32 &&
+                       out->len < (size_t)DSH98_TOOLBOX_REPORT_MAX - 1800) {
+                    ZeroMemory(&data, sizeof(data));
+                    data.cbSize = (DWORD)sizeof(data);
+                    if (!enum_device_info(info, index, &data)) {
+                        break;
+                    }
+                    index++;
+                    status = 0;
+                    problem = 0;
+                    if (cm_get_status(&status, &problem, data.DevInst, 0UL) != 0UL) {
+                        continue;
+                    }
+                    if (!pnp_problem_is_anomaly(status, problem)) {
+                        continue;
+                    }
+                    name[0] = '\0';
+                    if (!toolbox_device_property(get_prop, info, &data,
+                                                 DSH98_SPDRP_FRIENDLYNAME,
+                                                 name, sizeof(name))) {
+                        if (!toolbox_device_property(get_prop, info, &data,
+                                                     DSH98_SPDRP_DEVICEDESC,
+                                                     name, sizeof(name))) {
+                            str_copy(name, sizeof(name), "未知设备");
+                        }
+                    }
+                    hardware[0] = '\0';
+                    toolbox_extract_hwid(get_prop, info, &data, hardware,
+                                         sizeof(hardware));
+                    if (problem == 10UL) {
+                        str_copy(error_text, sizeof(error_text),
+                                 "Code 10（设备无法启动）");
+                    } else if (problem == 12UL) {
+                        str_copy(error_text, sizeof(error_text),
+                                 "Code 12（资源不足）");
+                    } else if (problem == 28UL) {
+                        str_copy(error_text, sizeof(error_text),
+                                 "Code 28（未安装驱动）");
+                    } else {
+                        sprintf(error_text, "Code %lu", problem);
+                    }
+                    sb_printf(out, "设备: %s\r\n  硬件ID: %s\r\n"
+                                   "  错误码: %s (problem=%lu, status=0x%lx)\r\n",
+                              name, hardware[0] != '\0' ? hardware : "(未提供)",
+                              error_text, problem, (unsigned long)status);
+                    count++;
+                }
+                destroy_list(info);
+                info = NULL;
+                if (count == 0) {
+                    sb_puts(out, "未发现异常 PnP 设备（Problem=0）。\r\n");
+                } else {
+                    sb_printf(out, "异常 PnP 设备数量: %d\r\n", count);
+                }
+            }
+        }
+    }
+    bootlog_count = 0;
+    if (!runtime_is_nt5()) {
+        sb_puts(out, "Win9x 启动日志异常记录（BOOTLOG.TXT LoadFailed/InitFailure）:\r\n");
+        bootlog_count = toolbox_append_needle_lines(out, "C:\\BOOTLOG.TXT",
+                                                    boot_needles, 2, 10,
+                                                    "BOOTLOG", DSH98_TOOLBOX_REPORT_MAX,
+                                                    65536UL);
+        if (bootlog_count == 0) {
+            sb_puts(out, "(BOOTLOG.TXT 中未找到 LoadFailed/InitFailure 行)\r\n");
+        }
+    }
+    toolbox_trim_report(out, (size_t)DSH98_TOOLBOX_REPORT_MAX);
+    if (setup_module != NULL) {
+        FreeLibrary(setup_module);
+    }
+    if (config_module != NULL) {
+        FreeLibrary(config_module);
+    }
+    ok = 1;
+    return ok;
+}
+
+static void toolbox_append_minidump(sbuf *out)
+{
+    char windows_dir[MAX_PATH];
+    char minidump_dir[MAX_PATH * 2];
+    char pattern[MAX_PATH * 2];
+    char best_name[MAX_PATH];
+    WIN32_FIND_DATAA entry;
+    WIN32_FIND_DATAA best_entry;
+    HANDLE find_handle;
+    FILETIME local_time;
+    SYSTEMTIME stamp;
+    int found;
+    char time_text[64];
+    char size_text[64];
+    int has_size;
+
+    windows_dir[0] = '\0';
+    GetWindowsDirectoryA(windows_dir, (DWORD)sizeof(windows_dir));
+    if (windows_dir[0] == '\0') {
+        str_copy(windows_dir, sizeof(windows_dir), "C:\\WINDOWS");
+    }
+    if (!path_join_checked(minidump_dir, sizeof(minidump_dir), windows_dir,
+                           "Minidump")) {
+        sb_puts(out, "Minidump 目录路径过长。\r\n");
+        return;
+    }
+    if (!path_join_checked(pattern, sizeof(pattern), minidump_dir, "*.dmp")) {
+        sb_puts(out, "Minidump 匹配路径过长。\r\n");
+        return;
+    }
+    found = 0;
+    ZeroMemory(&best_entry, sizeof(best_entry));
+    best_name[0] = '\0';
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle != INVALID_HANDLE_VALUE) {
+        do {
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                continue;
+            }
+            if (!found ||
+                CompareFileTime(&entry.ftLastWriteTime,
+                                &best_entry.ftLastWriteTime) > 0) {
+                found = 1;
+                best_entry = entry;
+                str_copy(best_name, sizeof(best_name), entry.cFileName);
+            }
+        } while (FindNextFileA(find_handle, &entry));
+        FindClose(find_handle);
+    }
+    if (!found) {
+        sb_printf(out, "Minidump: %s\\*.dmp 未发现文件。\r\n", minidump_dir);
+        return;
+    }
+    time_text[0] = '\0';
+    if (FileTimeToLocalFileTime(&best_entry.ftLastWriteTime, &local_time) &&
+        FileTimeToSystemTime(&local_time, &stamp)) {
+        sprintf(time_text, "%04d-%02d-%02d %02d:%02d:%02d",
+                (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+                (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond);
+    }
+    has_size = (best_entry.nFileSizeHigh != 0UL);
+    if (has_size) {
+        sprintf(size_text, "%.1f MB (高32位=%lu 低32位=%lu)",
+                dsh98_uint64_mb(best_entry.nFileSizeLow, best_entry.nFileSizeHigh),
+                best_entry.nFileSizeHigh, best_entry.nFileSizeLow);
+    } else {
+        sprintf(size_text, "%ld MB (%lu 字节)",
+                bytes_to_mb(best_entry.nFileSizeLow), best_entry.nFileSizeLow);
+    }
+    sb_printf(out, "最新 Minidump: %s\r\n  时间: %s\r\n  大小: %s\r\n",
+              best_name, time_text[0] != '\0' ? time_text : "(未知)", size_text);
+}
+
+static void toolbox_collect_bsod_nt5(sbuf *out)
+{
+    HMODULE module;
+    dsh98_open_event_log_fn open_log;
+    dsh98_read_event_log_fn read_log;
+    dsh98_close_event_log_fn close_log;
+    unsigned char buffer[16384];
+    DWORD started;
+    DWORD read_calls;
+    int emitted;
+    int generic_emitted;
+    int ok;
+
+    ok = 0;
+    module = GetModuleHandleA("advapi32.dll");
+    if (module == NULL) {
+        module = LoadLibraryA("advapi32.dll");
+    }
+    open_log = NULL;
+    read_log = NULL;
+    close_log = NULL;
+    if (module != NULL) {
+        open_log = (dsh98_open_event_log_fn)(void *)GetProcAddress(module, "OpenEventLogA");
+        read_log = (dsh98_read_event_log_fn)(void *)GetProcAddress(module, "ReadEventLogA");
+        close_log = (dsh98_close_event_log_fn)(void *)GetProcAddress(module, "CloseEventLog");
+    }
+    sb_puts(out, "蓝屏筛查（NT5 系统事件日志 + Minidump）\r\n");
+    sb_puts(out, "运行模式: ");
+    sb_puts(out, runtime_mode_text());
+    sb_puts(out, "\r\n");
+    emitted = 0;
+    generic_emitted = 0;
+    read_calls = 0;
+    started = GetTickCount();
+    if (open_log == NULL || read_log == NULL || close_log == NULL) {
+        sb_puts(out, "事件日志 API 不可用（advapi32 缺少导出）。\r\n");
+    } else {
+        HANDLE handle;
+        DWORD bytes_read;
+        DWORD minimum;
+
+        handle = open_log(NULL, "System");
+        if (handle == NULL) {
+            sb_puts(out, "无法打开 System 事件日志。\r\n");
+        } else {
+            for (;;) {
+                DWORD offset;
+
+                if (read_calls >= 64 || emitted >= 10 ||
+                    (GetTickCount() - started) >= 8000UL ||
+                    out->len >= (size_t)DSH98_TOOLBOX_REPORT_MAX - 2200) {
+                    break;
+                }
+                bytes_read = 0;
+                minimum = 0;
+                read_calls++;
+                if (!read_log(handle, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ,
+                              0, buffer, (DWORD)sizeof(buffer), &bytes_read, &minimum)) {
+                    break;
+                }
+                if (bytes_read == 0) {
+                    break;
+                }
+                offset = 0;
+                while (offset + sizeof(EVENTLOGRECORD) <= bytes_read &&
+                       emitted < 10 &&
+                       (GetTickCount() - started) < 8000UL &&
+                       out->len < (size_t)DSH98_TOOLBOX_REPORT_MAX - 2200) {
+                    EVENTLOGRECORD *record;
+                    size_t record_length;
+                    DWORD event_id;
+                    int special;
+                    char source_name[96];
+                    char summary[200];
+                    char stamp[48];
+                    char data_text[160];
+                    const char *base;
+                    size_t source_limit;
+                    size_t source_length;
+                    DWORD word_index;
+                    DWORD word_count;
+
+                    record = (EVENTLOGRECORD *)(void *)(buffer + offset);
+                    record_length = (size_t)record->Length;
+                    if (record_length < sizeof(EVENTLOGRECORD) ||
+                        offset + record_length > bytes_read) {
+                        break;
+                    }
+                    event_id = (DWORD)(record->EventID & 0xFFFFUL);
+                    special = (event_id == 1001UL || event_id == 1003UL);
+                    if (!special && record->EventType != EVENTLOG_ERROR_TYPE) {
+                        offset += record_length;
+                        continue;
+                    }
+                    if (!special && generic_emitted >= 4) {
+                        offset += record_length;
+                        continue;
+                    }
+                    base = (const char *)record;
+                    source_name[0] = '\0';
+                    source_limit = record_length - sizeof(EVENTLOGRECORD);
+                    source_length = bounded_strlen(base + sizeof(EVENTLOGRECORD),
+                                                   source_limit);
+                    if (source_length >= sizeof(source_name)) {
+                        source_length = gbk_chunk_length(base + sizeof(EVENTLOGRECORD),
+                                                         source_length,
+                                                         sizeof(source_name) - 2);
+                    }
+                    memcpy(source_name, base + sizeof(EVENTLOGRECORD), source_length);
+                    source_name[source_length] = '\0';
+                    sanitize_line(source_name);
+                    summary[0] = '\0';
+                    if (record->NumStrings > 0 &&
+                        record->StringOffset >= sizeof(EVENTLOGRECORD) &&
+                        record->StringOffset < record_length) {
+                        const char *strings;
+                        size_t string_limit;
+
+                        strings = base + record->StringOffset;
+                        string_limit = record_length - record->StringOffset;
+                        source_length = bounded_strlen(strings, string_limit);
+                        if (source_length > 180) {
+                            source_length = gbk_chunk_length(strings, source_length, 180);
+                        }
+                        if (source_length >= sizeof(summary)) {
+                            source_length = sizeof(summary) - 1;
+                        }
+                        memcpy(summary, strings, source_length);
+                        summary[source_length] = '\0';
+                        sanitize_line(summary);
+                        str_trim(summary);
+                    }
+                    if (summary[0] == '\0') {
+                        str_copy(summary, sizeof(summary), source_name);
+                    }
+                    diag_event_time(record->TimeGenerated, stamp, sizeof(stamp));
+                    data_text[0] = '\0';
+                    if (record->DataLength >= 4 &&
+                        record->DataOffset >= sizeof(EVENTLOGRECORD) &&
+                        record->DataOffset + record->DataLength <= record_length) {
+                        word_count = record->DataLength / 4;
+                        if (word_count > 8) {
+                            word_count = 8;
+                        }
+                        for (word_index = 0; word_index < word_count; word_index++) {
+                            DWORD word;
+                            char word_text[16];
+
+                            memcpy(&word, base + record->DataOffset +
+                                          word_index * 4, sizeof(word));
+                            sprintf(word_text, "%s%08lx",
+                                    word_index == 0 ? "" : " ",
+                                    (unsigned long)word);
+                            if (strlen(data_text) + strlen(word_text) + 1 <
+                                sizeof(data_text)) {
+                                strcat(data_text, word_text);
+                            }
+                        }
+                    }
+                    if (data_text[0] != '\0') {
+                        sb_printf(out, "[%s] System/%s 事件 %lu%s\r\n"
+                                       "  摘要: %s\r\n  数据(停机码/参数): %s\r\n",
+                                  stamp, special ? "蓝屏相关" : "Error", event_id,
+                                  special ? " (Save Dump/System Error)" : "",
+                                  summary, data_text);
+                    } else {
+                        sb_printf(out, "[%s] System/%s 事件 %lu%s\r\n  摘要: %s\r\n",
+                                  stamp, special ? "蓝屏相关" : "Error", event_id,
+                                  special ? " (Save Dump/System Error)" : "",
+                                  summary);
+                    }
+                    emitted++;
+                    if (!special) {
+                        generic_emitted++;
+                    }
+                    offset += record_length;
+                }
+            }
+            close_log(handle);
+        }
+    }
+    if (emitted == 0) {
+        sb_puts(out, "未发现系统错误事件或 EventID 1001/1003 记录。\r\n");
+    } else {
+        sb_printf(out, "已提取系统事件记录: %d 条。\r\n", emitted);
+    }
+    toolbox_append_minidump(out);
+    toolbox_trim_report(out, (size_t)DSH98_TOOLBOX_REPORT_MAX);
+    ok = 1;
+    (void)ok;
+}
+
+static void toolbox_collect_bsod_win9x(sbuf *out)
+{
+    static const char *const fault_needles[] = {
+        "Exception", "Fault", "Fatal", "Error", "Stop", "Crash"
+    };
+    static const char *const boot_needles[] = {
+        "InitFail", "LoadFail", "Fail", "Abort", "Stopped", "Error"
+    };
+    int count;
+
+    sb_puts(out, "蓝屏/崩溃筛查（Win9x FAULTLOG.TXT + BOOTLOG.TXT）\r\n");
+    sb_puts(out, "运行模式: ");
+    sb_puts(out, runtime_mode_text());
+    sb_puts(out, "\r\n");
+    sb_puts(out, "FAULTLOG.TXT 最近崩溃异常记录:\r\n");
+    count = toolbox_append_needle_lines(out, "C:\\FAULTLOG.TXT",
+                                        fault_needles, 6, 10, "FAULTLOG",
+                                        DSH98_TOOLBOX_REPORT_MAX, 32768UL);
+    if (count == 0) {
+        sb_puts(out, "(未在 FAULTLOG.TXT 中找到异常关键字)\r\n");
+    }
+    sb_puts(out, "BOOTLOG.TXT 异常中断点:\r\n");
+    count = toolbox_append_needle_lines(out, "C:\\BOOTLOG.TXT",
+                                        boot_needles, 6, 10, "BOOTLOG",
+                                        DSH98_TOOLBOX_REPORT_MAX, 65536UL);
+    if (count == 0) {
+        sb_puts(out, "(未在 BOOTLOG.TXT 中找到异常行)\r\n");
+    }
+    toolbox_trim_report(out, (size_t)DSH98_TOOLBOX_REPORT_MAX);
+}
+
+static unsigned long toolbox_add_size(unsigned long left, unsigned long right)
+{
+    if (left > 0xFFFFFFFFUL - right) {
+        return 0xFFFFFFFFUL;
+    }
+    return left + right;
+}
+
+static unsigned long toolbox_dir_bytes(const char *path, int depth,
+                                       long *budget, int *hit)
+{
+    char pattern[MAX_PATH * 2];
+    char child[MAX_PATH * 2];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+    unsigned long total;
+
+    total = 0;
+    if (depth > DSH98_OUTBOX_MAX_DEPTH || *budget <= 0) {
+        *hit = 1;
+        return 0;
+    }
+    if (strlen(path) + 4 > sizeof(pattern)) {
+        *hit = 1;
+        return 0;
+    }
+    sprintf(pattern, "%s\\*", path);
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    do {
+        if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+            continue;
+        }
+        if (*budget <= 0) {
+            *hit = 1;
+            break;
+        }
+        (*budget)--;
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                path_join_checked(child, sizeof(child), path, entry.cFileName)) {
+                total = toolbox_add_size(total,
+                                         toolbox_dir_bytes(child, depth + 1, budget, hit));
+            }
+        } else {
+            if (entry.nFileSizeHigh != 0UL) {
+                total = 0xFFFFFFFFUL;
+                *hit = 1;
+            } else {
+                total = toolbox_add_size(total, entry.nFileSizeLow);
+            }
+        }
+        if (total == 0xFFFFFFFFUL) {
+            *hit = 1;
+            break;
+        }
+    } while (FindNextFileA(find_handle, &entry));
+    FindClose(find_handle);
+    return total;
+}
+
+static void toolbox_size_text(char *out, size_t size,
+                              unsigned long low, unsigned long high)
+{
+    if (high != 0UL) {
+        sprintf(out, "%.1f MB (高32位=%lu 低32位=%lu)",
+                dsh98_uint64_mb(low, high), high, low);
+    } else {
+        sprintf(out, "%ld MB (%lu 字节)", bytes_to_mb(low), low);
+    }
+    (void)size;
+}
+
+static void toolbox_add_disk_path(sbuf *out, const char *label, const char *path,
+                                  long *budget, char (*seen)[MAX_PATH * 2],
+                                  int *seen_count, unsigned long *total)
+{
+    DWORD attributes;
+    char canonical[MAX_PATH * 2];
+    char size_text[96];
+    unsigned long bytes;
+    int hit;
+    int index;
+    int duplicate;
+
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    path_canonical_existing(path, canonical, sizeof(canonical));
+    attributes = GetFileAttributesA(canonical);
+    if (attributes == 0xFFFFFFFFUL ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return;
+    }
+    duplicate = 0;
+    for (index = 0; index < *seen_count; index++) {
+        if (str_ieq(seen[index], canonical)) {
+            duplicate = 1;
+            break;
+        }
+    }
+    if (duplicate || *seen_count >= 16) {
+        return;
+    }
+    str_copy(seen[*seen_count], MAX_PATH * 2, canonical);
+    (*seen_count)++;
+    hit = 0;
+    bytes = toolbox_dir_bytes(canonical, 0, budget, &hit);
+    *total = toolbox_add_size(*total, bytes);
+    toolbox_size_text(size_text, sizeof(size_text), bytes, 0UL);
+    sb_printf(out, "%s: %s\r\n  占用: %s%s\r\n", label, canonical, size_text,
+              hit ? "（已达扫描上限）" : "");
+}
+
+typedef struct toolbox_bigfile {
+    char name[80];
+    unsigned long low;
+    unsigned long high;
+} toolbox_bigfile;
+
+static void toolbox_collect_disk(sbuf *out)
+{
+    char seen[16][MAX_PATH * 2];
+    char windows_dir[MAX_PATH];
+    char temp_dir[MAX_PATH];
+    char userprofile[260];
+    char appdata[260];
+    char localappdata[260];
+    char path[MAX_PATH * 2];
+    char pattern[MAX_PATH * 2];
+    char root[4];
+    char size_text[96];
+    char label[80];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+    long budget;
+    int seen_count;
+    int index;
+    int big_count;
+    int slot;
+    unsigned long total;
+    toolbox_bigfile big[8];
+
+    seen_count = 0;
+    budget = 20000L;
+    total = 0;
+    big_count = 0;
+    windows_dir[0] = '\0';
+    temp_dir[0] = '\0';
+    userprofile[0] = '\0';
+    appdata[0] = '\0';
+    localappdata[0] = '\0';
+    GetWindowsDirectoryA(windows_dir, (DWORD)sizeof(windows_dir));
+    if (windows_dir[0] == '\0') {
+        str_copy(windows_dir, sizeof(windows_dir), "C:\\WINDOWS");
+    }
+    GetTempPathA((DWORD)sizeof(temp_dir), temp_dir);
+    GetEnvironmentVariableA("USERPROFILE", userprofile, (DWORD)sizeof(userprofile));
+    GetEnvironmentVariableA("APPDATA", appdata, (DWORD)sizeof(appdata));
+    GetEnvironmentVariableA("LOCALAPPDATA", localappdata, (DWORD)sizeof(localappdata));
+    if (windows_dir[0] != '\0' && windows_dir[1] == ':') {
+        root[0] = windows_dir[0];
+        root[1] = ':';
+        root[2] = '\\';
+        root[3] = '\0';
+    } else {
+        str_copy(root, sizeof(root), "C:\\");
+    }
+    sb_puts(out, "系统盘空间清理建议（只读扫描，未执行任何删除）\r\n");
+    sb_puts(out, "运行模式: ");
+    sb_puts(out, runtime_mode_text());
+    sb_puts(out, "\r\n系统盘: ");
+    sb_puts(out, root);
+    sb_puts(out, "\r\n");
+    toolbox_add_disk_path(out, "临时目录 TEMP", temp_dir, &budget, seen,
+                          &seen_count, &total);
+    path_join(path, sizeof(path), windows_dir, "Temp");
+    toolbox_add_disk_path(out, "系统临时目录", path, &budget, seen,
+                          &seen_count, &total);
+    path_join(path, sizeof(path), windows_dir, "Temporary Internet Files");
+    toolbox_add_disk_path(out, "IE 缓存", path, &budget, seen, &seen_count, &total);
+    path_join(path, sizeof(path), windows_dir, "Cookies");
+    toolbox_add_disk_path(out, "IE Cookie", path, &budget, seen, &seen_count, &total);
+    path_join(path, sizeof(path), root, "RECYCLED");
+    toolbox_add_disk_path(out, "回收站", path, &budget, seen, &seen_count, &total);
+    path_join(path, sizeof(path), root, "RECYCLER");
+    toolbox_add_disk_path(out, "回收站", path, &budget, seen, &seen_count, &total);
+    if (userprofile[0] != '\0') {
+        path_join(path, sizeof(path), userprofile,
+                  "Local Settings\\Temporary Internet Files");
+        toolbox_add_disk_path(out, "用户 IE 缓存", path, &budget, seen,
+                              &seen_count, &total);
+        path_join(path, sizeof(path), userprofile, "Local Settings\\Temp");
+        toolbox_add_disk_path(out, "用户临时目录", path, &budget, seen,
+                              &seen_count, &total);
+    }
+    if (appdata[0] != '\0') {
+        path_join(path, sizeof(path), appdata, "Mozilla\\Firefox\\Profiles");
+        toolbox_add_disk_path(out, "Firefox 配置/缓存", path, &budget, seen,
+                              &seen_count, &total);
+    }
+    if (localappdata[0] != '\0') {
+        path_join(path, sizeof(path), localappdata,
+                  "Google\\Chrome\\User Data\\Default\\Cache");
+        toolbox_add_disk_path(out, "Chrome 缓存", path, &budget, seen,
+                              &seen_count, &total);
+        path_join(path, sizeof(path), localappdata,
+                  "Microsoft\\Windows\\INetCache");
+        toolbox_add_disk_path(out, "Windows IE 缓存", path, &budget, seen,
+                              &seen_count, &total);
+    }
+    if (runtime_is_nt5()) {
+        sprintf(pattern, "%s\\$NtUninstall*", windows_dir);
+        find_handle = FindFirstFileA(pattern, &entry);
+        if (find_handle != INVALID_HANDLE_VALUE) {
+            do {
+                if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                    strcmp(entry.cFileName, ".") != 0 &&
+                    strcmp(entry.cFileName, "..") != 0) {
+                    str_copy(label, sizeof(label), "XP 补丁备份");
+                    if (path_join_checked(path, sizeof(path), windows_dir,
+                                          entry.cFileName)) {
+                        toolbox_add_disk_path(out, label, path, &budget, seen,
+                                              &seen_count, &total);
+                    }
+                }
+            } while (FindNextFileA(find_handle, &entry) && seen_count < 16);
+            FindClose(find_handle);
+        }
+    }
+    if (seen_count == 0) {
+        sb_puts(out, "未发现常见冗余目录（TEMP/回收站/浏览器缓存/$NtUninstall*）。\r\n");
+    }
+    toolbox_size_text(size_text, sizeof(size_text), total, 0UL);
+    sb_printf(out, "已扫描冗余目录合计: %s\r\n", size_text);
+    sb_puts(out, "系统盘根目录超大文件（>=10 MB）:\r\n");
+    sprintf(pattern, "%s*", root);
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle != INVALID_HANDLE_VALUE) {
+        do {
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                continue;
+            }
+            if (strcmp(entry.cFileName, ".") == 0 ||
+                strcmp(entry.cFileName, "..") == 0) {
+                continue;
+            }
+            if (entry.nFileSizeHigh == 0UL &&
+                entry.nFileSizeLow < 10UL * 1024UL * 1024UL) {
+                continue;
+            }
+            if (big_count < 8) {
+                slot = big_count;
+                big_count++;
+            } else {
+                if (entry.nFileSizeHigh < big[7].high ||
+                    (entry.nFileSizeHigh == big[7].high &&
+                     entry.nFileSizeLow <= big[7].low)) {
+                    continue;
+                }
+                slot = 7;
+            }
+            while (slot > 0 &&
+                   (big[slot - 1].high < entry.nFileSizeHigh ||
+                    (big[slot - 1].high == entry.nFileSizeHigh &&
+                     big[slot - 1].low < entry.nFileSizeLow))) {
+                big[slot] = big[slot - 1];
+                slot--;
+            }
+            str_copy(big[slot].name, sizeof(big[slot].name), entry.cFileName);
+            big[slot].low = entry.nFileSizeLow;
+            big[slot].high = entry.nFileSizeHigh;
+        } while (FindNextFileA(find_handle, &entry));
+        FindClose(find_handle);
+    }
+    if (big_count == 0) {
+        sb_puts(out, "(未发现 >=10 MB 的根目录文件)\r\n");
+    } else {
+        for (index = 0; index < big_count; index++) {
+            toolbox_size_text(size_text, sizeof(size_text), big[index].low,
+                              big[index].high);
+            sb_printf(out, "  %s: %s\r\n", big[index].name, size_text);
+        }
+    }
+    sb_puts(out, "说明: 以上仅为只读统计，请结合系统版本评估可清理项。\r\n");
+    toolbox_trim_report(out, (size_t)DSH98_TOOLBOX_REPORT_MAX);
+}
+
+/* ------------------------------------------------------------------ */
+/* v1.4.0 Milestone 2: outbox uploads and toolbox pipelines            */
+/* ------------------------------------------------------------------ */
+static void outbox_scan_dir(const char *dir, const char *prefix, int depth)
+{
+    char pattern[MAX_PATH * 2];
+    char child[MAX_PATH * 2];
+    char relative[260];
+    WIN32_FIND_DATAA entry;
+    HANDLE find_handle;
+
+    if (depth > DSH98_OUTBOX_MAX_DEPTH || g_outbox_count >= DSH98_OUTBOX_MAX_FILES) {
+        return;
+    }
+    if (strlen(dir) + 4 > sizeof(pattern)) {
+        return;
+    }
+    sprintf(pattern, "%s\\*", dir);
+    find_handle = FindFirstFileA(pattern, &entry);
+    if (find_handle == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+            continue;
+        }
+        if (g_outbox_count >= DSH98_OUTBOX_MAX_FILES) {
+            break;
+        }
+        if (prefix[0] != '\0') {
+            if (strlen(prefix) + 1 + strlen(entry.cFileName) >= sizeof(relative)) {
+                continue;
+            }
+            sprintf(relative, "%s\\%s", prefix, entry.cFileName);
+        } else {
+            if (strlen(entry.cFileName) >= sizeof(relative)) {
+                continue;
+            }
+            str_copy(relative, sizeof(relative), entry.cFileName);
+        }
+        if (!path_join_checked(child, sizeof(child), dir, entry.cFileName)) {
+            continue;
+        }
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                outbox_scan_dir(child, relative, depth + 1);
+            }
+        } else {
+            str_copy(g_outbox_entries[g_outbox_count].relative, 260, relative);
+            str_copy(g_outbox_entries[g_outbox_count].full, MAX_PATH * 2, child);
+            g_outbox_entries[g_outbox_count].size = entry.nFileSizeLow;
+            g_outbox_entries[g_outbox_count].size_high = entry.nFileSizeHigh;
+            g_outbox_count++;
+        }
+    } while (FindNextFileA(find_handle, &entry));
+    FindClose(find_handle);
+}
+
+static void toolbox_ascii_name(char *out, size_t size, const char *text)
+{
+    size_t index;
+    size_t used;
+    unsigned char value;
+
+    used = 0;
+    index = 0;
+    while (text[index] != '\0' && used + 1 < size) {
+        value = (unsigned char)text[index];
+        if ((value >= (unsigned char)'A' && value <= (unsigned char)'Z') ||
+            (value >= (unsigned char)'a' && value <= (unsigned char)'z') ||
+            (value >= (unsigned char)'0' && value <= (unsigned char)'9') ||
+            value == (unsigned char)'.' || value == (unsigned char)'_' ||
+            value == (unsigned char)'-') {
+            out[used] = (char)value;
+        } else {
+            out[used] = '_';
+        }
+        used++;
+        index++;
+    }
+    out[used] = '\0';
+    if (used == 0) {
+        str_copy(out, size, "file");
+    }
+}
+
+static void toolbox_build_upload_name(char *out, size_t size, int sequence,
+                                      const char *relative)
+{
+    const char *base;
+    const char *cursor;
+    char clean[72];
+    SYSTEMTIME stamp;
+    size_t length;
+
+    base = relative;
+    cursor = relative;
+    while (*cursor != '\0') {
+        if (*cursor == '\\' || *cursor == '/') {
+            base = cursor + 1;
+        }
+        cursor++;
+    }
+    toolbox_ascii_name(clean, sizeof(clean), base);
+    length = strlen(clean);
+    if (length > 48) {
+        clean[48] = '\0';
+    }
+    length = strlen(clean);
+    while (length > 0 && (clean[length - 1] == '.' || clean[length - 1] == ' ')) {
+        clean[length - 1] = '\0';
+        length--;
+    }
+    if (clean[0] == '\0') {
+        str_copy(clean, sizeof(clean), "file");
+    }
+    GetLocalTime(&stamp);
+    sprintf(out, "up_%04d%02d%02d_%02d%02d%02d_%02d_%s",
+            (int)stamp.wYear, (int)stamp.wMonth, (int)stamp.wDay,
+            (int)stamp.wHour, (int)stamp.wMinute, (int)stamp.wSecond,
+            sequence, clean);
+    if (strlen(out) >= size) {
+        out[size - 1] = '\0';
+    }
+}
+
+static void toolbox_attach_json_add(sbuf *array, int *count, const char *path,
+                                    const char *name, long size, const char *sha)
+{
+    if (*count > 0) {
+        sb_putc(array, ',');
+    }
+    sb_puts(array, "{\"path\":");
+    sb_json_string(array, path);
+    sb_puts(array, ",\"name\":");
+    sb_json_string(array, name);
+    sb_printf(array, ",\"size\":%ld", size);
+    sb_puts(array, ",\"sha256\":");
+    sb_json_string(array, sha);
+    sb_puts(array, "}");
+    (*count)++;
+}
+
+static void toolbox_log_menu(void)
+{
+    state_logf("===== 本地工具箱（本地执行，不发送网络请求） =====");
+    state_logf("[1] 检查驱动");
+    state_logf("[2] 蓝屏筛查");
+    state_logf("[3] 空间清理建议");
+    state_logf("[4] 系统信息");
+    state_logf("[5] 上传文件");
+    state_logf("[6] 上传文件并分析");
+    state_logf("[7] 截图");
+    state_logf("[8] 截图并分析");
+    state_logf("[0] 取消工具箱模式");
+    state_logf("请在输入框输入 1-8 后点击发送；输入 0 取消。");
+}
+
+static int toolbox_chat(client_conn *conn, const char *label, const char *prompt,
+                        const char *attachments_json, int screenshot_flag)
+{
+    sbuf reply;
+    char error[256];
+    char session_id[64];
+    char title[72];
+    char record_error[256];
+    int result;
+    int ok;
+
+    ok = 0;
+    error[0] = '\0';
+    session_id[0] = '\0';
+    title[0] = '\0';
+    record_error[0] = '\0';
+    state_logf("我：%s", label);
+    if (!sb_init(&reply, 512)) {
+        state_logf("工具箱对话失败：内存不足");
+        return 0;
+    }
+    result = client_chat_full(conn, prompt, attachments_json, screenshot_flag,
+                              &reply, session_id, sizeof(session_id),
+                              title, sizeof(title), error, sizeof(error));
+    if (result == DSH98_RESULT_OK) {
+        client_log_chat_reply("DSH：", reply.data);
+        if (!client_record_turn(session_id, title, label, reply.data,
+                                record_error, sizeof(record_error)) &&
+            record_error[0] != '\0') {
+            state_logf("保存会话记录失败：%s", record_error);
+        }
+        ok = 1;
+    } else if (result == DSH98_RESULT_AUTH) {
+        state_logf("工具箱对话被拒绝：%s", error);
+        state_clear_token();
+        conn->registered = 0;
+    } else {
+        state_logf("工具箱对话失败：%s", error);
+    }
+    sb_free(&reply);
+    return ok;
+}
+
+static void toolbox_run_analysis(client_conn *conn, int choice, int connected)
+{
+    sbuf report;
+    sbuf sys_info;
+    sbuf diag_snapshot;
+    sbuf prompt;
+    char label[80];
+    char instruction[512];
+    int have_report;
+    int have_sys;
+    int have_diag;
+    int have_prompt;
+
+    have_report = 0;
+    have_sys = 0;
+    have_diag = 0;
+    have_prompt = 0;
+    label[0] = '\0';
+    instruction[0] = '\0';
+    if (!sb_init(&report, 1024)) {
+        state_logf("工具箱采集失败：内存不足");
+        return;
+    }
+    have_report = 1;
+    if (choice == 1) {
+        str_copy(label, sizeof(label), "工具箱[1] 检查驱动");
+        toolbox_collect_drivers(&report);
+        str_copy(instruction, sizeof(instruction),
+                 "请分析以上异常设备与启动驱动加载失败记录，按可能性给出修复建议；"
+                 "Win98/XP 环境下请避免建议删除系统文件，优先给出设备管理器/驱动重装与配置检查步骤。");
+    } else if (choice == 2) {
+        str_copy(label, sizeof(label), "工具箱[2] 蓝屏筛查");
+        if (runtime_is_nt5()) {
+            toolbox_collect_bsod_nt5(&report);
+        } else {
+            toolbox_collect_bsod_win9x(&report);
+        }
+        str_copy(instruction, sizeof(instruction),
+                 "请根据以上事件日志/崩溃日志与 Minidump 信息分析蓝屏根因（如停机码、驱动冲突、内存或磁盘问题），"
+                 "并给出按优先级排序的排查步骤。");
+    } else if (choice == 3) {
+        str_copy(label, sizeof(label), "工具箱[3] 空间清理建议");
+        toolbox_collect_disk(&report);
+        str_copy(instruction, sizeof(instruction),
+                 "以上为只读扫描结果，客户端没有执行任何删除。请结合 Win98/XP 的系统安全边界，"
+                 "指出哪些目录/文件可以安全清理、哪些不能删除，并估算大约可释放空间。");
+    } else {
+        str_copy(label, sizeof(label), "工具箱[4] 系统信息");
+        if (sb_init(&sys_info, 1024)) {
+            have_sys = 1;
+            if (task_sys_info(&sys_info)) {
+                sb_puts(&report, "sys.info:\r\n");
+                sb_puts(&report, sys_info.data);
+                sb_puts(&report, "\r\n\r\n");
+            }
+        }
+        if (sb_init(&diag_snapshot, 1024)) {
+            have_diag = 1;
+            if (task_diag_snapshot(&diag_snapshot)) {
+                sb_puts(&report, "diag.snapshot:\r\n");
+                sb_puts(&report, diag_snapshot.data);
+                sb_puts(&report, "\r\n");
+            }
+        }
+        toolbox_trim_report(&report, (size_t)DSH98_TOOLBOX_REPORT_MAX);
+        str_copy(instruction, sizeof(instruction),
+                 "请根据以上完整系统信息与诊断快照生成设备健康与配置评估报告，"
+                 "关注内存/磁盘余量、系统版本、运行模式与潜在风险，并给出可操作的改进建议。");
+    }
+    state_logf("本地采集完成：%s（%lu 字节）", label, (unsigned long)report.len);
+    if (!connected) {
+        state_logf("尚未连接主机，无法发送给大模型分析");
+    } else if (sb_init(&prompt, 2048)) {
+        have_prompt = 1;
+        sb_puts(&prompt, "【本地工具箱采集结果】\r\n");
+        sb_puts(&prompt, label);
+        sb_puts(&prompt, "\r\n");
+        sb_puts(&prompt, report.data != NULL ? report.data : "");
+        sb_puts(&prompt, "\r\n");
+        sb_puts(&prompt, instruction);
+        if (strlen(prompt.data) > 32000) {
+            toolbox_trim_report(&prompt, 32000);
+        }
+        toolbox_chat(conn, label, prompt.data, NULL, 0);
+    }
+    if (have_prompt) {
+        sb_free(&prompt);
+    }
+    if (have_sys) {
+        sb_free(&sys_info);
+    }
+    if (have_diag) {
+        sb_free(&diag_snapshot);
+    }
+    if (have_report) {
+        sb_free(&report);
+    }
+}
+
+static void toolbox_run_upload(client_conn *conn, int also_chat)
+{
+    sbuf prompt;
+    sbuf attachments;
+    char outbox[MAX_PATH * 2];
+    char upload_name[140];
+    char host_path[MAX_PATH * 2];
+    char host_name[160];
+    char sha[65];
+    char crc[9];
+    char error[256];
+    char size_text[96];
+    long uploaded_size;
+    unsigned long limit;
+    int uploaded;
+    int failed;
+    int attachment_count;
+    int index;
+    int have_prompt;
+    int have_attachments;
+    int ok;
+
+    have_prompt = 0;
+    have_attachments = 0;
+    uploaded = 0;
+    failed = 0;
+    attachment_count = 0;
+    ok = 0;
+    path_join(outbox, sizeof(outbox), conn->base_dir, DSH98_OUTBOX_DIR);
+    if (!dir_ensure(outbox)) {
+        state_logf("无法创建 outbox 目录");
+        return;
+    }
+    g_outbox_count = 0;
+    outbox_scan_dir(outbox, "", 0);
+    if (g_outbox_count == 0) {
+        state_logf("outbox 目录为空：请先将文件或文件夹放入 outbox\\ 目录后再选择上传");
+        return;
+    }
+    if (!sb_init(&prompt, 2048) || !sb_init(&attachments, 512)) {
+        state_logf("上传准备失败：内存不足");
+        if (prompt.data != NULL) {
+            sb_free(&prompt);
+        }
+        return;
+    }
+    have_prompt = 1;
+    have_attachments = 1;
+    sb_puts(&prompt,
+            "我通过 DSH-98 客户端本地工具箱上传了 outbox 目录中的文件到宿主机 pulls 目录，"
+            "请只读分析这些文件。\r\n");
+    limit = runtime_is_nt5() ? DSH98_PUSH_LIMIT_NT5 : DSH98_PUSH_LIMIT_WIN9X;
+    for (index = 0; index < g_outbox_count; index++) {
+        if (g_outbox_entries[index].size_high != 0UL ||
+            g_outbox_entries[index].size > limit) {
+            state_logf("跳过超过当前设备上限的文件：%s（%lu 字节）",
+                       g_outbox_entries[index].relative,
+                       g_outbox_entries[index].size);
+            failed++;
+            continue;
+        }
+        toolbox_build_upload_name(upload_name, sizeof(upload_name), index + 1,
+                                  g_outbox_entries[index].relative);
+        error[0] = '\0';
+        if (!client_upload_direct(conn, g_outbox_entries[index].full, upload_name,
+                                  &uploaded_size, sha, crc,
+                                  host_name, sizeof(host_name),
+                                  host_path, sizeof(host_path),
+                                  error, sizeof(error))) {
+            state_logf("上传失败：%s（%s）", g_outbox_entries[index].relative, error);
+            failed++;
+            continue;
+        }
+        uploaded++;
+        if (attachment_count < DSH98_TOOLBOX_MAX_ATTACHMENTS) {
+            toolbox_attach_json_add(&attachments, &attachment_count, host_path,
+                                    g_outbox_entries[index].relative, uploaded_size, sha);
+        } else if (also_chat) {
+            /* [5] is upload-only and never calls the model, so an attachment
+             * limit notice there would be misleading.  Only [6] analyses. */
+            state_logf("已上传但未附带到本次分析（超过 %d 个附件上限）：%s",
+                       DSH98_TOOLBOX_MAX_ATTACHMENTS,
+                       g_outbox_entries[index].relative);
+        }
+        sb_puts(&prompt, "文件: ");
+        sb_puts(&prompt, g_outbox_entries[index].relative);
+        sb_puts(&prompt, "\r\n宿主机保存路径: ");
+        sb_puts(&prompt, host_path);
+        sb_puts(&prompt, "\r\n大小: ");
+        sprintf(size_text, "%ld", uploaded_size);
+        sb_puts(&prompt, size_text);
+        sb_puts(&prompt, " 字节\r\nSHA-256: ");
+        sb_puts(&prompt, sha);
+        sb_puts(&prompt, "\r\n");
+        state_logf("已上传到宿主机：%s -> %s（%ld 字节）",
+                   g_outbox_entries[index].relative, host_name, uploaded_size);
+    }
+    if (uploaded == 0) {
+        state_logf("outbox 中没有文件上传成功（失败 %d 个）", failed);
+    } else if (!also_chat) {
+        state_logf("上传完成，共 %d 个文件（失败 %d 个），未调用大模型",
+                   uploaded, failed);
+    } else {
+        if (prompt.len > 28000) {
+            toolbox_trim_report(&prompt, 28000);
+        }
+        if (uploaded > attachment_count) {
+            sb_printf(&prompt,
+                      "\r\n注意：共上传 %d 个文件，本次分析仅附带前 %d 个附件，"
+                      "其余 %d 个未附带；请分批重新放入 outbox 后再使用 [6]。",
+                      uploaded, attachment_count, uploaded - attachment_count);
+        }
+        sb_puts(&prompt,
+                "\r\n请读取以上宿主机 pulls 路径中的文件并分析其内容；"
+                "如为二进制文件请说明文件类型与可见线索，最后用简洁中文给出结论。");
+        if (prompt.len > 32000) {
+            toolbox_trim_report(&prompt, 32000);
+        }
+        toolbox_chat(conn, "工具箱[6] 上传文件并分析", prompt.data,
+                     attachments.data, 0);
+        ok = 1;
+    }
+    if (have_attachments) {
+        sb_free(&attachments);
+    }
+    if (have_prompt) {
+        sb_free(&prompt);
+    }
+    (void)ok;
+}
+
+static void toolbox_run_screenshot(client_conn *conn, int also_chat)
+{
+    screen_shot shot;
+    char host_path[MAX_PATH * 2];
+    char host_name[DSH98_SHOT_NAME_MAX + 16];
+    char sha[65];
+    char crc[9];
+    char error[256];
+    char size_text[96];
+    long uploaded_size;
+    sbuf prompt;
+    sbuf attachments;
+    int attachment_count;
+    int have_prompt;
+    int have_attachments;
+
+    have_prompt = 0;
+    have_attachments = 0;
+    attachment_count = 0;
+    error[0] = '\0';
+    ZeroMemory(&shot, sizeof(shot));
+    if (!client_capture_screen_upload(conn, &shot,
+                                      host_path, sizeof(host_path),
+                                      host_name, sizeof(host_name),
+                                      sha, sizeof(sha), crc, sizeof(crc),
+                                      &uploaded_size, error, sizeof(error))) {
+        state_logf("截图失败：%s", error);
+        return;
+    }
+    state_logf("截图已保存并上传：%s（%dx%d，%d 位，%ld 字节）",
+               shot.name, shot.width, shot.height, shot.bpp, uploaded_size);
+    if (!also_chat) {
+        state_logf("截图推送完成（未调用大模型）");
+        return;
+    }
+    if (!sb_init(&prompt, 1024) || !sb_init(&attachments, 256)) {
+        state_logf("截图分析准备失败：内存不足");
+        if (prompt.data != NULL) {
+            sb_free(&prompt);
+        }
+        return;
+    }
+    have_prompt = 1;
+    have_attachments = 1;
+    toolbox_attach_json_add(&attachments, &attachment_count, host_path,
+                            shot.name, uploaded_size, sha);
+    sb_puts(&prompt,
+            "【本地工具箱-截图并分析】\r\n"
+            "已最小化客户端窗口并抓取完整桌面，截图文件已推送到宿主机 pulls 目录。\r\n"
+            "文件名: ");
+    sb_puts(&prompt, shot.name);
+    sb_puts(&prompt, "\r\n宿主机保存路径: ");
+    sb_puts(&prompt, host_path);
+    sb_puts(&prompt, "\r\n大小: ");
+    sprintf(size_text, "%ld", uploaded_size);
+    sb_puts(&prompt, size_text);
+    sb_puts(&prompt, " 字节\r\n屏幕尺寸: ");
+    sprintf(size_text, "%dx%d", shot.width, shot.height);
+    sb_puts(&prompt, size_text);
+    sb_puts(&prompt, "\r\n位深: ");
+    sprintf(size_text, "%d", shot.bpp);
+    sb_puts(&prompt, size_text);
+    sb_puts(&prompt, "\r\nSHA-256: ");
+    sb_puts(&prompt, sha);
+    sb_puts(&prompt,
+            "\r\n请直接查看该截图图片，描述画面内容，识别任何弹窗、报错文本或异常，"
+            "并给出下一步排查建议。");
+    toolbox_chat(conn, "工具箱[8] 截图并分析", prompt.data, attachments.data, 1);
+    if (have_attachments) {
+        sb_free(&attachments);
+    }
+    if (have_prompt) {
+        sb_free(&prompt);
+    }
+}
+
+static void toolbox_dispatch(client_conn *conn, int choice, int connected)
+{
+    if (choice >= 1 && choice <= 4) {
+        toolbox_run_analysis(conn, choice, connected);
+    } else if (choice == 5 || choice == 6) {
+        if (!connected) {
+            state_logf("尚未连接主机，无法上传 outbox 文件");
+        } else {
+            toolbox_run_upload(conn, choice == 6 ? 1 : 0);
+        }
+    } else if (choice == 7 || choice == 8) {
+        if (!connected) {
+            state_logf("尚未连接主机，无法上传截图");
+        } else {
+            toolbox_run_screenshot(conn, choice == 8 ? 1 : 0);
+        }
+    }
+    if (connected) {
+        client_status_refresh();
+    } else {
+        state_set_status("本地工具箱任务结束（未连接主机）");
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Win32 GUI (pure GUI subsystem; no console code page handling)       */
 /* ------------------------------------------------------------------ */
 #define DSH98_WINDOW_CLASS   "DSH98ClientWnd"
@@ -6250,6 +9241,7 @@ static void client_serve_tick(client_conn *conn)
 #define IDC_NEWCHAT          1020
 #define IDC_ARCHIVE          1021
 #define IDC_HIDE             1022
+#define IDC_TOOLBOX          1023
 
 typedef struct gui_view {
     HWND hwnd;
@@ -6275,6 +9267,7 @@ typedef struct gui_view {
     HWND newchat;
     HWND archive;
     HWND hide;
+    HWND toolbox;
     HFONT font;
     unsigned long seen_log;
     unsigned long seen_task;
@@ -6508,6 +9501,7 @@ static void gui_layout(HWND hwnd)
     int disconnect_width;
     int newchat_width;
     int archive_width;
+    int toolbox_width;
     int status_width;
 
     if (g_view.host == NULL || GetClientRect(hwnd, &client) == FALSE) {
@@ -6562,6 +9556,7 @@ static void gui_layout(HWND hwnd)
      * 640x480 desktop still shows the input row completely. */
     newchat_width = 96;
     archive_width = 96;
+    toolbox_width = 96;
     input_row = height - margin - row_height;
     tool_row = input_row - gap - row_height;
     chat_top = tool_row;
@@ -6612,6 +9607,8 @@ static void gui_layout(HWND hwnd)
     MoveWindow(g_view.newchat, margin, tool_row, newchat_width, row_height, TRUE);
     MoveWindow(g_view.archive, margin + newchat_width + gap, tool_row,
                archive_width, row_height, TRUE);
+    MoveWindow(g_view.toolbox, margin + newchat_width + gap + archive_width + gap,
+               tool_row, toolbox_width, row_height, TRUE);
 }
 
 /* Apply the demo-mode presentation to the host/pairing editors.  Only the
@@ -6689,7 +9686,8 @@ static void gui_create_controls(HWND hwnd)
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                                      IDC_HIDE);
     g_view.label_tasks = gui_create_control(hwnd, "STATIC", "任务记录", static_style, IDC_LABEL_TASKS);
-    g_view.tasks = gui_create_control(hwnd, "LISTBOX", "", list_style | WS_TABSTOP, IDC_TASKS);
+    g_view.tasks = gui_create_control(hwnd, "LISTBOX", "",
+                                      list_style | WS_TABSTOP | LBS_NOTIFY, IDC_TASKS);
     g_view.label_log = gui_create_control(hwnd, "STATIC", "运行日志", static_style, IDC_LABEL_LOG);
     g_view.log = gui_create_control(hwnd, "EDIT", "", log_style, IDC_LOG);
     if (g_view.log != NULL) {
@@ -6709,6 +9707,7 @@ static void gui_create_controls(HWND hwnd)
     g_view.view = gui_create_control(hwnd, "BUTTON", "查看全文", button_style, IDC_VIEW);
     g_view.newchat = gui_create_control(hwnd, "BUTTON", "新建对话", button_style, IDC_NEWCHAT);
     g_view.archive = gui_create_control(hwnd, "BUTTON", "历史归档", button_style, IDC_ARCHIVE);
+    g_view.toolbox = gui_create_control(hwnd, "BUTTON", "工具箱", button_style, IDC_TOOLBOX);
 
     SetWindowTextA(g_view.port, "8765");
     if (g_state.host[0] != '\0') {
@@ -6836,6 +9835,49 @@ static void gui_refresh(void)
         }
         SendMessageA(g_view.tasks, LB_SETTOPINDEX, (WPARAM)(count - 1), 0);
     }
+}
+
+/* v1.4.0: double-clicking a task row shows the full detail text.  The task
+ * ring is mapped from the listbox row via seen_task (the listbox always holds
+ * the newest task_history_limit() rows), and demo/redaction mode is applied
+ * to the displayed copy only. */
+static void show_task_detail(HWND owner)
+{
+    char detail[DSH98_TASK_DETAIL_LINE];
+    char row[DSH98_TASK_LINE];
+    char display[DSH98_TASK_DETAIL_LINE * 3 + 64];
+    unsigned long seq;
+    int count;
+    int index;
+    int hidden;
+
+    if (g_view.tasks == NULL) {
+        return;
+    }
+    index = (int)SendMessageA(g_view.tasks, LB_GETCURSEL, 0, 0);
+    if (index == LB_ERR) {
+        return;
+    }
+    count = (int)SendMessageA(g_view.tasks, LB_GETCOUNT, 0, 0);
+    if (count <= 0 || (unsigned long)count > g_view.seen_task) {
+        return;
+    }
+    seq = g_view.seen_task - (unsigned long)count + (unsigned long)index;
+    EnterCriticalSection(&g_state.lock);
+    str_copy(detail, sizeof(detail),
+             g_state.task_detail_ring[seq % DSH98_TASK_MAX]);
+    str_copy(row, sizeof(row), g_state.task_ring[seq % DSH98_TASK_MAX]);
+    hidden = g_state.hide_sensitive;
+    LeaveCriticalSection(&g_state.lock);
+    if (detail[0] == '\0') {
+        str_copy(detail, sizeof(detail), row);
+    }
+    if (hidden) {
+        redact_sensitive_text(detail, display, sizeof(display));
+    } else {
+        str_copy(display, sizeof(display), detail);
+    }
+    MessageBoxA(owner, display, "任务详情", MB_OK | MB_ICONINFORMATION);
 }
 
 static void gui_apply_host_port(void)
@@ -7919,7 +10961,7 @@ static DWORD WINAPI client_worker(LPVOID parameter)
 {
     client_conn conn;
     char pair_code[8];
-    char chat_text[DSH98_CHAT_MAX];
+    char *chat_text;
     char error[256];
     char status[200];
     int discover_request;
@@ -7929,6 +10971,8 @@ static DWORD WINAPI client_worker(LPVOID parameter)
     int archive_list_request;
     int archive_open_request;
     int archive_activate_request;
+    int toolbox_request;
+    int toolbox_choice;
     int connected;
     int result;
     int udp_port;
@@ -7944,6 +10988,13 @@ static DWORD WINAPI client_worker(LPVOID parameter)
     sbuf reply;
 
     (void)parameter;
+    /* 32 KB of chat input on a 64 KB XP worker stack left almost no room for
+     * the download call chain; keep this buffer on the heap as well. */
+    chat_text = (char *)malloc(DSH98_CHAT_MAX);
+    if (chat_text == NULL) {
+        state_logf("无法分配网络线程缓冲区，网络线程退出");
+        return 0;
+    }
     conn_reset(&conn);
     conn_sync_from_state(&conn);
     conn.registered = 0;
@@ -7958,6 +11009,8 @@ static DWORD WINAPI client_worker(LPVOID parameter)
         archive_list_request = 0;
         archive_open_request = 0;
         archive_activate_request = 0;
+        toolbox_request = 0;
+        toolbox_choice = 0;
         pair_code[0] = '\0';
         chat_text[0] = '\0';
         archive_view_id[0] = '\0';
@@ -7978,7 +11031,7 @@ static DWORD WINAPI client_worker(LPVOID parameter)
         if (g_state.chat_request) {
             g_state.chat_request = 0;
             chat_request = 1;
-            str_copy(chat_text, sizeof(chat_text), g_state.chat_text);
+            str_copy(chat_text, DSH98_CHAT_MAX, g_state.chat_text);
         }
         if (g_state.newchat_request) {
             g_state.newchat_request = 0;
@@ -7997,6 +11050,11 @@ static DWORD WINAPI client_worker(LPVOID parameter)
             g_state.archive_activate_request = 0;
             archive_activate_request = 1;
             str_copy(archive_activate_id, sizeof(archive_activate_id), g_state.archive_activate_id);
+        }
+        if (g_state.toolbox_request) {
+            g_state.toolbox_request = 0;
+            toolbox_request = 1;
+            toolbox_choice = g_state.toolbox_choice;
         }
         if (g_state.connect_request) {
             g_state.connect_request = 0;
@@ -8149,6 +11207,11 @@ static DWORD WINAPI client_worker(LPVOID parameter)
             }
         }
 
+        if (toolbox_request) {
+            conn_sync_from_state(&conn);
+            toolbox_dispatch(&conn, toolbox_choice, connected);
+        }
+
         if (connected) {
             conn_sync_from_state(&conn);
             client_serve_tick(&conn);
@@ -8156,6 +11219,7 @@ static DWORD WINAPI client_worker(LPVOID parameter)
             conn.registered = 0;
         }
     }
+    free(chat_text);
     return 0;
 }
 
@@ -8169,6 +11233,7 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
     switch (message) {
     case WM_CREATE:
         g_view.hwnd = hwnd;
+        g_main_hwnd = hwnd;
         gui_create_controls(hwnd);
         gui_layout(hwnd);
         SetTimer(hwnd, DSH98_TIMER_ID, DSH98_TIMER_MS, NULL);
@@ -8215,7 +11280,23 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
             }
         }
         return 0;
+    case DSH98_WM_UI_ACTION:
+        if (wparam == DSH98_UI_ACTION_MINIMIZE) {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        } else if (wparam == DSH98_UI_ACTION_RESTORE) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        if (g_ui_action_event != NULL) {
+            SetEvent(g_ui_action_event);
+        }
+        return 0;
     case WM_COMMAND:
+        if ((HWND)lparam == g_view.tasks &&
+            HIWORD(wparam) == LBN_DBLCLK) {
+            show_task_detail(hwnd);
+            return 0;
+        }
         switch ((int)LOWORD(wparam)) {
         case IDC_DISCOVER:
             EnterCriticalSection(&g_state.lock);
@@ -8257,17 +11338,61 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
             state_set_status("正在配对...");
             return 0;
         case IDC_SEND:
-            GetWindowTextA(g_view.chat, text, (int)sizeof(text));
-            text[sizeof(text) - 1] = '\0';
-            str_trim(text);
-            if (text[0] == '\0') {
-                return 0;
+            {
+                int armed;
+                int handled;
+
+                handled = 0;
+                GetWindowTextA(g_view.chat, text, (int)sizeof(text));
+                text[sizeof(text) - 1] = '\0';
+                str_trim(text);
+                if (text[0] == '\0') {
+                    return 0;
+                }
+                EnterCriticalSection(&g_state.lock);
+                armed = g_state.toolbox_armed;
+                LeaveCriticalSection(&g_state.lock);
+                if (armed) {
+                    if (text[0] >= '1' && text[0] <= '8' && text[1] == '\0') {
+                        EnterCriticalSection(&g_state.lock);
+                        g_state.toolbox_armed = 0;
+                        g_state.toolbox_choice = (int)(text[0] - '0');
+                        g_state.toolbox_request = 1;
+                        LeaveCriticalSection(&g_state.lock);
+                        SetWindowTextA(g_view.chat, "");
+                        state_set_status("本地工具箱正在后台执行...");
+                        handled = 1;
+                    } else if (strcmp(text, "0") == 0) {
+                        EnterCriticalSection(&g_state.lock);
+                        g_state.toolbox_armed = 0;
+                        LeaveCriticalSection(&g_state.lock);
+                        SetWindowTextA(g_view.chat, "");
+                        state_set_status("已取消工具箱模式");
+                        state_logf("已取消工具箱模式");
+                        handled = 1;
+                    } else {
+                        EnterCriticalSection(&g_state.lock);
+                        g_state.toolbox_armed = 0;
+                        LeaveCriticalSection(&g_state.lock);
+                        state_logf("已退出工具箱模式，按普通对话发送");
+                    }
+                }
+                if (handled) {
+                    return 0;
+                }
+                EnterCriticalSection(&g_state.lock);
+                str_copy(g_state.chat_text, sizeof(g_state.chat_text), text);
+                g_state.chat_request = 1;
+                LeaveCriticalSection(&g_state.lock);
+                SetWindowTextA(g_view.chat, "");
             }
+            return 0;
+        case IDC_TOOLBOX:
             EnterCriticalSection(&g_state.lock);
-            str_copy(g_state.chat_text, sizeof(g_state.chat_text), text);
-            g_state.chat_request = 1;
+            g_state.toolbox_armed = 1;
             LeaveCriticalSection(&g_state.lock);
-            SetWindowTextA(g_view.chat, "");
+            state_set_status("工具箱模式：请输入编号 1-8，0 取消");
+            toolbox_log_menu();
             return 0;
         case IDC_VIEW:
             open_viewer(hwnd);
@@ -8285,12 +11410,14 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
         case IDC_HIDE:
             {
                 unsigned long log_seq;
+                unsigned long task_seq;
                 int checked;
 
                 checked = (int)SendMessageA(g_view.hide, BM_GETCHECK, 0, 0);
                 EnterCriticalSection(&g_state.lock);
                 g_state.hide_sensitive = (checked == BST_CHECKED) ? 1 : 0;
                 log_seq = g_state.log_seq;
+                task_seq = g_state.task_seq;
                 LeaveCriticalSection(&g_state.lock);
                 config_save();
                 gui_apply_hide_mode();
@@ -8305,7 +11432,11 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
                 SendMessageA(g_view.log, WM_SETREDRAW, (WPARAM)TRUE, 0);
                 InvalidateRect(g_view.log, NULL, TRUE);
                 SendMessageA(g_view.tasks, LB_RESETCONTENT, 0, 0);
-                g_view.seen_task = 0;
+                /* Rebuild only the newest rows that the ring still holds; the
+                 * previous code started from sequence 0 and duplicated stale
+                 * wrapped slots after more than DSH98_TASK_MAX tasks. */
+                g_view.seen_task = task_seq > (unsigned long)task_history_limit()
+                    ? task_seq - (unsigned long)task_history_limit() : 0;
                 if (g_viewer.hwnd != NULL) {
                     viewer_apply_hide_mode();
                 }
@@ -8321,6 +11452,9 @@ static LRESULT CALLBACK client_window_proc(HWND hwnd, UINT message, WPARAM wpara
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, DSH98_TIMER_ID);
+        if (g_main_hwnd == hwnd) {
+            g_main_hwnd = NULL;
+        }
         PostQuitMessage(0);
         return 0;
     default:
@@ -8560,6 +11694,141 @@ static int run_mt_selftest(void)
     return 0;
 }
 
+static int run_mb_selftest(void)
+{
+    static const unsigned long values[5] = {
+        535719936UL, 524288UL, 524287UL, 1048576UL, 26214400UL
+    };
+    static const long expected[5] = { 511L, 1L, 0L, 1L, 25L };
+    int index;
+    int failures;
+
+    failures = 0;
+    for (index = 0; index < 5; index++) {
+        long actual;
+
+        actual = bytes_to_mb(values[index]);
+        printf("TESTMB bytes=%lu mb=%ld expected=%ld ok=%d\n",
+               values[index], actual, expected[index],
+               actual == expected[index] ? 1 : 0);
+        if (actual != expected[index]) {
+            failures++;
+        }
+    }
+    fflush(stdout);
+    return failures == 0 ? 0 : 1;
+}
+
+/* Gate 2 regression: the tool-box [3] scan used both GetTempPathA's short
+ * path and USERPROFILE's long path.  Verify the canonicaliser resolves the
+ * long spelling when GetLongPathNameA exists, strips trailing separators
+ * and keeps case-insensitive equality, so the same physical directory can
+ * only be added to the scan list once. */
+static int run_path_selftest(void)
+{
+    char temp[MAX_PATH];
+    char directory[MAX_PATH * 2];
+    char canonical[MAX_PATH * 2];
+    char padded[MAX_PATH * 2];
+    char padded_canonical[MAX_PATH * 2];
+    char lower[MAX_PATH * 2];
+    char lower_canonical[MAX_PATH * 2];
+    char short_path[MAX_PATH * 2];
+    char short_canonical[MAX_PATH * 2];
+    DWORD short_length;
+    DWORD temp_length;
+    int failures;
+    int api_available;
+    int short_long_tested;
+
+    failures = 0;
+    api_available = 0;
+    short_long_tested = 0;
+    temp[0] = '\0';
+    temp_length = GetTempPathA((DWORD)sizeof(temp), temp);
+    if (temp_length == 0 || temp_length >= (DWORD)sizeof(temp)) {
+        str_copy(temp, sizeof(temp), "C:\\");
+    }
+    str_format(directory, sizeof(directory), "%sdsh98-path-selftest-%lu",
+               temp, (unsigned long)GetTickCount());
+    RemoveDirectoryA(directory);
+    if (!CreateDirectoryA(directory, NULL)) {
+        printf("TESTPATH api=0 normalize=0 case=0 trailing=0 short_long=0 ok=0\n");
+        fflush(stdout);
+        return 1;
+    }
+    api_available = (GetModuleHandleA("kernel32.dll") != NULL &&
+                     GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                    "GetLongPathNameA") != NULL) ? 1 : 0;
+    path_canonical_existing(directory, canonical, sizeof(canonical));
+    str_format(padded, sizeof(padded), "%s\\\\", canonical);
+    path_canonical_existing(padded, padded_canonical, sizeof(padded_canonical));
+    str_copy(lower, sizeof(lower), canonical);
+    str_lower(lower);
+    path_canonical_existing(lower, lower_canonical, sizeof(lower_canonical));
+    if (!str_ieq(canonical, padded_canonical) ||
+        canonical[strlen(canonical) - 1] == '\\' &&
+        strlen(canonical) > 3) {
+        failures++;
+    }
+    if (!str_ieq(canonical, lower_canonical)) {
+        failures++;
+    }
+    short_length = GetShortPathNameA(directory, short_path,
+                                     (DWORD)sizeof(short_path));
+    if (short_length > 0 && short_length < (DWORD)sizeof(short_path)) {
+        short_path[short_length] = '\0';
+        if (!str_ieq(short_path, directory)) {
+            short_long_tested = 1;
+            path_canonical_existing(short_path, short_canonical,
+                                    sizeof(short_canonical));
+            if (!str_ieq(canonical, short_canonical)) {
+                failures++;
+            }
+        }
+    }
+    RemoveDirectoryA(directory);
+    printf("TESTPATH api=%d normalize=%d case=%d trailing=%d short_long=%d ok=%d\n",
+           api_available, failures == 0 ? 1 : 0, failures == 0 ? 1 : 0,
+           failures == 0 ? 1 : 0, short_long_tested,
+           failures == 0 ? 1 : 0);
+    fflush(stdout);
+    return failures == 0 ? 0 : 1;
+}
+
+/* Gate 2 regression: XP reported seven Code 0 devices because the filter
+ * treated "not DN_STARTED" as abnormal.  Exercise the exact status/problem
+ * pairs reported by XP (0x01802000 and 0x41802000 with Problem=0) so a
+ * future edit cannot reintroduce the started-bit false positive. */
+static int run_pnp_selftest(void)
+{
+    static const unsigned long statuses[7] = {
+        0x00000000UL, 0x00000008UL, 0x01802000UL, 0x41802000UL,
+        0x00000000UL, 0x00000008UL, 0x01802000UL
+    };
+    static const unsigned long problems[7] = {
+        0UL, 0UL, 0UL, 0UL, 24UL, 10UL, 28UL
+    };
+    static const int expected[7] = {0, 0, 0, 0, 1, 1, 1};
+    int failures;
+    int index;
+
+    failures = 0;
+    for (index = 0; index < 7; index++) {
+        int actual;
+
+        actual = pnp_problem_is_anomaly(statuses[index], problems[index]);
+        printf("TESTPNP status=0x%lx problem=%lu anomaly=%d expected=%d ok=%d\n",
+               (unsigned long)statuses[index], (unsigned long)problems[index],
+               actual, expected[index], actual == expected[index] ? 1 : 0);
+        if (actual != expected[index]) {
+            failures++;
+        }
+    }
+    fflush(stdout);
+    return failures == 0 ? 0 : 1;
+}
+
 static void headless_defaults(char *host, size_t host_size, int *port, int *udp_port,
                               int *duration, char *name, size_t name_size,
                               char *os_name, size_t os_size, char *chat_text,
@@ -8628,6 +11897,15 @@ static int headless_run(int argc, char *argv[])
         if (strcmp(argument, "--mt-selftest") == 0) {
             return run_mt_selftest();
         }
+        if (strcmp(argument, "--mb-selftest") == 0) {
+            return run_mb_selftest();
+        }
+        if (strcmp(argument, "--path-selftest") == 0) {
+            return run_path_selftest();
+        }
+        if (strcmp(argument, "--pnp-selftest") == 0) {
+            return run_pnp_selftest();
+        }
         if (strcmp(argument, "--host") == 0 && index + 1 < argc) {
             index++;
             str_copy(host, sizeof(host), argv[index]);
@@ -8657,7 +11935,8 @@ static int headless_run(int argc, char *argv[])
         } else if (strcmp(argument, "--help") == 0) {
             printf("dsh98_clienttest --host H --port P [--udp-port U] [--pair-code C]\n");
             printf("                 [--duration SEC] [--name N] [--os O] [--chat TEXT]\n");
-            printf("                 [--discover] [--mt-selftest]\n");
+            printf("                 [--discover] [--mt-selftest] [--path-selftest]\n");
+            printf("                 [--pnp-selftest]\n");
             return 0;
         }
     }
@@ -8727,7 +12006,7 @@ static int headless_run(int argc, char *argv[])
                conn.host, conn.port, conn.device_name);
     detail[sizeof(detail) - 1] = '\0';
     print_result("TARGET", 1, detail);
-    str_format(detail, sizeof(detail), "os_tier=%s caps=8 edit_limit=%lu preview=%d",
+    str_format(detail, sizeof(detail), "os_tier=%s caps=10 edit_limit=%lu preview=%d",
                g_os_tier, edit_limit_bytes(), reply_spill_limit());
     detail[sizeof(detail) - 1] = '\0';
     print_result("OS", 1, detail);
@@ -8777,7 +12056,7 @@ static int headless_run(int argc, char *argv[])
     registered = 1;
     conn.registered = 1;
     conn.last_heartbeat = GetTickCount();
-    print_result("REGISTER", 1, "caps=6 proto=1");
+    print_result("REGISTER", 1, "caps=10 proto=1");
     state_logf("已注册主机 %s:%d", conn.host, conn.port);
     str_format(detail, sizeof(detail), "device_id=%s",
                g_state.device_id);

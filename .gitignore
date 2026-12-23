@@ -48,8 +48,10 @@ ipc.secret
 # Local runtime folders created next to the client
 client/inbox/
 client/share/
+client/outbox/
 inbox/
 share/
+outbox/
 
 # Environment and editor / OS metadata
 .env

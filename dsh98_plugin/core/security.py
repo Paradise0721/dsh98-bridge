@@ -56,6 +56,10 @@ SUPPORTED_PROTOCOLS = frozenset({1})
 OS_TIER_WIN9X = "win9x"
 OS_TIER_NT5 = "nt5"
 OS_TIERS = frozenset({OS_TIER_WIN9X, OS_TIER_NT5})
+# v1.4.0 controlled device -> host file pull: only these top-level sandboxes
+# may be the source of an fs.pull task.  There is still no arbitrary upload
+# surface (fs.push remains unadvertised by the retro client).
+PULL_SANDBOX_ROOTS = frozenset({"share", "inbox"})
 
 SENSITIVE_INBOX_NAMES = frozenset({
     "autoexec.bat", "config.sys", "win.ini", "system.ini", "boot.ini",
@@ -71,7 +75,7 @@ _TOKEN_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CRC32_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _RESERVED_WINDOWS_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
@@ -266,6 +270,18 @@ _CAPABILITY_LIST: tuple[Capability, ...] = (
         "Download a file from the read-only /dl share.",
     ),
     Capability(
+        "fs.pull", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1,
+        {
+            "path": {"type": "string", "format": "relative-path", "maxLength": 240,
+                     "description": "file inside the device share\\ or inbox\\ sandbox"},
+            "size": {"type": "integer", "minimum": 0, "maximum": MAX_PUSH_BYTES_NT5,
+                     "optional": True},
+            "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$", "optional": True},
+            "crc32": {"type": "string", "pattern": "^[0-9a-fA-F]{8}$", "optional": True},
+        },
+        "Pull one file from the device share\\ or inbox\\ sandbox back to the host.",
+    ),
+    Capability(
         "chat", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1,
         {"text": {"type": "string", "minLength": 1, "maxLength": MAX_CHAT_CHARS}},
         "Natural-language chat through the bridge.",
@@ -283,9 +299,9 @@ _CAPABILITY_LIST: tuple[Capability, ...] = (
         "Collect read-only OS troubleshooting logs (event log on NT5, BOOTLOG/FAULTLOG on win9x).",
     ),
     Capability(
-        "screen.capture", frozenset({GENERATION_WINXP}), 1,
+        "screen.capture", frozenset({GENERATION_WIN98, GENERATION_WINXP}), 1,
         {"quality": {"type": "integer", "minimum": 1, "maximum": 100, "optional": True}},
-        "Capture the screen; only advertised to the XP generation.",
+        "Capture the full screen (minimise client window, GDI BMP, upload to host pulls); Win98 and XP.",
     ),
     Capability(
         "process.list", frozenset({GENERATION_WINXP}), 1, {},
@@ -430,6 +446,25 @@ def validate_operation(device: Mapping[str, Any], operation: str, params: Any) -
                     f"size must be 0..{limit} for this device tier (os_tier={device_os_tier(device)})",
                     code="SIZE_INVALID",
                 )
+    elif operation == "fs.pull":
+        path = params.get("path")
+        if not isinstance(path, str) or not path:
+            raise ParameterError("path is required", code="PATH_INVALID")
+        validate_pull_path(path)
+        size = params.get("size")
+        if size is not None:
+            limit = device_push_limit(device)
+            if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= limit:
+                raise ParameterError(
+                    f"size must be 0..{limit} for this device tier (os_tier={device_os_tier(device)})",
+                    code="SIZE_INVALID",
+                )
+        sha = params.get("sha256")
+        if sha is not None and (not isinstance(sha, str) or not _SHA256_RE.match(sha)):
+            raise ParameterError("sha256 must be 64 hex characters", code="HASH_INVALID")
+        crc = params.get("crc32")
+        if crc is not None and (not isinstance(crc, str) or not _CRC32_RE.match(crc)):
+            raise ParameterError("crc32 must be 8 hex characters", code="HASH_INVALID")
     elif operation in ("sys.info", "diag.snapshot", "process.list",
                        "proc.list", "diag.logs"):
         pass
@@ -570,6 +605,31 @@ def safe_join(root: Any, relative: Any, *, allow_root: bool = False) -> Path:
 
 def validate_share_name(name: Any) -> str:
     return safe_relative_path(name, require_file=True)
+
+
+def validate_pull_path(path: Any) -> str:
+    """Validate a device-side pull source: a file under share\\ or inbox\\.
+
+    Path traversal, absolute/drive paths, NTFS ADS, Windows reserved device
+    names and control characters are already rejected by
+    :func:`safe_relative_path`; this adds the two-directory sandbox allowlist
+    and requires an actual file component below the sandbox root.
+    """
+    normalized = safe_relative_path(path, require_file=True)
+    parts = normalized.split("/")
+    if len(parts) < 2 or parts[0].lower() not in PULL_SANDBOX_ROOTS:
+        raise PathSecurityError(
+            "fs.pull path must be a file inside share\\ or inbox\\",
+            code="PULL_PATH_NOT_ALLOWED",
+        )
+    return normalized
+
+
+def pull_safe_name(path: Any) -> str:
+    """Basename used on the host when storing a completed fs.pull file."""
+    normalized = validate_pull_path(path)
+    basename = normalized.split("/")[-1]
+    return validate_inbox_name(basename)
 
 
 def validate_inbox_name(name: Any) -> str:

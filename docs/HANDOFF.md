@@ -5,6 +5,173 @@
 
 ## 0. 当前结论
 
+- **2026-12-15 v1.4.0 对外发布准备完成（双真机展示截图 / README 精简 / release 发行包；未执行 git 提交）**：
+  - **双真机展示测试**：VMware 中两台真机均运行最终 v1.4.0 客户端（`client/dsh98.exe`，162,304 B，SHA-256 `220649674604227ce131552bce6a1ede816eb56d5a79764c840a13da5edcf90c`；`diag.snapshot.exe_sha256` 一致），并开启客户端内置「隐藏敏感信息」。
+    - **Windows XP SP3**（`dev-8255…`，`os_tier=nt5`）：在客户端点击「工具箱」→输入 `1`→发送，本地完成 204 字节驱动检查并交给模型；模型分析确认唯一异常为 `Serial` 设备 Code 24（`problem=24`），并给出串口/幽灵设备排查建议。`assets/xp-v140-toolbox.png`（1024×768，160,401 B，SHA-256 `5958ec49f390593889bb679d1033d611b04798e5e975140f19621c2be193c543`）已嵌入 README。
+    - **Windows 98 SE 4.10.2222**（`dev-02a2…`，`os_tier=win9x`）：点击「工具箱」后完整显示 `[1]~[8]` 编号菜单、`[0]` 取消与「工具箱模式」状态（菜单本身不发起网络请求）。`assets/win98-v140-toolbox.png`（1024×768，267,198 B，SHA-256 `9ac618ac2688e0029f93142103d56254073517989f1c324f50c91d5144959a3d`）已嵌入 README。
+  - **清理**：已删除两机上的临时 helper `vmui.exe`、`vmui.log`、`vmui_log.txt` 与 XP `inbox\shot_20261215_215345.bmp`；已删除宿主机 `build/v140-shots/` 临时目录与 `pulls\dev-8255…\shot_20261215_215345.bmp`；两端客户端已重新启动并保持连接（本次演示会话保留在各自 `inbox\session_*.txt` 与 daemon 会话库中供审计）。未执行任何 `git commit` / `git push`。
+  - **README 精简**：`README.md` 由 527 行精简为 239 行，去除 v1.0–v1.3 旧版本流水账与冗长实现细节；保留中英双语、项目价值、v1.4.0 核心特性（零依赖单文件客户端自适应、双向大文件传输与 HTTP 206/`.part` 续传 + `outbox\` 主动上传、本地零消耗工具箱 1~8、双端脱敏）、工具箱速查表、架构、快速上手、安全边界、构建测试；以相对路径 `assets/...` 嵌入 2 张新增 v1.4.0 截图与 7 张既有有效截图（v1.3.0 三张 + v1.2.0 四张）。
+  - **发行包（`release/`，git 忽略）**：
+    - `dsh98-client-win98-xp-v1.4.0.zip`：96,411 B，SHA-256 `ad94435261191fbebe18dbb3e59508a8856da1045c51c45b427bb7f42ea588c3`；含 `dsh98.exe`（162,304 B，`2206…f90c`）、GBK/CRLF `使用说明_Win98_XP.txt`（6,459 B，已更新 v1.4.0 工具箱/断点续传/10 能力说明）与 `LICENSE`。
+    - `dsh98-bridge-plugin-v1.4.0.zip`：2,465,495 B，SHA-256 `86c39b311e15eb9af6f43ab08777248ba538b6a2350603ca38aeafd43a92f200`；25 个条目：根 `package.json`/`cordis.patch.yml`/`README.md`/`LICENSE`、`dsh98_native_plugin/`（index.js、client.js、icon.svg、locale、docs/DETAIL.md）、`dsh98_plugin/`（plugin_gui.py + core 5 文件）、`assets/` 下 10 张 PNG 实机截图（含本次新增 2 张）；不含测试/构建/文档/嵌套兼容 manifest/`dsh98.exe`/临时配置。
+    - `release/SHA256SUMS.txt` 已更新（两个 zip + client exe）；`package.json` 的 `files` 由 `assets/win98-vm.png` 改为 `assets/*.png`，使插件打包自动包含 README 引用的全部截图。
+    - 打包校验：zip `testzip()` OK、打包 manifest 1.4.0、zip 内 README 与仓库一致、隐私扫描 0 命中（本机用户名、仓库路径、私网 IP、真实设备 ID、64 hex token、API key）。
+  - **本次文档/文件清单（供 GitHub Desktop 核对）**：
+    - 新增：`assets/xp-v140-toolbox.png`、`assets/win98-v140-toolbox.png`、`release/dsh98-client-win98-xp-v1.4.0.zip`（git 忽略）、`release/dsh98-bridge-plugin-v1.4.0.zip`（git 忽略）。
+    - 修改：`README.md`、`docs/HANDOFF.md`、`docs/RELEASE_READINESS.md`（更新为 v1.4.0 发布就绪报告）、`package.json`（`files` 含全部截图）、`release/使用说明_Win98_XP.txt`、`release/SHA256SUMS.txt`。
+    - 未提交：按要求未执行 `git commit` / `git push`，由仓库所有者在 GitHub Desktop 中审查后提交。
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 1 & Gate 2 最终 PASS（独立验收放行）**：
+  - **Gate 1 PASS**：审查确认 `pnp_problem_is_anomaly()` 仅按 `problem != 0UL` 判定异常，`toolbox_collect_drivers()` 不再以 `DN_STARTED` 作为健康条件；`tests/test_phase3.py` 新增 `--pnp-selftest`（7/7，覆盖 `status 0x1802000/0x41802000` + `Problem=0` 未置/已置 `DN_STARTED`、以及 Code 10/24/28）并把工具箱 `[1]` 回归收紧为“被报告设备不含 `problem=0`，且异常计数等于非零 Problem 设备数”。`client/main.c` 为 GBK CP936 无 BOM、无 C89 违规；`build.bat client`/`clienttest` 0 warnings/0 errors；`--mt-selftest hooks=1 heap=0`、`--path-selftest ok=1`；回归 **Phase 1/2/3/4 = 367/51/553/165，合计 1,136 项 0 失败**。最终构建 `client/dsh98.exe` SHA-256 = `220649674604227ce131552bce6a1ede816eb56d5a79764c840a13da5edcf90c`。
+  - **Gate 2 PASS（双真机）**：XP 与 Win98 客户端均已覆盖为该 SHA-256 的最终构建并重启，`diag.snapshot.exe_sha256` 与本地一致；宿主 daemon `/health` 1.4.0。
+    - **Windows XP SP3**：`[1]` 工具箱实测仅报告真实 `Serial` 设备，`problem=24/Code 24`，输出“异常 PnP 设备数量: 1”；上一轮误报的 EISA 中断控制器、System timer、DMA controller、System speaker、2×Motherboard resources、HPET 等 `Problem=0` 设备全部不再出现，报告内无 `Code 0`，模型明确确认“异常 PnP 设备数量从 8 变成 1，不再把 Code 0 正常设备计入异常”。客户端 PID 1520 存活，`sys.info` 返回 10 项能力，无退化。
+    - **Windows 98 SE 4.10.2222**：`[1]` 输出“未发现异常 PnP 设备（Problem=0）”，仅保留真实 BOOTLOG 加载失败记录；setupapi/cfgmgr32 动态加载无崩溃；客户端 PID -2033781 存活，`sys.info` 返回 10 项能力；验收全过程 `WINOA386.MOD` 采样为 0。
+  - **清理/结论**：验收产生的 helper 与临时文件已清理；未生成 `release/` 1.4.0 发行包；两端客户端保持最终构建运行。**Gate 1 PASS / Gate 2 PASS，准予放行。**
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 2 残余 Major 修复（待独立复验）**：
+  - **问题**：XP `[1]` 将 7 台 `Problem=0`/`Code 0` 但未置 `DN_STARTED` 的正常系统设备（EISA 中断控制器、System timer、DMA controller、System speaker、2×Motherboard resources、HPET）计入“异常 PnP 设备数量: 8”；原筛选把“未启动”当作异常条件，测试断言仅限制计数 `< 32`，未覆盖 Code 0 误报。
+  - **修复**：新增 `pnp_problem_is_anomaly(status, problem)`，判定严格改为 `problem != 0UL`；`toolbox_collect_drivers()` 仅报告 Configuration Manager Problem 非零的设备，`DN_STARTED` 不再作为健康判定条件；无异常文案同步为“未发现异常 PnP 设备（Problem=0）”。`[client/main.c](D:/DSH98/client/main.c)` 中该逻辑位于约第 8028 行。保留 `DSH98_DN_STARTED=0x00000008UL` 常量定义供状态诊断使用，但不再代表异常。
+  - **回归补强**：新增 `dsh98_clienttest --pnp-selftest`，对 XP 实际报告的 status `0x1802000` / `0x41802000` + problem 0、未置/已置 `DN_STARTED` 的 problem 0，以及 problem 10/24/28 共 7 组用例断言；`tests/test_phase3.py` 的静态门禁改为断言只按 `problem != 0` 报告、旧 `(status & DSH98_DN_STARTED) && problem == 0` 条件不得存在；真实工具箱 `[1]` 回归从“计数 < 32”收紧为“任何被报告设备都不得是 problem=0，且计数等于非零 problem 设备数”。
+  - **构建/回归**：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；`--mt-selftest` = `hooks=1 heap=0`；`--path-selftest` = `api=1 normalize=1 case=1 trailing=1 short_long=1 ok=1`；`--pnp-selftest` 7/7 通过。Phase 1/2/3/4 = **367/51/553/165**，合计 **1136 项，0 失败**。`client/main.c` 保持 GBK（CP936）无 BOM；未生成 `release/`，未启动 VMware，等待独立审查官复验 XP `[1]`。
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 1 PASS / Gate 2 FAIL（独立验收）**：
+  - **Gate 1 PASS**：逐项复核 XP GUI 下载栈修复（`dl_stream_request` 的 2×8 KB 缓冲、`client_download_file` 的 probe 缓冲、`client_worker` 的 32 KB 聊天缓冲均已堆分配并在全部成功/错误分支释放；上传使用 256 KB 堆块、截图使用堆位图/行缓冲，上传/截图单帧栈受控）、`DSH98_DN_STARTED=0x00000008UL`、`path_canonical_existing()` 动态 `GetLongPathNameA` + 大小写/尾随反斜杠去重、`[5]` 仅 `also_chat` 提示、`client/main.c` 为 GBK CP936 无 BOM 且 C89。`build.bat client`/`clienttest` 0 warnings/0 errors；`--mt-selftest` = `hooks=1 heap=0`；`--path-selftest` = `api=1 normalize=1 case=1 trailing=1 short_long=1 ok=1`；回归 **Phase 1/2/3/4 = 367/51/546/165，合计 1,129 项 0 失败**。
+  - **Gate 2 环境**：宿主 `/health` 为 1.4.0；插件 `dsh98-bridge` 1.4.0 enabled（`index.js` 19:07，DSH bridge 20:18 更新加载）。XP 与 Win98 均已推送 SHA-256 `87aded7b0cfacb230bed85ce897cef626c8828f77fcafc4bc42e790903ce92eb` 的新 `dsh98.exe` 并重启，两端 `diag.snapshot.exe_sha256` 校验一致。
+  - **XP 通过项**：34 B、22 MiB 普通下载、带 5 MiB `.part` 的 22 MiB 续传均 COMPLETED/`verified=true`，回读文件 SHA-256 与源一致、`.part` 已原子删除、客户端 PID 252 全程未变，日志出现“续传已确认，从 5242880 字节继续接收”；`[3]` TEMP 仅统计一次（33 MB，合计 34 MB，无短/长路径重复）；`[5]` 18 个 outbox 文件全部上传，日志“上传完成，共 18 个文件（失败 0 个），未调用大模型”，无“已上传但未附带到本次分析”提示，会话消息数不变（未触发 `/chat`）。
+  - **Win98 通过项**：`[1]` 输出“未发现异常 PnP 设备（已启动且 Problem=0）”，动态 setupapi/cfgmgr32 无崩溃；34 B 小文件与带 300 KB `.part` 的 1 MiB 续传均 `verified=true`、回读 SHA-256 一致、`.part` 已删除；PID -2033781 不变，验收全程 `WINOA386.MOD` 进程数为 0（验收开始时清掉了一个上一会话遗留的 WINOA386.MOD）。
+  - **Gate 2 FAIL（Major，`[1]` 驱动检查仍误报正常设备）**：XP `[1]` 仍输出“异常 PnP 设备数量: 8”，其中 7 台为 Problem=0/Code 0 的正常系统设备（EISA programmable interrupt controller、System timer、Direct memory access controller、System speaker、2×Motherboard resources、High precision event timer，status 0x1802000/0x41802000，均未置 `DN_STARTED`），仅 Serial 为真实 Code 24；模型再次指出“这个计数会把 Code 0 的正常设备也一起统计进去……按 problem 字段算，真实异常数量是 1 个”。根因：`toolbox_collect_drivers` 仍按 `(status & DSH98_DN_STARTED) != 0 && problem == 0` 跳过，Problem=0 但未置 `DN_STARTED` 的正常设备仍被计入异常；`tests/test_phase3.py` 仅断言 `pnp_match is None or int(...) < 32`，未覆盖该场景。建议将异常判定改为 `problem != 0`（或同时检查 `DN_HAS_PROBLEM`），并补强断言后再复验 XP `[1]`。
+  - **结论：Gate 1 PASS，Gate 2 FAIL（REJECT）**，阻塞项仅为上述 XP `[1]` 残余误报；其余 Gate 2 项均通过。验收临时文件（两端 inbox/outbox 测试件、helper/probe/日志、宿主 share/pulls/build 临时件）已清理；未生成 `release/` 1.4.0 发行包；两端客户端保持最新构建运行。
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 2 FAIL 修复完成（待独立审查复验）**：
+  - **Blocker XP GUI `file.download` 进程退出**：根因是 Watcom 工作线程栈布局。XP 按 PE 头以 64 KB 初始栈提交创建线程，而 Watcom 对含大栈数组的函数不生成逐页探测；v1.4.0 M1 在 GUI 下载链新增 `probe_buf[8192]` 后，`client_worker`（原栈上 `chat_text[32768]`）→ `/poll` → `client_download_file` → `dl_stream_request`（原栈上 `headers[8192]` + `buffer[8192]`）越过线程栈初始提交/守卫页，在首块正文写入前即访问异常退出，因此三次复现都留下 0 字节或未增长的 `.part`。现已把 `dl_stream_request` 的 header/body 缓冲、`client_download_file` 的保留前缀扫描缓冲以及 `client_worker` 的 32 KB 聊天缓冲全部改为堆分配并校验失败路径，下载链不再携带大栈数组；`tests/test_phase3.py` 新增**真实 Win32 GUI 窗口**端到端回归：34 字节小文件下载、300,000 字节 `.part` 的 600,000 字节多分块续传、`.part` 原子改名以及进程存活断言。
+  - **Major `DSH98_DN_STARTED`**：由错误的 `0x00000001UL`（`DN_ROOT_ENUMERATED`）修正为 `0x00000008UL`（`DN_STARTED`）；`[1]` 继续按“`(status & DSH98_DN_STARTED) != 0 && problem == 0` 跳过、其余报告”筛选异常 PnP 设备，不再把全部已启动且 Problem=0 的设备报为异常。新增源码常量/筛选断言及真实工具箱 `[1]` 提示词行为断言（不再出现 32 个伪异常）。
+  - **Major `[3]` Temp 目录重复统计**：新增 `path_canonical_existing()`，通过 `GetModuleHandleA("kernel32.dll")` + `GetProcAddress("GetLongPathNameA")` 动态解析长路径 API（缺失时回退原路径），统一正斜杠/尾随反斜杠后配合 `str_ieq()` 做大小写不敏感去重；`toolbox_add_disk_path()` 以规范化路径查重、入表并扫描，同一物理目录不再同时按短路径与长路径累加。新增 `dsh98_clienttest --path-selftest`，覆盖大小写、尾随反斜杠以及本机 8.3 短路径到长路径归一化（本次实测 `short_long=1`）。
+  - **Minor `[5]` 提示语**：`已上传但未附带到本次分析` 现在仅在 `also_chat`（即 `[6]`）时记录，`[5]` 纯上传不再输出分析相关提示；工具箱回归分别断言 `[5]` 不出现、`[6]` 出现。
+  - **构建/回归**：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；`build\dsh98_clienttest.exe --mt-selftest` 输出 `hooks=1 heap=0`，`--path-selftest` 输出 `api=1 normalize=1 case=1 trailing=1 short_long=1 ok=1`；`python tests/test_phase1.py` = **367**、`test_phase2.py` = **51**、`test_phase3.py` = **546**、`test_phase4.py` = **165**，合计 **1129 项，0 失败**。`client/main.c` 重新保存为 GBK（CP936）无 BOM；未生成 `release/`，未启动 VMware，等待独立审查官与双真机复验。
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 1 独立复审 PASS / Gate 2 双真机验收 FAIL（独立审查）**：
+  - **Gate 1 复审 PASS**：M1（GetDIBits 前恢复旧位图）、M2（UI 线程最小化/恢复 + 2,000 ms 事件超时）、M3（`[6]` 16 附件上限/28,000+32,000 GBK 截断）、M4（`[4]` 恢复 6,144 字节）与 BI_BITFIELDS/C89 五项均已核销，未发现新的 Blocker/Major；`client/main.c` 仍为 CP936 无 BOM，PE 无 setupapi/cfgmgr32/WS2_32 静态导入。
+  - **构建/回归**：`build.bat client`/`clienttest` 0 warnings / 0 errors；`--mt-selftest` = `hooks=1 heap=0`；Phase 1/2/3/4 = 367/51/515/165 = 1098 项，0 失败。
+  - **插件运行时提示**：实机验收开始时 DSH Host 仍运行 17:24 加载的旧 `index.js`（bridge descriptor `updated_at=17:24`），首次 `[6]/[8]` 看不到文本/图像附件；19:35 通过 `plugin_manager` 禁用/重新启用 `include:dsh98-bridge` 重载后，`[6]` 16 个文本附件与 `[8]` 图像均正常进入模型。后续修改 `index.js` 后必须重载插件再验收。
+  - **Windows XP SP3（`os_tier=nt5`，10 项能力，`dev-8255aab703dbb5941159b1cb`）**：`[1]` 驱动检查、`[2]` 蓝屏筛查、`[3]` 空间清理、`[4]` 系统信息本地采集与模型分析均返回；`[5]` 18 个 outbox 文件仅上传、不调用 `/chat`；`[6]` 上传 18 个、仅附带前 16 个并在 prompt 注明 2 个未附带，模型成功读取 01–16 正文；`[7]` 最小化截图成功（24-bit，2,359,350 B）；`[8]` 模型收到 24-bit BMP 转换后的 PNG，并读出 Notepad 中的 `DSH98-VISUAL-1214`、`XP DESKTOP MARKER` 与桌面内容；`retro_screenshot` 主动任务 COMPLETED（1.8 s）。
+  - **XP Blocker（Gate 2 FAIL）**：`file.download` 使 GUI 客户端进程退出。三次复现：① 22 MiB 文件 + 5 MiB `.part`（续传）；② 22 MiB 文件无 `.part`（普通下载）；③ 34 字节文件无 `.part`（全新启动的客户端）。三次均见 daemon 任务在 180 s 工具超时前保持 **RUNNING**，客户端进程消失；续传用例 `.part` 保持 5,242,880 字节未变，普通/34 B 用例 `.part` 为 0 字节。headless 1098 回归中的 file.download 用例未覆盖该 XP GUI 路径。**阻塞验收。**
+  - **Windows 98 SE 4.10.2222（`os_tier=win9x`，10 项能力，`dev-02a2896a34fd58ffcf6625d4`）**：`[1]` setupapi/cfgmgr32 动态解析成功、无缺导出崩溃，BOOTLOG 过滤出 ndis2sup.vxd/字体 LoadFail 记录，模型正常分析；`[7]` 自动降为 16-bit，BMP 1,572,918 B（≤2 MiB）；`[8]` 模型准确读出 Notepad 中的 `DSH98-VISUAL-WIN98-1214`、`WIN98 DESKTOP MARKER` 与桌面；连续 10 轮 `[7]` 全部最小化→恢复→上传成功，客户端进程存活，`sys.info` 可用内存 389,070,848→388,677,632 字节（约 0.4 MB 波动），未观察到 WINOA386.MOD/黑框。
+  - **Gate 2 缺陷**：
+    1. **Blocker**：XP GUI `file.download` 任务崩溃/退出（见上，3 次复现）。
+    2. **Major**：`client/main.c` 的 `DSH98_DN_STARTED` 定义为 `0x00000001UL`，实际应为 `0x00000008UL`，导致 `[1]` 把已启动且 problem=0 的设备全部报为异常：XP、Win98 均输出“异常 PnP 设备数量: 32”；模型两次回复均指出这是误报。BOOTLOG 失败项本身有效。
+    3. **Major**：`[3]` 将同一用户 Temp 目录按 `C:\DOCUME~1\...` 短路径与 `C:\Documents and Settings\...` 长路径各统计一次；XP 输出“已扫描冗余目录合计: 67 MB”，实际约 33 MB（模型已指出重复计数）。
+    4. **Minor**：`[5]` 在超过 16 个文件时仍打印“已上传但未附带到本次分析（超过 16 个附件上限）”，但 `[5]` 并未分析；建议只在 `[6]` 提示。
+  - **结论：Gate 2 FAIL**。未生成 `release/`；已清理本次测试的 outbox、pulls、share、截图、helper 与临时脚本（测试会话保留供审计）；XP 客户端已用 v1.4.0 重新启动，Win98 客户端保持运行。Gate 1 PASS 不等于可发布，需修复上述 Gate 2 缺陷后重新构建、重载插件并复验。
+
+- **2026-12-15 v1.4.0 Milestone 2 Gate 1 打回修复（4 Major + 1 建议）**：
+  - **M1 GetDIBits 位图契约**：`screen_save_bmp()` 在 `BitBlt` 后、`GetDIBits` 前恢复旧位图（`SelectObject(memory_dc, old_bitmap); old_bitmap = NULL;`），保证 `hbm` 不再被选入任何 DC；清理路径保持 `DeleteDC` / `DeleteObject` 顺序。
+  - **M2 UI 线程归属**：worker 不再直接调用 `ShowWindow` / `SetForegroundWindow`；新增 `DSH98_WM_UI_ACTION` 消息，worker 用 `PostMessageA` 请求 UI 线程最小化/恢复并等待事件确认（2,000 ms 超时保护），UI 线程在 `client_window_proc` 中执行窗口操作。
+  - **M3 `[6]` 附件与 prompt 上限**：`[6]` 最多附带 16 个附件（`DSH98_TOOLBOX_MAX_ATTACHMENTS`），超出部分上传后明确提示未附带；prompt 在文件清单处按 GBK 安全截断到 28,000 字节、发送前再限制在 32,000 字节；`[5]` 仍上传全部文件。
+  - **M4 `[4]` 6 KB 上限**：系统信息合并报告恢复使用 `DSH98_TOOLBOX_REPORT_MAX`（6,144 字节）截断，不再使用 14,000 字节。
+  - **建议项 BI_BITFIELDS**：`index.js` 的 `bmpToPng()` 增加 16/32-bit BI_BITFIELDS masks 解码（同时保留 8/16/24/32-bit BI_RGB），并新增 16-bit BI_BITFIELDS 像素级断言。
+  - **复验**：`build.bat client` / `clienttest` **0 warnings / 0 errors**；`--mt-selftest` = `hooks=1 heap=0`；回归 **Phase 1/2/3/4 = 367/51/515/165（合计 1098 项）0 失败**（新增静态门禁断言与 `[6]` 18 文件附件裁剪回归）。
+
+- **2026-12-15 v1.4.0 Milestone 2（交互式本地工具箱 + 硬件/蓝屏/空间诊断 + 最小化截图与多模态分析）已完成**：
+  - **客户端工具箱**：主窗口新增原生「工具箱」按钮（`IDC_TOOLBOX`，与新建对话/历史归档同一行，640×480 可见）。点击只设 `g_toolbox_armed=1`、打印编号菜单并更新状态栏，**不发起任何网络请求**；`1`~`8` 在后台工作线程执行对应管线后自动复位，`0` 取消，其他文本自动复位并按普通聊天发送。隐藏敏感信息对工具箱日志/宿主机路径同样脱敏。
+  - **只读诊断模块**：`[1]` 驱动检查用 `LoadLibraryA`/`GetProcAddress` 动态解析 `setupapi.dll`/`cfgmgr32.dll`（无静态导入），枚举异常 PnP 设备（名称、`VEN_xxxx&DEV_xxxx`、Code 10/12/28 等），Win9x 额外过滤 `BOOTLOG.TXT` LoadFail/InitFail 行；`[2]` NT5 过滤 System 事件日志 Error/EventID 1001/1003 及数据字并读取最新 Minidump 元信息，Win9x 扫描 FAULTLOG/BOOTLOG；`[3]` 只读统计 TEMP/Windows Temp/IE/用户缓存/回收站/`$NtUninstall*`/根目录 ≥10 MB 文件，**不执行删除**；`[4]` 合并完整 `sys.info` 与 `diag.snapshot`。`[1]`~`[4]` 采集结果（≤6 KB，系统信息可合并）自动构造提示词发往 `/chat`。
+  - **outbox 推送**：启动时自动创建同级 `outbox\`；`[5]/[6]` 递归扫描（支持子目录、最多 64 个文件），通过新增 `client_upload_direct` 逐文件走 `POST /upload?name=<safe>&offset=&total=` 256 KB 分块、增量 SHA-256/CRC32、`.part` 原子改名，并回校验宿主机摘要；win9x ≤2 MiB、nt5 ≤25 MiB。`[5]` 仅上传不调用模型；`[6]` 上传后把宿主机 `pulls/` 路径列表、文件清单与摘要作为 `attachments` 发给 `/chat`。
+  - **最小化截图**：`[7]/[8]` 与 `screen.capture` 任务共用流程：`ShowWindow(SW_MINIMIZE)` → Sleep 300 ms → 纯 GDI（`GetDC(NULL)`/`CreateCompatibleDC`/`CreateCompatibleBitmap`/`BitBlt`/`GetDIBits`）抓屏 → 写标准 `inbox\shot_YYYYMMDD_HHMMSS.bmp` → `SW_RESTORE` → 分块上传。Win9x 24-bit 超过 1.8 MiB 自动降 16-bit，仍超 2 MiB 降 8-bit（含调色板，必要时整数降采样）。`[7]` 不调用模型；`[8]` 携带 `screenshot=true` 与图像附件触发 `/chat`。
+  - **能力与原生工具**：客户端能力集 9→**10**，正式注册 `screen.capture`（Win98/XP 均可用）；`security.py` 能力表同步；`client_run_task` 执行 `screen.capture`；原生插件新增 `retro_screenshot`（`SCREENSHOT_TOOL`）并注册，聊天桥对当前设备调用按死锁规则拒绝。
+  - **受控附件与多模态**：`/chat` 新增 `attachments`（≤16）与 `screenshot`。daemon 只接受解析后位于 `<data_dir>/pulls/<device_id>/` 的普通文件，校验 tier 大小与 SHA-256，越界/跨设备/目录/缺失返回 400，摘要不符 409，`screenshot=true` 无图像 400；随后把规范化记录传给桥。`index.js` 再次校验路径/SHA-256：文本附件内嵌有界文本；BMP 经 `bmpToPng()` 转 RGB PNG，再以规范 base64 经 `ctx.attachments.admitPromptContent`/`saveImages` 生成 `{type:'image', attachment}` 多模态块注入 `ctx.llm.stream()`。**注**：当前 DSH 内容块契约是 `image`+`attachment`，裸 `image_url` 不是有效内容块，因此按运行时实际 API 实现，确保模型真正收到图像。
+  - **测试**：`tests/test_phase1.py` 新增 Milestone 2 段（daemon attachments 路径/摘要/目录/跨设备/超大/无图拒绝、Node 调用 `resolvePullAttachmentPath`/`bmpToPng`/`buildPullAttachmentContent` 验证 PNG 签名、canonical base64、image block 与 SHA 复核）；`tests/test_phase3.py` 新增真实 Win32 GUI 工具箱回归（点击无 `/chat`、`1`~`8` 本地分支、`5/7` 仅上传、`6/8` 先上传后 `/chat`、BMP 头/尺寸/非零像素、最小化/恢复、`0` 取消、非数字回退、脱敏路径）以及客户端 `screen.capture` 任务端到端，并增加源码/PE 动态导入静态断言。
+  - **验收**：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；`--mt-selftest` = `hooks=1 heap=0`；回归 **Phase 1/2/3/4 = 367/51/515/165（合计 1098 项）0 失败**。
+  - **本阶段未生成 `release/` 发行包、未做 Win98/XP 实机复测**；等待独立审查与实机验收。
+
+- **2026-12-15 v1.4.0 Milestone 1（断点续传 + 受控文件回传 + 精度修复）已完成**：
+  - **版本同步**：根 `package.json`、`dsh98_native_plugin/package.json`、`DAEMON_VERSION`、
+    `DSH98_CLIENT_VERSION`、`client/dsh98.rc`（1.4.0.0）统一为 **1.4.0**。
+  - **断点续传**：客户端 `file.download` 发现 `inbox\<name>.part` 时按 8,192 字节流式读取
+    已有字节并计算前缀 CRC32/SHA-256，首包请求携带 `/dl?...&resume_offset=<bytes>&resume_crc32=<hex>`
+    并以 `OPEN_ALWAYS` + `SetFilePointer(FILE_END)` 语义追加（`fopen("ab")` 写入）；
+    daemon 校验源文件前缀 CRC32，一致返回 HTTP **206** + `X-Resume-Accepted: 1` +
+    `X-Resume-Offset`，不一致/偏移非法返回 **409 RESUME_CONFLICT**，客户端自动截断
+    `.part` 从 0 重下。网络中断时保留 `.part` 供下次续传。
+  - **受控文件回传**：客户端能力集 **8 → 9**，启用 `fs.pull`（仍不启用 `fs.push`，
+    无自由任意路径上传）。daemon 新增设备鉴权路由
+    `POST /upload?task_id=<id>&offset=<n>&total=<size>`（HTTP/1.0、显式 `Content-Length`，
+    单块 ≤256 KB），流式写入
+    `<data_dir>/pulls/<device_id>/<task_id>_<safe_name>.part`，整文件
+    `X-Content-SHA256`/`X-Content-CRC32`（及任务可选声明摘要）校验通过后原子
+    `os.replace` 到 `<task_id>_<safe_name>`；失败清理 `.part` 并返回 409/413。
+    源路径仅允许设备 `share\` 或 `inbox\` 沙箱内文件，复用路径穿越/绝对路径/ADS/
+    保留名校验；大小按设备 `os_tier` 限制（win9x ≤2 MiB、nt5 ≤25 MiB，超时 180 s）。
+  - **客户端执行 `fs.pull`**：8,192 字节流式读取本地目标文件，按 256 KB 分批上传，
+    顶部状态栏显示 `正在发送: name (x/y MB - n%)`；结果回传 path/size/sha256/crc32。
+  - **原生插件**：`retro_pull_file(device_id, remote_path, local_dest=None, timeout=180)`
+    已注册并加入聊天桥（当前聊天设备调用会提示死锁拒绝）；默认落盘
+    `<data_dir>/pulls/`，`local_dest` 校验不得落入系统敏感目录后以临时文件 +
+    `fsync` + rename 原子写入，返回本地路径、字节数与 SHA-256 `verified` 结果。
+  - **精度与体验**：`bytes_to_mb` 改为无 32 位溢出的四舍五入
+    （535,719,936 → **511 MB**，新增 harness `--mb-selftest` 对拍）；任务列表支持
+    `LBN_DBLCLK` 弹窗查看完整任务详情（任务 ID、能力类型、完整文件名、字节数、
+    SHA-256/CRC32、校验/错误，脱敏模式同样过滤）。
+  - **新增测试**：`tests/test_phase1.py` 新增 v1.4.0 段（`/dl` 续传 206/409、`POST /upload`
+    分块、SHA-256 校验、win9x 2 MiB / nt5 25 MiB 超限、`fs.pull` 路径穿越/沙箱拒绝）；
+    `tests/test_phase3.py` 新增 `.part` 续传与损坏 `.part` 自动重下端到端、`fs.pull`
+    端到端回传、`bytes_to_mb` 四舍五入自检、9 项能力与源码级断言。
+  - **验收**：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；
+    `--mt-selftest` 输出 `hooks=1 heap=0`；`--mb-selftest` 输出
+    `bytes=535719936 mb=511 expected=511 ok=1`；回归
+    **Phase 1/2/3/4 = 329/51/447/165（合计 992 项）0 失败**。
+  - **本阶段未生成 `release/` 发行包、未做 Win98/XP 实机复测**；等待独立审查与实机验收。
+
+- **2026-12-15 v1.4.0 Milestone 1 独立审计 REJECT 修复（1 Blocker + 3 Major）**：
+  - **Blocker `local_dest` 安全边界**：`dsh98_native_plugin/index.js` 新增
+    `validateLocalDest()` 与 `canonicalizeLocalPath()`，用规范化大小写路径 +
+    `fs.realpathSync`（逐级解析已存在祖先）比对并与 `DATA_DIR`、`REPO_ROOT`、
+    DSH 安装/配置目录（`~/.dsh`、`DSH_HOME`、`%LOCALAPPDATA%` / `%APPDATA%`
+    下 DSH 目录）、系统敏感目录为隔离黑名单；额外按 basename 拒绝
+    `ipc.secret`、`security.json`、`dsh_bridge.json`，并在执行任务前 fail-fast
+    校验。`tests/test_phase1.py` 新增 Node 行为测试覆盖 DATA_DIR、仓库/插件源码、
+    大小写别名、junction 符号链接、三个敏感文件及普通安全路径放行。
+  - **Major 任务列表双击不可达**：`client/main.c` 的任务 LISTBOX 创建样式补上
+    `LBS_NOTIFY`（与归档列表一致）；`tests/test_phase3.py` 新增真实 Win32 窗口
+    回归：校验 `GWL_STYLE & LBS_NOTIFY`，向已完成任务行发送真实
+    `WM_LBUTTONDBLCLK`，断言 `任务详情` MessageBox 真实弹出并包含任务 ID、
+    能力类型、完整文件名、字节数、SHA-256/CRC32，随后关闭并确认进程存活。
+  - **Major 409 续传重启清理 UB**：`client_download_file` 重启分支在 `fclose`
+    后显式 `out = NULL`，`fopen(part, "wb")` 失败跳转统一 `cleanup`，收尾与
+    `cleanup` 均严格 `if (out != NULL)` 后才 `fflush`/`fclose`。同时：任务声明
+    `sha256` 时若续传响应缺少 `X-Content-SHA256` 也拒绝追加并从 0 重下；
+    客户端与宿主保留名列表补充 `CONIN$` / `CONOUT$`。
+  - **Major 206 分块协议口径**：在 `AGENTS.MD` 与 `HANDOFF.md` 顶部明确记录
+    `/dl` 的 256 KB 分块：请求带 `offset`/`len`（客户端 `len=262144`，末块取剩余）；
+    成功响应（普通分块 `200`、续传确认后 `206`）满足
+    `Content-Length = X-Chunk-Length = min(262144, total - offset)`，
+    `X-Chunk-Offset` 等于请求偏移，`X-Chunk-CRC32` 为响应正文切片 CRC32；
+    整文件 `X-Content-SHA256`/`X-Content-CRC32`/`X-Content-Size` 始终同时携带；
+    仅当 `resume_offset`/`resume_crc32` 前缀匹配时返回 `206 Partial Content` +
+    `X-Resume-Accepted: 1` + `X-Resume-Offset`，不匹配/偏移非法返回
+    `409 RESUME_CONFLICT`；任务声明 `sha256` 时续传响应缺 `X-Content-SHA256`
+    也视为不可确认并从 0 重下。
+  - **复验**：`build.bat client` / `clienttest` 均 **0 warnings / 0 errors**；
+    `--mt-selftest` = `hooks=1 heap=0`；回归
+    **Phase 1/2/3/4 = 329/51/447/165（合计 992 项）0 失败**。
+
+- **2026-12-15 v1.4.0 复审残余 Blocker 修复（UNC / 设备命名空间绕过）**：
+  - `dsh98_native_plugin/index.js` 的 `validateLocalDest()` 在入口对**原始输入**与
+    `path.resolve()` 结果同时做前置硬拦截：规范化斜杠后以 `\\` / `//` 开头的所有
+    UNC 路径（`\\server\share`、`//server/share`）及设备命名空间
+    （`\\?\`、`\\.\`、`//?/`、`//./`）一律拒绝；Windows 下还要求最终路径必须是
+    本地标准盘符路径（`^[A-Za-z]:\`）。
+  - `canonicalizeLocalPath()` 移除硬编码 64 层祖先回溯上限，改为按根路径终止条件
+    逐级 `path.dirname` 循环，任意深度未创建子目录均可回溯到真实已存在祖先后再
+    `fs.realpathSync` 解析 Junction/符号链接。
+  - `tests/test_phase1.py` 新增行为断言：4 条指定 UNC/设备命名空间路径全部拒绝；
+    显式覆盖 `DSH_HOME`、`~/.dsh`、`%LOCALAPPDATA%\DSH98` 与
+    `%LOCALAPPDATA%\DeepSeek Harness`；Junction 测试若 `symlinkSync` 失败则回退
+    `cmd /c mklink /J`，若仍创建失败则 `junctionCreated=false` 明确失败，禁止静默
+    假通过（本次真实创建并验证拦截通过）。
+  - **复验**：`node --check dsh98_native_plugin/index.js` 通过；
+    **Phase 1/2/3/4 = 329/51/447/165（合计 992 项）0 失败**；C89 客户端未改动
+    （前次 `build.bat client` / `clienttest` 0 warnings / 0 errors、`--mt-selftest`
+    `hooks=1 heap=0` 结论保持）。
+
 - Phase 0 已通过。
 - Phase 1 已通过（112 项自动化检查）。
 - Phase 2 已通过（51 项自动化检查）。
@@ -444,9 +611,9 @@
      open("client/main.c", "wb").write(open("main_u8.c", encoding="utf-8").read().encode("gbk", "strict"))
      ```
 
-7. **客户端能力集冻结为 8 项（v1.3.0）**
-   - `sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs`。
-   - **不声明 `fs.push`**：冻结的 HTTP 面只有 loopback `/ipc/share`，没有 client→host 上传通道；文件推送走 `retro_push_file → file.download → /dl`。
+7. **客户端能力集冻结为 10 项（v1.4.0 Milestone 2）**
+   - `sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs, fs.pull, screen.capture`。
+   - **不声明 `fs.push`**：client→host 只有受控上传通道：`fs.pull`（`POST /upload?task_id=...`，仅设备 `share\`/`inbox\` 沙箱、单块 ≤256 KB、整文件摘要校验）和设备主动上传（`POST /upload?name=<safe name>...`，用于工具箱 outbox/截图与 `screen.capture` 任务、同样分块与摘要校验）；文件推送仍走 `retro_push_file → file.download → /dl`。
    - `proc.list` / `diag.logs` 为纯只读排障能力，输出分别限制在 4 KB / 6 KB；NT 事件日志 API 必须动态解析。
    - host 侧对未声明能力排队任务会返回 `OP_NOT_CAPABLE`（这是正确行为，不要放宽）。
 
@@ -476,9 +643,9 @@
 │           ├── package.json           # DSH 配置型 bundle（历史 MCP 方案）
 │           └── cordis.patch.yml       # @deepseek-ai/dsh-mcp-client stdio
 ├── tests/                             # 自动化测试与验证桩
-│   ├── test_phase1.py                 # 286 项核心测试
+│   ├── test_phase1.py                 # 367 项核心测试
 │   ├── test_phase2.py                 # 51 项 MCP 测试
-│   ├── test_phase3.py                 # 412 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
+│   ├── test_phase3.py                 # 515 项客户端验收（GUI 冒烟、长文本/落盘/分页、脱敏、续传/回传、工具箱/截图）
 │   ├── test_phase4.py                 # 165 项纯视图验收（含脱敏与 Markdown 导出）
 │   ├── fake_win98_device.py           # Phase 2 测试用模拟设备
 │   └── verify_win98.c                 # GBK/C89 Win98 验证程序（build.bat verify 编译到 build\）
@@ -520,15 +687,16 @@
 | `GET /health` | 无 | daemon 健康、pid、instance_id、端口、版本 |
 | `GET /ping` | 无 | 轻量探测，GBK JSON |
 | `GET /` | 无 | GBK HTML 状态页 |
-| `GET /dl` | 无 | GBK HTML 下载列表；支持 `?task_id=&offset=&len=` 分块 |
-| `GET /dl/<file>` | 无 | 文件下发；`X-Content-SHA256`/`CRC32`/`SIZE` + `X-Chunk-CRC32`（v1.3.0） |
+| `GET /dl` | 无 | GBK HTML 下载列表；支持 `?task_id=&offset=&len=` 分块；v1.4.0 支持 `resume_offset`+`resume_crc32` 前缀校验（一致 206 + `X-Resume-Accepted`，冲突 409） |
+| `GET /dl/<file>` | 无 | 文件下发；`X-Content-SHA256`/`CRC32`/`SIZE` + `X-Chunk-CRC32`（v1.3.0），续传成功附带 `X-Resume-Offset`（v1.4.0） |
 | `POST /pair` | 配对码 | 6 位码换 token；每 IP 5 次/分钟失败限流 |
 | `POST /register` | Device Token | 更新 OS/PROTO/CAPS |
 | `POST /heartbeat` | Device Token | 心跳 + 任务计数 |
 | `POST /poll` | Device Token | 拉取任务；QUEUED→DELIVERED，未 ACK 可重发 |
 | `POST /ack` | Device Token | DELIVERED→ACKED |
 | `POST /result` | Device Token | RUNNING/COMPLETED/FAILED/CANCELLED 上报 |
-| `POST /chat` | Device Token | 同步自然语言对话（后端 `dsh` 或 `echo`） |
+| `POST /upload` | Device Token | v1.4.0 受控回传：`?task_id=&offset=&total=` 或设备主动 `?name=<safe>&offset=&total=`，单块 ≤256 KB、显式 `Content-Length`；终块校验 `X-Content-SHA256`/`X-Content-CRC32` 后原子落盘 `pulls/<device_id>/`（M2 支持 outbox/截图） |
+| `POST /chat` | Device Token | 同步自然语言对话（后端 `dsh`/`echo`）；M2 可选 `attachments`（仅 `pulls/<device_id>/` 内普通文件）与 `screenshot` 多模态上下文 |
 | `POST /shutdown` | loopback + IPC Secret | 优雅停止 |
 
 设备鉴权头：
@@ -608,20 +776,21 @@ fs.list
 fs.read
 fs.push            # host 能力表可见；v1.3.0 客户端仍不声明
 file.download
+fs.pull            # v1.4.0 新增（share\/inbox\ 沙箱受控回传）
 chat
 diag.snapshot
 proc.list          # v1.3.0 新增（ToolHelp32，只读）
 diag.logs          # v1.3.0 新增（事件日志 / BOOTLOG，只读）
+screen.capture     # v1.4.0 M2 新增（最小化 + GDI BMP + 上传 pulls；Win98/XP 共用）
 ```
 
 仅 WinXP：
 
 ```text
-screen.capture
 process.list
 ```
 
-- v1.3.0 客户端实际声明 8 项（不含 `fs.push`）。
+- v1.4.0 Milestone 2 客户端实际声明 10 项（不含 `fs.push`/`process.list`）。
 - `fs.push` 的 MVP 上限是 1 MiB。
 - `file.download` 强制目标路径为 `inbox/<name>`。
 - 文件推送默认上限 2 MiB；设备显式上报 `os_tier=="nt5"` 时放宽到 25 MiB，超时 180 s。
@@ -699,8 +868,9 @@ mcp__dsh98__retro_push_file
 - 文件与目录（均相对 `dsh98.exe` 所在目录）：
   - `dsh98_client.ini`：`host/port/udp_port/device_name/os_name/device_id/token`（token 明文，Win98 无 DPAPI；daemon 只存 SHA-256）；
   - `share\`：`fs.list` / `fs.read` 的暂存区；
-  - `inbox\`：`file.download` 唯一写入位置（先写 `.part` 再 `MoveFileA`）。
-- 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs`（v1.3.0 共 8 项，不含 `fs.push`）。
+  - `inbox\`：`file.download` 唯一写入位置（先写 `.part` 再 `MoveFileA`）；M2 截图也写入 `inbox\shot_*.bmp`；
+  - `outbox\`：M2 客户端启动时自动创建，工具箱 `[5]/[6]` 递归上传其中的文件/文件夹。
+- 能力集（PROTO=1）：`sys.info, fs.list, fs.read, file.download, chat, diag.snapshot, proc.list, diag.logs, fs.pull, screen.capture`（v1.4.0 M2 共 10 项，不含 `fs.push`）。
 - v1.3.0 运行时自适应：`detect_runtime_os()` 用 `GetVersion()` 判定 `win9x`/`nt5`；
   nt5 下回复预览 16,000 字节、`EM_SETLIMITTEXT` 1 MB、任务历史 200 条，Win98 保持
   3,000 / 64 KB / 100。`os_tier` 随 `/pair`、`/register`、`sys.info` 上报。
@@ -721,6 +891,7 @@ mcp__dsh98__retro_push_file
 - 布局防护：`WM_SIZE` 收到 `SIZE_MINIMIZED` 直接返回（主窗口 + 分页阅读器），
   不把 0×0 客户区代入 `gui_layout` / `viewer_layout`。
 - 任务执行顺序：`/poll` → `/ack` → `/result RUNNING` → 执行 → `/result COMPLETED|FAILED`；`CANCEL_REQUESTED` 直接回报 `CANCELLED`。
+- v1.4.0 M2 客户端工具箱：`IDC_TOOLBOX` 按钮只置 `g_toolbox_armed` 并打印菜单（不发网络）；`1`~`8` 由 worker 的 `toolbox_dispatch` 执行，`0` 取消、其他文本回退聊天；`[1]`~`[4]` 本地只读采集后 `/chat`，`[5]`/`[7]` 纯上传，`[6]`/`[8]` 上传后 `/chat`；`screen.capture` 任务由 `task_screen_capture` 执行并上报宿主机 pulls 路径、尺寸、位深与 SHA-256。相关输出均经既有日志/状态脱敏链路。
 - Harness CLI（仅 `dsh98_clienttest.exe`）：
   - `--host H --port P [--udp-port U] [--pair-code C] [--duration SEC] [--name N] [--os O] [--chat TEXT] [--discover]`
   - `--hash-selftest`：输出 SHA-256 / CRC32 已知向量，供 Python 与 `hashlib`/`zlib` 对拍；
@@ -748,13 +919,17 @@ mcp__dsh98__retro_push_file
 - 安装位置：仓库根目录 `<repo>`（根 `package.json` 为唯一 manifest）；Desktop profile 以
   `link:` 依赖仓库根并生成 `node_modules/dsh98-bridge` Junction；`cordis.patch.yml`
   插入行 `id: dsh98-bridge`。
-- 版本：`1.3.0`（当前开发版；根 `package.json` 的 `license` 为 MIT）。
+- 版本：`1.4.0`（当前开发版；根 `package.json` 的 `license` 为 MIT）。
 - 环境变量（均可选）：
   - `DSH98_REPO_ROOT`：仓库根（默认取插件目录父级）；
   - `DSH98_PYTHON`：Python 可执行文件（默认 `python`）；
   - `DSH98_DATA_DIR`：daemon 数据目录（默认 `%LOCALAPPDATA%\DSH98`）。
 - 原生工具（`ctx.tools.register`）：`retro_status`、`retro_exec`、`retro_push_file`，
-  v1.3.0 新增 `retro_processes`、`retro_diagnose`、`retro_session_context`；
+  v1.3.0 新增 `retro_processes`、`retro_diagnose`、`retro_session_context`，
+   v1.4.0 新增 `retro_pull_file`（`share\`/`inbox\` 沙箱回传到 `<data_dir>/pulls/`，
+   可安全原子写 `local_dest`，返回本地路径、字节数与 SHA-256 `verified`），
+   Milestone 2 新增 `retro_screenshot`（触发设备 `screen.capture`，返回宿主机 pulls 中
+   BMP 的路径、尺寸、位深、字节数与 SHA-256）；
   参数与 MCP 版本一致，但**不经过 MCP client**，直接走 daemon loopback IPC。
 - v1.3.0 推送策略：设备显式 `os_tier=="nt5"` → 25 MiB / 180 s；win9x 或未上报 →
   2 MiB。文件夹源由 daemon `/ipc/zipdir` 以 `zipfile(ZIP_DEFLATED)` 打包后推送。
@@ -778,10 +953,15 @@ mcp__dsh98__retro_push_file
   - 描述符 `%LOCALAPPDATA%\DSH98\dsh_bridge.json`（0600）：
     `{version,url,token,pid,updated_at,backend:"dsh-native"}`；
   - daemon `chat_reply()` 会把当前设备 `device_id` 与客户端附带的
-    `device_snapshot` 放进桥请求负载；
+    `device_snapshot` 放进桥请求负载；M2 还会附带经 daemon 校验的
+    `attachments`（仅 `pulls/<device_id>/`）与 `screenshot` 布尔标记；
   - 桥注入“已配对 Win98/XP 设备”系统提示，并用
     `ctx.llm.stream({provider,model,messages,system,tools})` 完成最多 4 轮工具循环；
     provider/model 取自 `ctx.get('agentDefaultModel').currentSelection()`；
+  - M2 多模态：桥用 `resolvePullAttachmentPath` 二次校验附件路径/SHA-256；
+    文本附件以有界文本块注入，BMP 经 `bmpToPng` 转 RGB PNG，以规范 base64 经
+    `ctx.attachments.admitPromptContent`/`saveImages` 生成 `{type:'image',attachment}`
+    图像块注入 `ctx.llm.stream()`（DSH 当前不接受裸 `image_url` 内容块）；
   - 设备等待聊天回复期间无法 `/poll`：同设备 `retro_exec` 直接返回错误
     （让模型用快照/`retro_status` 回答）；`retro_push_file` 与
     `retro_download_to_device` 对当前设备 **queue-only**，返回 `queued=true`，
@@ -851,9 +1031,9 @@ dsh --profile headless --json --permission-mode read-only --approval-policy neve
 ### 测试
 
 ```powershell
-python tests/test_phase1.py    # 286 checks, 0 failed
+python tests/test_phase1.py    # 367 checks, 0 failed
 python tests/test_phase2.py    #  51 checks, 0 failed
-python tests/test_phase3.py    # 412 checks, 0 failed
+python tests/test_phase3.py    # 515 checks, 0 failed
 python tests/test_phase4.py    # 165 checks, 0 failed
 cmd /c build.bat verify        # build/verify_win98.exe
 cmd /c build.bat selftest      # toolchain probe
@@ -999,16 +1179,22 @@ retro_push_file(device_id="dev-...", local_path="<repo>\build\plugin-e2e.txt", r
     - 说明：本次只更新仓库文档与 `assets/`，**未改动任何 C89/Python/JS 源码，也未重建
       `release/` 发行 zip**；因此 zip 内的 README 暂不包含这三张新图（下次打包时一并纳入）。
 
+12. **v1.4.0 Milestone 2（2026-12-15，本地工具箱 + 诊断 + 最小化截图 + 多模态）**：
+    - 客户端新增「工具箱」按钮与 `toolbox_armed` 状态机（点击不联网、菜单本地打印、`1`~`8`/`0`/文本回退）；新增只读驱动/蓝屏/磁盘/系统信息采集、`outbox\` 递归上传、最小化全屏 GDI BMP 截图（Win9x 位深降级）与 `screen.capture` 能力（共 10 项）。
+    - 宿主新增 `POST /upload?name=...` 设备主动上传、`/chat` 受控 `attachments`（仅 `pulls/<device_id>/` 内普通文件、≤16、tier 大小与 SHA-256 校验）与 `screenshot` 标记；原生桥新增 `retro_screenshot`，二次校验附件并对 BMP 做 PNG 转码、base64 入 `ctx.attachments` 生成多模态 image block。
+    - 构建：`build.bat client`/`clienttest` **0 warnings / 0 errors**，`--mt-selftest` = `hooks=1 heap=0`；回归 **Phase 1/2/3/4 = 367/51/515/165（1098 项），0 失败**；Gate 1 打回 4 项 Major + BI_BITFIELDS 建议项均已修复并复验。
+    - **部署/重载提示**：客户端替换 `dsh98.exe` 后需保留 `dsh98_client.ini`、`inbox\`、`outbox\`；重启 daemon 使 `/upload?name=` 与 `/chat` 附件校验生效；修改 `index.js` 后重启 DSH（或热重载插件）使 `retro_screenshot` 与多模态附件生效。
+    - **未生成 `release/` 发行包、未做 Win98/XP 实机复测**；下一步为独立审查 + 真机验收（Win98 SE/XP 的驱动/蓝屏/磁盘采集、最小化截图 BMP、2 MiB 降位深与多模态识别）。
+
 ### 后续可选（不阻塞交付）
 
-- 在 Win98 实机再走一遍完整 GUI 交互（`/dsh98` 命令、配对码输入、任务/日志面板）作为人工复测；
-- 如需 `memory_total_mb` 显示为四舍五入的 511，可把 `bytes_to_mb` 改为四舍五入并重新编译、替换客户端；
-- 按 v2 规划评估大文件断点续传、远程桌面、多设备编排（**当前禁止擅自扩充**）。
+- 远程桌面画面流与多设备批量编排仍按 v2 规划，不在 v1.4.0 范围内；不要擅自扩充。
+- v1.4.0 已交付 `.part` 断点续传、`outbox\` 主动上传与 `fs.pull` 受控回传；不再作为后续候选。
 
 ### 维护提醒
 
 - 修改 `dsh98_native_plugin/index.js` 后需重启 DSH 以加载新模块代际；仅改 Python/客户端不必重启插件。
 - 插件安装使用 `link:` 目录，仓库文件即生效；卸载插件不会删除 daemon 数据与已配对设备。
 - 不创建独立状态源；设备/任务状态只经 daemon。
-- 不放宽 `fs.push`：客户端能力集为 8 项（v1.3.0 含 `proc.list` / `diag.logs`），host 拒绝未声明能力是预期行为。
+- 不放宽 `fs.push`：客户端能力集为 10 项（v1.4.0 M2 含 `proc.list` / `diag.logs` / `fs.pull` / `screen.capture`），host 拒绝未声明能力是预期行为。
 - 不把 `DEEPSEEK_API_KEY` 写进仓库或测试脚本；原生路径不再需要它。

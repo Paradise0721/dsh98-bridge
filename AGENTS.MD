@@ -3,7 +3,7 @@
 ## 0. 核心工程铁律与架构冻结声明
 1. **架构冻结与 MVP 边界**：严格锁定以下功能范围，**严禁在开发过程中擅自扩充需求**。每个 Phase 必须完成 **实现 -> 测试 -> 验收报告**，通过后再进入下一阶段。
    - **MVP 第一版目标**：Win98 虚拟机（兼顾 XP）连接台式机、UDP 自动发现与首次配对、MCP 查询与结构化诊断、双向自然语言对话、持久化去重与结果补传、限定目录小文件推送、Tkinter 纯视图监控伴侣。
-   - **暂不做（留待 v2）**：跨重启断点续传（v1.3.0 已实现单次传输内的 256 KB 分块与重试）、远程桌面画面传输、复杂多设备批量编排。
+   - **暂不做（留待 v2）**：远程桌面画面传输、复杂多设备批量编排。v1.4.0 已实现 `inbox\*.part` 断点续传（服务端前缀 CRC32 确认后 HTTP 206 追加，冲突 409 自动从头重下）、受控 `fs.pull` 文件回传与本地「工具箱」单次截图/文件上传分析（BMP 推送至宿主机 `pulls/`，不是远程桌面流）。
 2. **禁止阻塞终端**：严禁在 CLI 中无超时直接启动 GUI 进程；所有测试脚本必须带超时控制并自动清理后台进程。
 3. **三层单状态源治理**：
    - `dsh98_plugin/core/daemon_manager.py`：单例守护进程管理与 `127.0.0.1` 本地随机 `IPC_SECRET` 鉴权。关闭 Tkinter GUI 绝不影响后台 `daemon` 与 MCP 服务。
@@ -20,11 +20,15 @@
    - **`WM_SIZE` 必须忽略 `SIZE_MINIMIZED`**：最小化窗口客户区为 0×0，禁止把 0/负尺寸代入 `gui_layout` / `viewer_layout` 的坐标与宽度计算。
    - **调用 `%COMSPEC%` / 16 位 `command.com` 获取命令输出时，优先使用临时文件重定向**：`"<COMSPEC>" /c <command> > "<temp_file>"`，等待进程结束后读取临时文件并删除；正式客户端不应依赖 `CreatePipe` 匿名管道读取 `command.com` 输出，以避免 Win98 下管道 / Winoldap 兼容性问题。
 
-7. **客户端能力集与构建产物冻结（Phase 3 Step 3.2；v1.3.0 扩至 8 项）**：
-   - `client/main.c` 声明且只声明 **8 项**能力：`sys.info`、`fs.list`、`fs.read`、`file.download`、`chat`、`diag.snapshot`、`proc.list`、`diag.logs`。
+7. **客户端能力集与构建产物冻结（Phase 3 Step 3.2；v1.4.0 M2 扩至 10 项）**：
+   - `client/main.c` 声明且只声明 **10 项**能力：`sys.info`、`fs.list`、`fs.read`、`file.download`、`chat`、`diag.snapshot`、`proc.list`、`diag.logs`、`fs.pull`、`screen.capture`。
    - v1.3.0 新增的 `proc.list` / `diag.logs` 必须**纯只读**：ToolHelp32 + 主窗口标题（≤4 KB）、NT5 事件日志/网络配置或 Win9x `BOOTLOG.TXT`/`FAULTLOG.TXT` + 仅本机 IP（禁止调用 `ipconfig`，≤6 KB）；严禁调用 `CreateProcess` 执行 shell，严禁弹出控制台黑框。
    - `OpenEventLogA` / `ReadEventLogA` / `CloseEventLog` 在 Win98 的 `advapi32.dll` 可能不存在，**必须**通过 `GetModuleHandleA` + `GetProcAddress` 动态解析，禁止静态导入，否则单二进制在 Win98 无法加载。
-   - **不声明 `fs.push`**：冻结的 HTTP 面只有 loopback `/ipc/share`，没有 client→host 上传通道；文件推送必须走 `retro_push_file → file.download → /dl`。host 侧对未声明能力排队任务返回 `OP_NOT_CAPABLE` 是正确行为，**禁止放宽**。
+   - **不声明 `fs.push`**：客户端→宿主只有受控上传通道：`fs.pull`（仅允许读取设备 `share\` 或 `inbox\` 沙箱内单个文件，经 `POST /upload?task_id=&offset=&total=` 每块 ≤256 KB 上传到 `<data_dir>/pulls/<device_id>/`）与设备主动上传（`POST /upload?name=<safe name>&offset=&total=`，用于工具箱 outbox/截图与 `screen.capture` 任务；同样 256 KB 分块、整文件 SHA-256/CRC32 校验、原子改名与设备 tier 上限）；文件推送仍必须走 `retro_push_file → file.download → /dl`。host 侧对未声明能力排队任务返回 `OP_NOT_CAPABLE` 是正确行为，**禁止放宽**。
+   - v1.4.0 断点续传：客户端发现 `inbox\<name>.part` 时按 8 KB 流式读取已有字节并计算前缀 CRC32/SHA-256，首个请求携带 `resume_offset`/`resume_crc32`；仅当 daemon 返回 HTTP 206（或 `X-Resume-Accepted: 1`）且整文件 `X-Content-SHA256` 与任务声明一致时追加，否则截断 `.part` 从 0 重下。daemon 前缀 CRC32 不匹配/偏移非法返回 409。
+   - **v1.4.0 分块 206 协议口径（消除字面歧义）**：`/dl` 继续使用 256 KB 分块：请求带 `offset`/`len`，客户端 `len=262144`（末块为剩余字节）；成功响应（普通分块 `200`，续传确认后 `206`）必须满足 `Content-Length = X-Chunk-Length = min(262144, total - offset)`，`X-Chunk-Offset` 等于请求偏移，`X-Chunk-CRC32` 为本次响应正文切片 CRC32；整文件 `X-Content-SHA256`/`X-Content-CRC32`/`X-Content-Size` 始终同时携带。仅当携带 `resume_offset`/`resume_crc32` 且服务端前缀 CRC32 匹配时返回 `206 Partial Content` + `X-Resume-Accepted: 1` + `X-Resume-Offset`；不匹配/偏移非法返回 `409 RESUME_CONFLICT`。任务声明 `sha256` 时，续传响应缺失 `X-Content-SHA256` 视为不可确认，客户端必须截断 `.part` 从 0 重下。
+   - v1.4.0 任务详情：任务列表支持 `LBN_DBLCLK` 弹窗查看任务 ID、能力类型、完整文件名、字节数、SHA-256/CRC32 摘要（脱敏模式同样过滤）。
+   - v1.4.0 `local_dest` 隔离：`retro_pull_file` 的显式落盘目标必须拒绝 `DATA_DIR`、`REPO_ROOT`、DSH 安装/配置目录、系统目录与 `ipc.secret`/`security.json`/`dsh_bridge.json` 等文件；比较时同时使用规范化大小写路径与 `fs.realpathSync` 结果，防大小写/符号链接/junction 绕过。
    - 构建产物路径冻结：`build.bat client` → **`client\dsh98.exe`**；`build.bat clienttest` → `build\dsh98_clienttest.exe`（同一 `main.c` + `-DDSH98_HEADLESS_TEST`，仅用于自动化）。
    - `client/main.c` 是 **GBK 单一源**：编辑必须先转 UTF-8、改完再严格转回 GBK；禁止用 PowerShell 5.1 的 `Set-Content` / 重定向直接改写。
    - 客户端“运行日志”必须是**只读多行 EDIT**：`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL`，**禁止 `ES_AUTOHSCROLL` / `WS_HSCROLL`**（保证长段落按窗口宽度折行），并用 `EM_SETLIMITTEXT` 解除 32 KB 默认上限。
@@ -38,7 +42,7 @@
    - 纯视图必须保留无交互 `--selftest` 契约，GUI 测试一律带超时，禁止阻塞 CLI。
 
 9. **原生插件交付冻结（最终形态；v1.3.0 扩展）**：
-   - 交付入口为**仓库根目录** `package.json` + `cordis.patch.yml`（根级 `dsh.bundle.patch` + `dsh.client`），运行源码在 `dsh98_native_plugin/`（`index.js`、`client.js`、`locale/`、`icon.svg`），Python 后端在 `dsh98_plugin/`；工具名固定 `retro_status`、`retro_exec`、`retro_push_file`，v1.3.0 新增 `retro_processes`、`retro_diagnose`、`retro_session_context`（宿主侧读取会话摘要与状态快照）。
+   - 交付入口为**仓库根目录** `package.json` + `cordis.patch.yml`（根级 `dsh.bundle.patch` + `dsh.client`），运行源码在 `dsh98_native_plugin/`（`index.js`、`client.js`、`locale/`、`icon.svg`），Python 后端在 `dsh98_plugin/`；工具名固定 `retro_status`、`retro_exec`、`retro_push_file`，v1.3.0 新增 `retro_processes`、`retro_diagnose`、`retro_session_context`（宿主侧读取会话摘要与状态快照），v1.4.0 新增 `retro_pull_file`（`share\`/`inbox\` 沙箱回传到台式机，默认 `<data_dir>/pulls/`，可安全原子写 `local_dest`）与 Milestone 2 的 `retro_screenshot`（触发设备 `screen.capture`，把全屏 BMP 读到宿主机 `pulls/`）。
    - `dsh98_native_plugin/package.json` 仅保留为本地 Junction 兼容入口，**不得**出现在发行 zip 中；市场扫描以根 manifest 为准。
    - 插件只能经 daemon loopback IPC（`X-IPC-Secret`）访问状态，不得自带设备/任务状态；加载时与每次工具调用前必须确保 daemon 单例运行。
    - `/chat` 必须优先使用 `%LOCALAPPDATA%\DSH98\dsh_bridge.json` 指向的 DSH 原生桥（`ctx.llm.stream()` + 当前 profile 模型选择），**不得要求 `DEEPSEEK_API_KEY`**；仅在无桥时允许旧 headless 回退。
@@ -67,6 +71,16 @@
    - **M4/M5 proc.list**：Win9x 完整路径必须取 basename；截断必须走 `gbk_chunk_length`；PID 使用 `%ld` 有符号十进制；`truncated`/`bytes` 必须在写闭合 JSON 前定稿。
    - **M6/M7**：`downloadBuffer` 超时按 tier（win9x 30 s / nt5 180 s）；`/ipc/zipdir` 按 `device_id` 限制并在超限/失败时删除临时 `.zip`；`/ipc/share/delete` 供 `retro_push_file` 在超限或入队失败时清理暂存文件。
 
+12. **v1.4.0 Milestone 2 本地工具箱、截图与受控附件铁律**：
+    - `client/main.c` 主窗口必须有原生「工具箱」按钮（`IDC_TOOLBOX`，640×480 工作区可见，脱敏模式对工具箱输出同样生效）。点击只设 `g_toolbox_armed=1`、更新状态栏并打印编号菜单，**严禁发起网络请求**；`1`~`8` 在后台工作线程执行对应管线后复位，`0` 取消，其他文本复位后按普通聊天发送。
+    - 工具箱 `[1]`~`[4]` 为纯只读本地采集（驱动异常/启动日志、NT5 事件日志 1001/1003 + Minidump 或 Win9x FAULTLOG/BOOTLOG、系统盘冗余目录/大文件、`sys.info`+`diag.snapshot`），结果不超过 6 KB（系统信息可合并）后自动经 `/chat` 交给模型；**严禁删除任何文件**。`SetupDi*`/`CM_Get_DevNode_Status` 必须用 `LoadLibraryA`+`GetProcAddress` 动态解析，禁止静态导入。
+    - 客户端启动时创建 `outbox\`；`[5]/[6]` 递归扫描并按文件逐个走 `POST /upload?name=<safe name>&offset=&total=` 分块推送（≤256 KB/块、整文件 SHA-256/CRC32、原子改名、宿主机响应摘要回校验），win9x ≤2 MiB、nt5 ≤25 MiB；空目录必须本地提示并结束。`[5]` 上传全部文件且不调用模型；`[6]` 上传后把宿主机 `pulls/` 路径列表与文件清单附带 `/chat`，但附件最多 16 项，超出部分必须明确提示未附带，prompt 必须按 GBK 安全截断到 ≤32,000 字节。
+    - `[7]/[8]` 必须先通过 UI 线程最小化窗口（worker 用 `PostMessage` 请求并由 UI 线程执行 `ShowWindow(SW_MINIMIZE)`，事件确认、超时保护，**worker 严禁直接调用 `ShowWindow` / `SetForegroundWindow`**）、等待约 300 ms、用纯 Win32 GDI（`GetDC(NULL)`/`CreateCompatibleDC`/`CreateCompatibleBitmap`/`BitBlt`/`GetDIBits`）抓全屏为 `inbox\shot_YYYYMMDD_HHMMSS.bmp` 并由 UI 线程 `SW_RESTORE`；**`GetDIBits` 前必须先恢复旧位图（hbm 不得选入任何 DC）**；Win9x 24-bit 超过 1.8 MiB 自动降为 16-bit，仍超过 2 MiB 再降为 8-bit（必要时整数降采样）保证 ≤2 MiB。`[7]` 仅推送不调用模型；`[8]` 推送后附带 `screenshot=true` 与附件路径触发 `/chat`。
+    - 客户端能力集正式包含 `screen.capture`（Win98/XP 均可用，共 10 项）；原生插件注册 `retro_screenshot` 工具，对当前聊天设备必须拒绝同步执行以避免死锁。
+    - `/chat` 的 `attachments`（≤16 项）只能指向 `<data_dir>/pulls/<device_id>/` 内的普通文件；daemon 必须以 `Path.resolve(strict=True)` 校验路径边界、设备 tier 大小与客户端声明 SHA-256，越界/其他设备/目录/缺失返回 400，摘要不符 409，`screenshot=true` 无图像附件返回 400。`index.js` 必须再次校验并仅读取这些路径。
+    - 多模态实现必须遵循当前 DSH `ctx.llm.stream()` 内容块契约：BMP 先转标准 RGB PNG（支持 8/16/24/32-bit BI_RGB 与 16/32-bit BI_BITFIELDS masks），再以规范 base64 通过 `ctx.attachments.admitPromptContent`/`saveImages` 生成 `{type:'image', attachment}` 图像块（DSH 的 `image_url` 原始字段并非有效内容块；RGB PNG 转换是实际可用的多模态入口），同时把文本附件以有界文本块注入；不得读取或泄露宿主机其他目录/凭据。
+    - `tests/test_phase1.py` 必须覆盖 daemon 附件路径/摘要限制与原生桥 BMP→PNG/base64 图像注入；`tests/test_phase3.py` 必须包含真实 Win32 窗口的工具箱回归（点击无 `/chat`、`1`~`8` 分支、`5/7` 仅上传、`6/8` 先上传后 `/chat`、BMP 头/尺寸/像素、最小化恢复与脱敏）。
+
 ## 1. 目录结构规范
 ```text
 DSH98/
@@ -89,9 +103,9 @@ DSH98/
 │           ├── package.json
 │           └── cordis.patch.yml
 ├── tests/                     # 自动化测试与验证桩
-│   ├── test_phase1.py         # 286 项核心测试
+│   ├── test_phase1.py         # 367 项核心测试
 │   ├── test_phase2.py         # 51 项 MCP 测试
-│   ├── test_phase3.py         # 412 项客户端验收（GUI 冒烟、发现回填、长文本/落盘/分页、脱敏、崩溃回归）
+│   ├── test_phase3.py         # 515 项客户端验收（GUI 冒烟、长文本/落盘/分页、脱敏、续传/回传、工具箱/截图）
 │   ├── test_phase4.py         # 165 项纯视图验收（含脱敏与 Markdown 导出）
 │   ├── fake_win98_device.py   # Phase 2 测试用模拟设备
 │   └── verify_win98.c         # GBK/C89 Win98 验证程序（build.bat verify）
